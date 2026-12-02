@@ -56,6 +56,26 @@ pub static SEMALAR: &[(i32, &str, &str)] = &[
     (20, "iban", include_str!("sema/0020_iban.sql")),
     (21, "mazbata_iade", include_str!("sema/0021_mazbata_iade.sql")),
     (22, "antet", include_str!("sema/0022_antet.sql")),
+    (23, "dosya_bag", include_str!("sema/0023_dosya_bag.sql")),
+    (24, "borclu_sorgu", include_str!("sema/0024_borclu_sorgu.sql")),
+    (25, "arac_tapu_sorgu", include_str!("sema/0025_arac_tapu_sorgu.sql")),
+    (26, "sgk_sorgu", include_str!("sema/0026_sgk_sorgu.sql")),
+    (27, "posta_ceki", include_str!("sema/0027_posta_ceki.sql")),
+    (28, "firma", include_str!("sema/0028_firma.sql")),
+    (29, "mernis_sorgu", include_str!("sema/0029_mernis_sorgu.sql")),
+    (30, "icra_dosyasi", include_str!("sema/0030_icra_dosyasi.sql")),
+    (31, "sorgu_sirasi", include_str!("sema/0031_sorgu_sirasi.sql")),
+    (32, "evrak_alanlari", include_str!("sema/0032_evrak_alanlari.sql")),
+    (33, "haciz_zincir", include_str!("sema/0033_haciz_zincir.sql")),
+    (34, "haciz_belge", include_str!("sema/0034_haciz_belge.sql")),
+    (35, "dosya_mali", include_str!("sema/0035_dosya_mali.sql")),
+    (36, "iletisim_notu", include_str!("sema/0036_iletisim_notu.sql")),
+    (37, "dosya_isleri", include_str!("sema/0037_dosya_isleri.sql")),
+    (38, "haciz_talebi_gonderim", include_str!("sema/0038_haciz_talebi_gonderim.sql")),
+    (39, "guncelleme_kaydi", include_str!("sema/0039_guncelleme_kaydi.sql")),
+    (40, "dosya_safahat_alim", include_str!("sema/0040_dosya_safahat_alim.sql")),
+    (41, "dosya_odeme_kaydi", include_str!("sema/0041_dosya_odeme_kaydi.sql")),
+    (42, "evrak_belge", include_str!("sema/0042_evrak_belge.sql")),
 ];
 
 pub type Gunluk = Arc<dyn Fn(&str) + Send + Sync>;
@@ -407,6 +427,17 @@ pub fn baslat(log: Gunluk) -> Result<(), String> {
     HAVUZ.lock().push(istemci);
     *CALISAN.lock() = Some(calisan);
     log("[VERİTABANI] Büro veritabanı hazır.");
+
+    // Rolümüz ve dosya bağları: şema 0023'ten sonra bütün dosyalar için bir kez (yerel; arka planda).
+    let log3 = log.clone();
+    std::thread::spawn(move || {
+        let sonuc = baglanti().and_then(|mut b| crate::icra_bag::gerekirse_geri_doldur(&mut *b));
+        match sonuc {
+            Ok(Some(o)) => log3(&format!("[VERİTABANI] Rol işaretleri ve dosya bağları hesaplandı ({} bağ).", o.eklenen)),
+            Ok(None) => {}
+            Err(e) => log3(&format!("[VERİTABANI] Dosya bağları hesaplanamadı: {e}")),
+        }
+    });
 
     // 4) Günlük yedek (arka planda; sunucu durunca biter)
     let log2 = log.clone();
@@ -782,6 +813,17 @@ mod tests {
             crate::is_isaret::veritabani_senaryosu(&mut b);
             crate::iban::veritabani_senaryosu(&mut b);
             crate::antet::veritabani_senaryosu(&mut b);
+            crate::icra_bag::veritabani_senaryosu(&mut b);
+            crate::borclu_sorgu::veritabani_senaryosu(&mut b);
+            crate::icra_sorgu_liste::veritabani_senaryosu(&mut b);
+            crate::icra_sorgu_sira::veritabani_senaryosu(&mut b);
+            crate::icra_sorgu_tur::veritabani_senaryosu(&mut b);
+            crate::icra_kayit::evrak_alanlari_senaryosu(&mut b);
+            crate::icra_haciz_kayit::veritabani_senaryosu(&mut b);
+            crate::icra_haciz_indir::veritabani_senaryosu(&mut b);
+            crate::icra_haciz_liste::veritabani_senaryosu(&mut b);
+            crate::icra_haciz_varlik::veritabani_senaryosu(&mut b);
+            crate::evrak_belge::veritabani_senaryosu(&mut b);
         }
         // Parola dosyada açık metin olarak durmaz
         let ayar = fs::read_to_string(ayar_yolu()).unwrap();

@@ -319,7 +319,8 @@
                     if (t) sekmeSec(t, i);
                 });
                 b.querySelector('.cu-sk-ad').textContent = ad;
-                b.style.setProperty('--cu-sk-i', String(adlar.length - 1 - i));
+                const sira = adlar.length - 1 - i;  // alttaki öğe önce gelir
+                b.style.setProperty('--cu-sk-g', Math.round(36 * Math.sqrt(sira)) + 'ms');
                 liste.appendChild(b);
             });
         }

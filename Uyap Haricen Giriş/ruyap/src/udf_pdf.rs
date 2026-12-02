@@ -1007,8 +1007,10 @@ fn image_dimensions(bytes: &[u8]) -> Option<(f64, f64)> {
 }
 
 fn _resim_parcasi(el: Node, stil: Stil, maks_gen: f64) -> Option<Parca> {
-    let b64 = el.attribute("imageData").unwrap_or("");
-    let veri = B64.decode(b64.trim()).ok()?;
+    // UYAP (ve Armonia Yazı) base64'ü satırlara böler; XML okuyucusu özellikteki satır sonlarını boşluğa çevirir.
+    // Boşluklar atılmazsa çözme başarısız olur ve antet PDF'te sessizce kaybolurdu (30.11.2026).
+    let b64: String = el.attribute("imageData").unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+    let veri = B64.decode(b64.as_bytes()).ok()?;
     if veri.is_empty() {
         return None;
     }
@@ -2052,4 +2054,41 @@ pub fn udf_pdf_uret(ham_bayt: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     Ok(build_pdf_bytes(&sayfalar))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// 1×1 RGBA PNG.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+    fn udf(resim: &str) -> Vec<u8> {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<template format_id=\"1.8\" >\n<content><![CDATA[\u{b8}\nMetin\n]]></content>\
+             <properties><pageFormat mediaSizeName=\"1\" leftMargin=\"70.0\" rightMargin=\"70.0\" topMargin=\"60.0\" bottomMargin=\"60.0\" paperOrientation=\"1\" headerFOffset=\"20.0\" footerFOffset=\"20.0\" /></properties>\n\
+             <elements resolver=\"hvl-default\" >\n<header background=\"-1\" foreground=\"-16777216\"><paragraph Alignment=\"1\">\
+             <image width=\"40.0\" height=\"20.0\" resolver=\"hvl-default\" imageData=\"{resim}\" startOffset=\"0\" length=\"1\" />\
+             <content startOffset=\"1\" length=\"1\" /></paragraph></header>\n\
+             <paragraph><content startOffset=\"2\" length=\"6\" /></paragraph>\n</elements>\n</template>"
+        );
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap().into_inner()
+    }
+
+    fn resim_sayisi(pdf: &[u8]) -> usize {
+        pdf.windows(b"/Subtype /Image".len()).filter(|w| *w == b"/Subtype /Image").count()
+    }
+
+    #[test]
+    fn antet_resmi_pdfte() {
+        // Tek satır base64 (tarayıcıda üretilen antet).
+        assert_eq!(resim_sayisi(&udf_pdf_uret(&udf(PNG)).unwrap()), 1);
+        // UYAP ve Armonia Yazı base64'ü satırlara böler; XML okuyucusu satır sonlarını boşluğa çevirir.
+        let bolunmus = format!("{}\n{}\r\n{}", &PNG[..30], &PNG[30..60], &PNG[60..]);
+        assert_eq!(resim_sayisi(&udf_pdf_uret(&udf(&bolunmus)).unwrap()), 1, "satırlara bölünmüş resim verisi");
+    }
 }

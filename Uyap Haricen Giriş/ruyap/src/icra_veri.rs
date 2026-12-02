@@ -206,6 +206,15 @@ metin_secenek! {
         IslemDurumu = "islem_durumu", "İşlem durumu";
         // Örnek modelde yok; takip aşaması ekimizle birlikte.
         TakipAsamasi = "takip_asamasi", "Takip aşaması";
+        // Güncelleme değişiklikleri (1.12.2026, `icra_degisiklik`): UYAP'tan alan işlerin bulduğu farklar.
+        YeniDosya = "yeni_dosya", "Yeni dosya";
+        UyaptaYok = "uyapta_yok", "UYAP listesinde bulunamadı";
+        TarafEklendi = "taraf_eklendi", "Taraf eklendi";
+        TebligatYeni = "tebligat_yeni", "Yeni tebligat";
+        TebligatPtt = "tebligat_ptt", "Tebligat durumu";
+        UyapKesinlesme = "uyap_kesinlesme", "UYAP'ta kesinleşme";
+        KesTalebi = "kes_talebi", "Kesinleştirme talebi";
+        Sorgu = "sorgu", "Sorgu sonucu";
     }
 }
 
@@ -405,6 +414,31 @@ pub fn yil_sira(dosya_no: &str) -> (i32, i32) {
 
 // ── Durum olayı ─────────────────────────────────────────────────────────────────────────────────
 
+thread_local! {
+    /// Bu iş parçacığında şu an yazılan olayların güncelleme kaydı (`guncelleme_kaydi.id`). UYAP'tan alan işin
+    /// veritabanı kapısı (`icra_guncelle::vt`) kapanış boyunca kurar; elle yazılan olaylar bağlanmaz.
+    static AKTIF_GUNCELLEME: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` süresince bu iş parçacığında yazılan olaylar `id` güncellemesine bağlanır (iş parçacığı havuzda yeniden
+/// kullanıldığı için önceki değer geri konur).
+pub fn guncelleme_icinde<R>(id: Option<i64>, f: impl FnOnce() -> R) -> R {
+    let once = AKTIF_GUNCELLEME.with(|a| a.replace(id));
+    struct Geri(Option<i64>);
+    impl Drop for Geri {
+        fn drop(&mut self) {
+            AKTIF_GUNCELLEME.with(|a| a.set(self.0));
+        }
+    }
+    let _g = Geri(once);
+    f()
+}
+
+/// Bu iş parçacığındaki güncelleme kaydı (yoksa `None`).
+pub fn aktif_guncelleme() -> Option<i64> {
+    AKTIF_GUNCELLEME.with(|a| a.get())
+}
+
 /// Durum geçmişine yazılacak olay: eski → yeni değer, günü ve kaynağı.
 pub struct YeniOlay<'a> {
     pub dosya: i64,
@@ -454,8 +488,8 @@ pub fn durum_olayi_yaz<C: GenericClient>(c: &mut C, o: &YeniOlay) -> Result<i64,
     };
     let s = c
         .query_one(
-            "INSERT INTO durum_olayi (dosya_id, dosya_taraf_id, taraf_adi, tur, eski, yeni, olay_tarihi, kaynak, aciklama)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+            "INSERT INTO durum_olayi (dosya_id, dosya_taraf_id, taraf_adi, tur, eski, yeni, olay_tarihi, kaynak, aciklama, guncelleme_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
             &[
                 &o.dosya,
                 &o.dosya_taraf,
@@ -466,6 +500,8 @@ pub fn durum_olayi_yaz<C: GenericClient>(c: &mut C, o: &YeniOlay) -> Result<i64,
                 &o.olay_tarihi,
                 &o.kaynak.kod(),
                 &o.aciklama,
+                // Elle girilen olay güncellemeye bağlanmaz (iş sürerken kullanıcının yaptığı düzeltme).
+                &if o.kaynak == OlayKaynak::Elle { None } else { aktif_guncelleme() },
             ],
         )
         .map_err(hata)?;
@@ -594,6 +630,22 @@ pub fn dosya_kunyesi_kaydet<C: GenericClient>(
                 olay_tarihi: None,
                 kaynak: OlayKaynak::Uyap,
                 aciklama: "",
+            },
+        )?;
+    }
+    // Güncelleme değişikliği (1.12.2026): UYAP listesinde ilk kez görülen dosya.
+    if yeni_mi {
+        durum_olayi_yaz(
+            &mut tx,
+            &YeniOlay {
+                dosya: id,
+                dosya_taraf: None,
+                tur: OlayTur::YeniDosya,
+                eski: "",
+                yeni: &durum,
+                olay_tarihi: None,
+                kaynak: OlayKaynak::Uyap,
+                aciklama: &tur,
             },
         )?;
     }
@@ -1005,16 +1057,17 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     let o = c.query_one("SELECT tur, eski, yeni, kaynak FROM durum_olayi ORDER BY id DESC LIMIT 1", &[]).unwrap();
     assert_eq!(o.get::<_, String>(0), "dosya_durumu");
     assert_eq!((o.get::<_, String>(1).as_str(), o.get::<_, String>(3).as_str()), ("Açık", "uyap"));
-    // Değişiklik yoksa olay yazılmaz
+    // Değişiklik yoksa olay yazılmaz (ilk kayıtta bir "yeni dosya" olayı, sonra bir durum olayı; 1.12.2026)
     dosya_kunyesi_kaydet(c, &rec, None).unwrap();
-    assert_eq!(say(c, "SELECT count(*) FROM durum_olayi"), 1);
+    assert_eq!(say(c, "SELECT count(*) FROM durum_olayi WHERE tur = 'yeni_dosya'"), 1);
+    assert_eq!(say(c, "SELECT count(*) FROM durum_olayi WHERE tur <> 'yeni_dosya'"), 1);
 
     // Açık → Kapalı: otomatik Pasif + iki olay
     rec["dosyaDurumKod"] = json!(1);
     rec["dosyaDurum"] = json!("Kapalı");
     dosya_kunyesi_kaydet(c, &rec, None).unwrap();
     assert_eq!(say(c, "SELECT count(*) FROM dosya WHERE islem_durumu = 'pasif' AND islem_durumu_tarihi IS NOT NULL"), 1);
-    assert_eq!(say(c, "SELECT count(*) FROM durum_olayi"), 3);
+    assert_eq!(say(c, "SELECT count(*) FROM durum_olayi WHERE tur <> 'yeni_dosya'"), 3);
     let o = c.query_one("SELECT eski, yeni, kaynak FROM durum_olayi WHERE tur = 'islem_durumu'", &[]).unwrap();
     assert_eq!(o.get::<_, String>(0), "Aktif - işlem yapılabilir");
     assert_eq!(o.get::<_, String>(1), "Pasif - işlem yapma");
@@ -1027,6 +1080,27 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     dosya_kunyesi_kaydet(c, &rec, None).unwrap();
     assert_eq!(say(c, "SELECT count(*) FROM dosya WHERE islem_durumu = 'aktif'"), 1);
     assert_eq!(say(c, "SELECT count(*) FROM durum_olayi WHERE kaynak = 'elle'"), 2);
+
+    // Güncelleme kaydı (1.12.2026): iş içinde yazılan UYAP olayı kayda bağlanır, elle olay bağlanmaz; iş dışında
+    // (aynı iş parçacığı sonradan) bağlantı kalmaz.
+    let gid = crate::icra_degisiklik::kayit_ac(c, "liste", "Bütün açık dosyalar").unwrap();
+    guncelleme_icinde(Some(gid), || {
+        crate::icra_degisiklik::yaz(c, id, None, OlayTur::UyaptaYok, "Açık", "Açık ve kapalı listede yok", "").unwrap();
+        durum_olayi_yaz(c, &YeniOlay { dosya: id, dosya_taraf: None, tur: OlayTur::IslemDurumu, eski: "a", yeni: "b", olay_tarihi: None,
+                                       kaynak: OlayKaynak::Elle, aciklama: "" }).unwrap();
+    });
+    assert_eq!(aktif_guncelleme(), None, "iş bitince iş parçacığında kimlik kalmaz");
+    crate::icra_degisiklik::yaz(c, id, None, OlayTur::UyaptaYok, "", "x", "").unwrap();
+    assert_eq!(say(c, &format!("SELECT count(*) FROM durum_olayi WHERE guncelleme_id = {gid}")), 1);
+    let oz = crate::icra_degisiklik::kayit_kapat(c, gid, "bitti", "Tamamlandı.", &["satır".to_string()]).unwrap();
+    assert_eq!((oz["olay"].as_i64(), oz["dosya"].as_i64(), oz["turler"][0]["tur"].as_str()), (Some(1), Some(1), Some("uyapta_yok")));
+    let ay = crate::icra_degisiklik::ayrinti(c, gid).unwrap().unwrap();
+    assert_eq!((ay["durum"].as_str(), ay["olaylar"][0]["dosya_no"].as_str(), ay["olaylar"][0]["tur_etiket"].as_str()),
+               (Some("bitti"), Some("2025/237"), Some("UYAP listesinde bulunamadı")));
+    let ls = crate::icra_degisiklik::guncellemeler(c, &["liste".to_string()], 10).unwrap();
+    assert_eq!((ls[0]["id"].as_i64(), ls[0]["olay"].as_i64()), (Some(gid), Some(1)));
+    assert!(crate::icra_degisiklik::guncellemeler(c, &["sorgu".to_string()], 10).unwrap().as_array().unwrap().is_empty());
+    c.execute("DELETE FROM durum_olayi WHERE tur = 'uyapta_yok'", &[]).unwrap();
 
     // Taraf, bağ, tebligat, ham tarih türetme
     let taraf: i64 = c

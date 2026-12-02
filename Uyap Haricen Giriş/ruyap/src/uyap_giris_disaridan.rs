@@ -631,6 +631,22 @@ fn gecici_hata_turkce(e: &str) -> String {
     format!("{neden} ({e})")
 }
 
+/// İmza üretildikten sonraki adım hatası UYAP'a ulaşılamamasından mı (bağlantı/zaman aşımı/5xx/429)?
+fn imza_sonrasi_ag_hatasi(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    let istek_gitmedi = l.contains("failed to submit signature:") || l.contains("error during login confirmation:");
+    let sunucu_hatasi = ["error status ", "failed with status ", "http "].iter().any(|on| {
+        l.split(on).skip(1).any(|k| {
+            let kod: String = k.chars().take_while(|c| c.is_ascii_digit()).collect();
+            matches!(kod.parse::<u16>(), Ok(429) | Ok(500..=599))
+        })
+    });
+    if l.contains("failed to query lawyer id endpoint:") {
+        return !l.contains("unexpected response") && (sunucu_hatasi || !l.contains("http "));
+    }
+    istek_gitmedi || sunucu_hatasi
+}
+
 pub fn perform_login(
     args: &LoginArgs,
     verify_ssl: bool,
@@ -651,9 +667,18 @@ pub fn perform_login(
         .to_string();
 
     let (signed_data, tx_id) = sign_payload(&used_cert_id, &args.pin)?;
-    submit_signature(&mut session, &signed_data, &tx_id)?;
-    confirm_login(&mut session)?;
-    verify_login_success(&mut session)?;
+    // Buradan sonra imza üretilmiştir (PIN doğru). UYAP'a ulaşılamadıysa (ağ kopması, zaman aşımı, 5xx) yeniden denemek
+    // kartı kilitlemez → geçici. UYAP'ın imzayı reddetmesi gibi diğer hatalar kalıcı kalır. 01.12.2026.
+    let imza_sonrasi = |e: String| {
+        if imza_sonrasi_ag_hatasi(&e) {
+            format!("{GECICI_HATA}İmza alındı (PIN doğru) ama UYAP'a gönderilemedi; UYAP yanıt vermiyor, biraz sonra yeniden denenecek ({e})")
+        } else {
+            e
+        }
+    };
+    submit_signature(&mut session, &signed_data, &tx_id).map_err(imza_sonrasi)?;
+    confirm_login(&mut session).map_err(imza_sonrasi)?;
+    verify_login_success(&mut session).map_err(imza_sonrasi)?;
     // Giriş yapan e-imza avukatı: Dosya Listesi "Rolüm" sütunu için büro ayarına (20.11.2026).
     crate::icra_dosyalar::eimza_avukatini_kaydet(selected_cert.get("subject").and_then(|v| v.as_str()).unwrap_or(""));
     Ok((session, used_cert_id))
@@ -782,5 +807,25 @@ pub fn main_cli() {
         let _ = io::stdin().read_line(&mut s);
     } else {
         run_keepalive(session, cert_id, &args, verify_ssl);
+    }
+}
+
+#[cfg(test)]
+mod imza_sonrasi_testleri {
+    use super::imza_sonrasi_ag_hatasi as f;
+
+    #[test]
+    fn ag_hatasi_gecici_red_kalici() {
+        assert!(f("[!] Failed to submit signature: error sending request for url (https://avukat.uyap.gov.tr/web1.uyap?x)"));
+        assert!(f("[!] Error during login confirmation: error sending request for url (https://avukat.uyap.gov.tr/login.uyap)"));
+        assert!(f("[!] UYAP returned error status 503 on signature submission."));
+        assert!(f("[!] Login confirmation failed with status 502."));
+        assert!(f("Failed to query lawyer ID endpoint: operation timed out"));
+        assert!(f("Failed to query lawyer ID endpoint: HTTP 500 - Body: x"));
+        assert!(!f("[!] UYAP returned error status 403 on signature submission."));
+        assert!(!f("[!] UYAP reported signature validation failure: {\"success\":false}"));
+        assert!(!f("Failed to query lawyer ID endpoint: Unexpected response: '<html>'"));
+        assert!(!f("Failed to query lawyer ID endpoint: HTTP 401 - Body: x"));
+        assert!(!f("Signing failed: PIN hatalı"));
     }
 }

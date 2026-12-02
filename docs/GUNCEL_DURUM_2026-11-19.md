@@ -59,6 +59,18 @@
   3. Borçlu TCKN doldurma gece işi (onay bekliyor).
   4. Varsayılan birim ayarı web görünümüne taşınacak.
 
+## 19.11'den sonra (28–29.11.2026; exe 29.11 15:00'te yenilendi, commit bekliyor)
+
+- **Ne yapıldı, nasıl denenir:** `docs/28.11.2026 eklenen özellikler ve test listesi.md` (30 bölüm: dosya bağları, borçlu
+  sorguları, Sorgu sekmesi, haciz zinciri, belge okuyucular, "Haciz durumu…" belge indirme akışı, "herkes görünür /
+  istek anlamlı olana" kuralı, kesinleşen borçlu listesi tasarrufu, Haciz sekmesi). **28. ve 29. bölümler (Haciz sekmesi, dosya kartında haciz adımları, toplu işin yeniden hızlanması) de exe'de (29.11 19:43)**. **30. bölüm (Haciz sekmesi “Haciz konabilir” görünümü: sorguda bulunan varlıklar, eski / yeni sorgu karşılaştırması) 29.11 20:39 exe'sinde.**
+- **Arayüz sözlüğü ve düğme adları:** `docs/29.11.2026 arayüz düzenlemesi (düğme adları).md`.
+- **Kendi dosya kartımız için veri durumu:** `docs/29.11.2026 dosya kartı için veritabanı incelemesi.md`.
+- **Haciz takibinin planı ve aşamaları:** kullanıcının masaüstünde `süreçler\haciz talebi takibi.md` (depo dışı); özeti
+  hafıza notu `haciz-talebi-takibi.md`. Haciz sekmesinin ilk parçası (haciz adımları listesi +
+  "Bekleyen süreler") yazıldı. Sıradaki: "Haciz konabilir" (sorgu varlıklarıyla eşleştirme), sonra İş Listesi olayları.
+- **Kullanıcının ekranı 1366×768:** yeni liste ekranı bu boyutta önizlenir (hafıza notu `ekran-1366x768.md`).
+
 ## Raspberry Pi'de çalışırken bilinmesi gerekenler
 
 - **İşlemci farkı:** Pi ARM64, Armonia imajı ve e-imza paketi **amd64**. Pi'de kod ve yapılandırma düzenlenir.

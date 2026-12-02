@@ -589,6 +589,52 @@ fn belge_kopyala<W: Write>(bel: &Belge, y: &mut Yazici<W>, sayfa_koku: u32) -> s
     Ok(yeni_sayfalar)
 }
 
+/// Birleşik belgenin kapanışı: sayfa ağacı (nesne 2), katalog (nesne 1), xref ve trailer.
+fn kapanis_yaz<W: Write>(y: &mut Yazici<W>, tum_sayfalar: &[u32]) -> std::io::Result<()> {
+    let kids = Obj::Arr(tum_sayfalar.iter().map(|n| Obj::Ref(*n, 0)).collect());
+    y.nesne_yaz(2, &Obj::Dict(vec![
+        (b"Type".to_vec(), Obj::Name(b"Pages".to_vec())),
+        (b"Kids".to_vec(), kids),
+        (b"Count".to_vec(), Obj::Num(tum_sayfalar.len().to_string().into_bytes())),
+    ]))?;
+    y.nesne_yaz(1, &Obj::Dict(vec![
+        (b"Type".to_vec(), Obj::Name(b"Catalog".to_vec())),
+        (b"Pages".to_vec(), Obj::Ref(2, 0)),
+    ]))?;
+    let xref = y.konum;
+    let boyut = y.sonraki;
+    let mut s = format!("xref\n0 {}\n0000000000 65535 f \n", boyut).into_bytes();
+    for n in 1..boyut {
+        match y.ofsetler.get(&n) {
+            Some(o) => s.extend_from_slice(format!("{:010} 00000 n \n", o).as_bytes()),
+            None => s.extend_from_slice(b"0000000000 65535 f \n"),
+        }
+    }
+    s.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", boyut, xref).as_bytes());
+    y.yaz(&s)
+}
+
+/// Bellekteki PDF'leri sırayla tek PDF'te birleştirir (KEP eki zip'indeki birden çok belge için;
+/// `uyap_proxy::_ek_zip_pdf_ac`). Belgelerden biri okunamazsa ya da sayfası yoksa None döner: çağıran özgün içeriği
+/// değiştirmeden verir (yarım belge gösterilmez).
+pub fn birlestir_bellekte(pdfler: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let mut y = Yazici { w: Vec::new(), konum: 0, ofsetler: HashMap::new(), sonraki: 3 };
+    y.yaz(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").ok()?;
+    let mut tum_sayfalar = Vec::new();
+    for b in pdfler {
+        let bel = ayristir(b).ok()?;
+        if bel.sayfalar().is_empty() {
+            return None;
+        }
+        tum_sayfalar.extend(belge_kopyala(&bel, &mut y, 2).ok()?);
+    }
+    if tum_sayfalar.is_empty() {
+        return None;
+    }
+    kapanis_yaz(&mut y, &tum_sayfalar).ok()?;
+    Some(y.w)
+}
+
 /// PDF'leri sırayla birleştirir. `aciklama(yol, hata)` okunamayan belge yerine konacak tek sayfalık PDF'i üretir.
 /// Dönen değer: (toplam sayfa, okunamayan belge sayısı).
 pub fn birlestir(yollar: &[PathBuf], hedef: &Path, aciklama: &dyn Fn(&Path, &str) -> Vec<u8>) -> Result<(usize, usize), String> {
@@ -616,27 +662,7 @@ pub fn birlestir(yollar: &[PathBuf], hedef: &Path, aciklama: &dyn Fn(&Path, &str
             };
             tum_sayfalar.extend(belge_kopyala(&bel, &mut y, 2)?);
         }
-        let kids = Obj::Arr(tum_sayfalar.iter().map(|n| Obj::Ref(*n, 0)).collect());
-        y.nesne_yaz(2, &Obj::Dict(vec![
-            (b"Type".to_vec(), Obj::Name(b"Pages".to_vec())),
-            (b"Kids".to_vec(), kids),
-            (b"Count".to_vec(), Obj::Num(tum_sayfalar.len().to_string().into_bytes())),
-        ]))?;
-        y.nesne_yaz(1, &Obj::Dict(vec![
-            (b"Type".to_vec(), Obj::Name(b"Catalog".to_vec())),
-            (b"Pages".to_vec(), Obj::Ref(2, 0)),
-        ]))?;
-        let xref = y.konum;
-        let boyut = y.sonraki;
-        let mut s = format!("xref\n0 {}\n0000000000 65535 f \n", boyut).into_bytes();
-        for n in 1..boyut {
-            match y.ofsetler.get(&n) {
-                Some(o) => s.extend_from_slice(format!("{:010} 00000 n \n", o).as_bytes()),
-                None => s.extend_from_slice(b"0000000000 65535 f \n"),
-            }
-        }
-        s.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", boyut, xref).as_bytes());
-        y.yaz(&s)?;
+        kapanis_yaz(&mut y, &tum_sayfalar)?;
         y.w.flush()?;
         Ok((tum_sayfalar.len(), okunamayan))
     })();
@@ -657,4 +683,47 @@ pub fn birlestir(yollar: &[PathBuf], hedef: &Path, aciklama: &dyn Fn(&Path, &str
 /// PDF'in sayfa sayısı (ayrıştırılamazsa None).
 pub fn sayfa_sayisi(b: &[u8]) -> Option<usize> {
     ayristir(b).ok().map(|d| d.sayfalar().len())
+}
+
+/// Sınamalar için küçük, geçerli bir PDF: `sayfa` boş sayfa, kenarı `kenar` birim.
+#[cfg(test)]
+pub(crate) fn deneme_pdf(sayfa: usize, kenar: u32) -> Vec<u8> {
+    let mut b = b"%PDF-1.4\n".to_vec();
+    let mut ofset = Vec::new();
+    let mut nesne = |b: &mut Vec<u8>, govde: String| {
+        ofset.push(b.len());
+        b.extend(format!("{} 0 obj\n{govde}\nendobj\n", ofset.len()).bytes());
+    };
+    nesne(&mut b, "<< /Type /Catalog /Pages 2 0 R >>".into());
+    let kids = (0..sayfa).map(|i| format!("{} 0 R", i + 3)).collect::<Vec<_>>().join(" ");
+    nesne(&mut b, format!("<< /Type /Pages /Kids [{kids}] /Count {sayfa} >>"));
+    for _ in 0..sayfa {
+        nesne(&mut b, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {kenar} {kenar}] >>"));
+    }
+    let xref = b.len();
+    b.extend(format!("xref\n0 {}\n0000000000 65535 f \n", ofset.len() + 1).bytes());
+    for o in &ofset {
+        b.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    b.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", ofset.len() + 1).bytes());
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bellekte_birlestirme() {
+        let (a, b) = (deneme_pdf(1, 200), deneme_pdf(2, 300));
+        assert_eq!((sayfa_sayisi(&a), sayfa_sayisi(&b)), (Some(1), Some(2)));
+        let tek = birlestir_bellekte(&[a.clone(), b.clone()]).unwrap();
+        assert!(tek.starts_with(b"%PDF"));
+        assert_eq!(sayfa_sayisi(&tek), Some(3), "sayfalar sırayla tek belgede");
+        // Birleşik belge yeniden birleştirilebilir (geçerli bir PDF).
+        assert_eq!(sayfa_sayisi(&birlestir_bellekte(&[tek, a.clone()]).unwrap()), Some(4));
+        // Okunamayan belge varsa yarım birleştirme yapılmaz.
+        assert!(birlestir_bellekte(&[a, b"PDF degil".to_vec()]).is_none());
+        assert!(birlestir_bellekte(&[]).is_none());
+    }
 }

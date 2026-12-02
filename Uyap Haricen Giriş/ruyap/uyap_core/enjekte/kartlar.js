@@ -44,7 +44,7 @@
         return null;
     }
     function kaydet() { try { localStorage.setItem(DEPO, JSON.stringify(kartlar)); } catch (e) {} }
-    function bildir(m) { if (window.__uyapBildirim) window.__uyapBildirim(m); }
+    function bildir(m, tur) { if (window.__uyapBildirim) window.__uyapBildirim(m, tur); }
     function bul(anahtar) { return kartlar.find(function(k) { return k.anahtar === anahtar; }) || null; }
 
     // ── Açık UYAP kartı ve durumu ──
@@ -97,6 +97,8 @@
     window.__cuGorunurKartiKucult = function() { const el = gorunurKart(); return el ? kullaniciKucult(el) : false; };
     // Başka ekrandan (İş Listesi "İş ata" sonrası) kartı yeniden açma: sekmesi ve belgesiyle.
     window.__cuKartAc = function(anahtar) { if (bul(anahtar)) ac(anahtar); };
+    // Açık kartın evrak ağacında belgeyi seçer (işe bağlı belge; birim evrak no + tür). UYAP'ın görüntüleyicisi açar.
+    window.__cuKartBelgeSec = function(kartEl, bno, tur) { if (kartEl && bno) belgeSec(kartEl, { kok: null, gg: null, bno: bno, tur: tur || '', ad: '', ustBno: null }); };
     function kullaniciKucult(kartEl) {
         const s = kartDurumu(kartEl);
         const ok = kucult(kartEl);
@@ -182,21 +184,22 @@
         const A = window.__uyapEvrakAgaci;
         const tv = await bekleKadar(function() { return kartEl.querySelector('.evrak-treeview'); }, 6000);
         if (!tv || !A) return;
-        const kok = await bekleKadar(function() { return tv.querySelector('.dx-treeview-node[data-item-id="' + b.kok + '"]'); }, 6000);
-        if (!kok) return;
+        // Kök klasör bilinmiyorsa (İş Listesi'nden gelen bağlı belge, 02.12.2026) belge bütün ağaçta aranır.
+        const kok = b.kok ? await bekleKadar(function() { return tv.querySelector('.dx-treeview-node[data-item-id="' + b.kok + '"]'); }, 6000) : null;
+        if (b.kok && !kok) return;
         const ac_ = function(n) {
             if (n.getAttribute('aria-expanded') === 'false') {
                 const t = n.querySelector(':scope > .dx-treeview-toggle-item-visibility') || n.querySelector(':scope > .dx-treeview-item');
                 if (t) t.click();
             }
         };
-        ac_(kok);
+        if (kok) ac_(kok);
         // Ağaç verisinde belgeyi bul, atalarını aç, tıkla. Önce ggEvrakId; o her yüklemede yeniden üretildiği için
         // (canlı, 2026-11-11: sayfa yenilenince aynı belgenin ggEvrakId'si farklıydı, belge geri gelmiyordu)
         // tutmazsa birim evrak no + tür, ek belgede ana belgenin no'su + ekin adı.
         const hedef = await bekleKadar(function() {
             const h = A.harita(A.veri(tv));
-            const adaylar = Object.keys(h).filter(function(id) { return id.indexOf(b.kok + '_') === 0 && h[id].x && h[id].x.evrak; });
+            const adaylar = Object.keys(h).filter(function(id) { return (!b.kok || id.indexOf(b.kok + '_') === 0) && h[id].x && h[id].x.evrak; });
             const bul = function(kosul) { return adaylar.find(function(id) { return kosul(h[id].x.evrak, h[id].x, h[id].ebeveyn); }) || null; };
             return (b.gg && bul(function(e) { return e.ggEvrakId === b.gg; }))
                 || (b.bno != null && bul(function(e, x) { return !x.isEkEvrak && e.birimEvrakNo === b.bno && (e.tur || '') === (b.tur || ''); }))
@@ -207,6 +210,10 @@
         }, 4000);
         if (!hedef) return;
         const parca = hedef.split('_');
+        if (!kok) {
+            const k2 = tv.querySelector('.dx-treeview-node[data-item-id="' + parca.slice(0, 2).join('_') + '"]');
+            if (k2) { ac_(k2); await bekle(250); }
+        }
         for (let i = 3; i < parca.length; i++) {           // kök ile belge arasındaki klasörler
             const ata = tv.querySelector('.dx-treeview-node[data-item-id="' + parca.slice(0, i).join('_') + '"]');
             if (ata) { ac_(ata); await bekle(250); }
@@ -383,7 +390,7 @@
     // (--cu-cubuk-yuk, gorevcubugu.js); DevExtreme kartı kalan alanda ortalar (canlı denendi, 2026-11-11).
     const st = document.createElement('style');
     st.textContent = '.dx-overlay-wrapper.dosya-sorgula-popup{height:calc(100% - var(--cu-cubuk-yuk, 44px))!important}' +
-        '.dx-overlay-wrapper.dosya-sorgula-popup>.dx-overlay-content{max-height:calc(100vh - 2 * var(--cu-cubuk-yuk, 44px))!important;transition:none!important}' +
+        '.dx-overlay-wrapper.dosya-sorgula-popup>.dx-overlay-content{max-height:calc(100dvh - 2 * var(--cu-cubuk-yuk, 44px))!important;transition:none!important}' +
         // Tam ekran: görev çubuğuna kadar (eskiden üstte bırakılan pay yüzünden altta boşluk kalıyordu).
         '.dx-overlay-wrapper.dosya-sorgula-popup>.dx-overlay-content.dx-popup-fullscreen{max-height:none!important;height:100%!important;top:0!important}' +
         // Pencere düğmeleri: kare, simgeli

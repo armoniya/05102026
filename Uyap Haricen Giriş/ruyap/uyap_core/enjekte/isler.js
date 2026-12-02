@@ -47,7 +47,7 @@
         return x;
     }
     function bos(x) { while (x && x.firstChild) x.removeChild(x.firstChild); return x; }
-    function bildir(m) { if (window.__uyapBildirim) window.__uyapBildirim(m); }
+    function bildir(m, tur) { if (window.__uyapBildirim) window.__uyapBildirim(m, tur); }
     function gunMetni(iso) {
         const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
         return m ? m[3] + '.' + m[2] + '.' + m[1] : '';
@@ -121,7 +121,11 @@
             '#cu-isler input[type=search]{flex:1;max-width:420px}',
             '#cu-isler .i-onay{display:flex;align-items:center;gap:6px;color:var(--i-soluk);cursor:pointer;user-select:none}',
             '#cu-isler .i-d{border:1px solid var(--i-kenar);background:var(--i-yuzey);border-radius:9px;padding:7px 13px;cursor:pointer;white-space:nowrap}',
-            '#cu-isler .i-d:hover{border-color:var(--i-vurgu)}',
+            '@media (hover:hover) and (pointer:fine){#cu-isler .i-d:hover{border-color:var(--i-vurgu)}}',
+            // Basma tepkisi (01.12.2026): düğme basılınca hafifçe küçülür; tıklamanın alındığı görülür.
+            '#cu-isler .i-d{transition:transform 120ms var(--cu-ease-out,ease-out)}',
+            '#cu-isler .i-d:not([disabled]):active{transform:scale(.97)}',
+            '@media (hover:hover) and (pointer:fine){#cu-isler .i-d.ana:not([disabled]):hover{filter:brightness(1.08)}}',
             '#cu-isler .i-d.ana{background:var(--i-vurgu);border-color:var(--i-vurgu);color:var(--cu-vurgu-uzeri,#fff)}',
             '#cu-isler .i-d.kucuk{padding:4px 9px;font-size:12.5px;border-radius:8px}',
             '#cu-isler .i-d.tehlike{color:#b84444}',
@@ -133,6 +137,8 @@
             '#cu-isler .is.sec{border-color:var(--i-vurgu);box-shadow:0 0 0 2px var(--i-vurgu-zemin)}',
             '#cu-isler .is .ic{flex:1;min-width:0}',
             '#cu-isler .is .bs{font-weight:600}',
+            '#cu-isler .is .is-dp{all:unset;cursor:pointer;margin-left:8px;color:var(--i-vurgu-koyu,var(--i-yazi));text-decoration:underline;font-size:12px}',
+            '#cu-isler .is .is-dp:focus-visible{outline:2px solid var(--i-vurgu)}',
             '#cu-isler .is .alt,#cu-isler .alt{color:var(--i-soluk);font-size:12.5px}',
             '#cu-isler .is .sag{text-align:right;white-space:nowrap;font-size:12.5px;color:var(--i-soluk)}',
             '#cu-isler .oncelik{width:4px;align-self:stretch;border-radius:2px;background:var(--i-kenar)}',
@@ -508,7 +514,7 @@
                 return e('button', { sinif: 'u-d' + (b[2] ? ' ana' : ''), metin: b[0], onclick: async function(ev) {
                     const t = ev.currentTarget;
                     t.disabled = true;
-                    try { await b[1](); if (b[3]) t.disabled = false; else uyariKapat(anahtar); } catch (x) { t.disabled = false; bildir(x.message); }
+                    try { await b[1](); if (b[3]) t.disabled = false; else uyariKapat(anahtar); } catch (x) { t.disabled = false; bildir(x.message, 'hata'); }
                 } });
             }))
         ]);
@@ -638,7 +644,9 @@
             e('div', { sinif: 'oncelik p' + g.oncelik, title: ['Düşük', 'Normal', 'Yüksek'][g.oncelik] + ' öncelik' }),
             e('div', { sinif: 'ic' }, [
                 e('div', { sinif: 'bs', metin: g.baslik }),
-                dosya || g.taraf_adi ? e('div', { sinif: 'alt', metin: [dosya, g.taraf_adi].filter(Boolean).join(' · ') }) : null,
+                dosya || g.taraf_adi ? e('div', { sinif: 'alt' }, [[dosya, g.taraf_adi].filter(Boolean).join(' · '),
+                    g.dosya_id && window.__cuDosyaPenceresi ? e('button', { sinif: 'is-dp', type: 'button', metin: 'Dosya penceresi', title: 'Dosyanın kendi penceremizi aç (UYAP\'a istek atmaz)',
+                        onclick: function(ev) { ev.stopPropagation(); window.__cuDosyaPenceresi(g.dosya_id); } }) : null]) : null,
                 chipler.length ? e('div', {}, chipler) : null,
                 g.alt_sayisi ? e('div', { sinif: 'alt', metin: g.alt_biten + '/' + g.alt_sayisi + ' alt iş' }) : null
             ]),
@@ -748,7 +756,7 @@
                 return e('tr', {}, [e('td', {}, [e('b', { metin: r.baslik }), r.aktif === false ? e('span', { sinif: 'alt', metin: ' (durduruldu)' }) : null]),
                     e('td', { metin: ne }), e('td', { metin: r.sorumlu_adi }),
                     e('td', { stil: 'text-align:right' }, [e('button', { sinif: 'i-d kucuk', metin: r.aktif === false ? 'Başlat' : 'Durdur', onclick: async function() {
-                        try { await istek('tekrar_durdur', { id: r.id, aktif: r.aktif === false }); yukle(); } catch (x) { bildir(x.message); }
+                        try { await istek('tekrar_durdur', { id: r.id, aktif: r.aktif === false }); yukle(); } catch (x) { bildir(x.message, 'hata'); }
                     } })])]);
             }))
         ]));
@@ -782,7 +790,7 @@
                         baslangic: baslangic.value, gizli: gizli.checked, ayin_gunu: ayinGunu.value ? Number(ayinGunu.value) : null,
                         haftanin_gunleri: gunKutulari.filter(function(x) { return x[0].checked; }).map(function(x) { return Number(x[0].value); }) });
                     bildir('Rutin eklendi.'); d.panel = null; yukle(); ozetTazele();
-                } catch (x) { bildir(x.message); }
+                } catch (x) { bildir(x.message, 'hata'); }
             } })])
         ])]);
         goster();
@@ -855,8 +863,8 @@
                         sure_deger: Number(sure.value || 0), onay_gerekir: onay.checked, evrak_deseni: desen.value, tur: s.tur || 'is', oncelik: s.oncelik != null ? s.oncelik : 1,
                         taraf: s.taraf || '', eylem: s.eylem || '', olay_turu: s.olay_turu || '', surec_asama_id: s.surec_asama_id || null, aktif: true,
                         etiketler: s.etiketler || [], sonraki: sonraki });
-                    bildir('Şablon kaydedildi.'); d.panel = null; yukle();
-                } catch (x) { bildir(x.message); }
+                    bildir('Şablon kaydedildi.', 'tamam'); d.panel = null; yukle();
+                } catch (x) { bildir(x.message, 'hata'); }
             } })])
         ])]);
     }
@@ -921,7 +929,7 @@
                     baslik.dataset.sablondan = '1';
                     sablonYapGoster();
                     bildir('Şablon kaydedildi: ' + ad);
-                } catch (x) { bildir(x.message); }
+                } catch (x) { bildir(x.message, 'hata'); }
             } });
         function sablonYapGoster() {
             const ad = baslik.value.trim().toLocaleLowerCase('tr');
@@ -971,7 +979,7 @@
                     yukle(); ozetTazele();
                     if (kartaDon()) return;
                     if (on.ust_gorev_id) isAc(on.ust_gorev_id); else isAc(v.id);
-                } catch (x) { bildir(x.message); }
+                } catch (x) { bildir(x.message, 'hata'); }
             } })])
         ])]);
         sablonaUy();
@@ -1022,14 +1030,14 @@
         (g.ekler || []).forEach(function(ek) {
             const silebilir = y.yonetebilir || (benId != null && ek.yukleyen_id === benId);
             const ad = e('button', { sinif: 'i-d kucuk', metin: '⬇ ' + ek.ad, title: 'İndir', stil: 'max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', onclick: async function() {
-                try { await ekIndir(ek); } catch (x) { bildir(x.message); }
+                try { await ekIndir(ek); } catch (x) { bildir(x.message, 'hata'); }
             } });
             kutu.appendChild(e('div', { sinif: 'sat' }, [
                 e('span', { stil: 'min-width:0;flex:1' }, [ad]),
                 e('b', {}, [e('span', { sinif: 'alt', metin: boyutMetni(ek.boyut || 0) + (ek.yukleyen ? ' · ' + ek.yukleyen : '') }),
                     silebilir ? e('button', { sinif: 'i-d kucuk', metin: '✕', title: 'Eki sil', stil: 'margin-left:6px', onclick: async function() {
                         if (!window.confirm('"' + ek.ad + '" silinsin mi? Geri alınamaz.')) return;
-                        try { await istek('ek_sil', { id: ek.id }); isAc(g.id); } catch (x) { bildir(x.message); }
+                        try { await istek('ek_sil', { id: ek.id }); isAc(g.id); } catch (x) { bildir(x.message, 'hata'); }
                     } }) : null])
             ]));
         });
@@ -1067,7 +1075,7 @@
                     onclick: function() { window.__cuYaziBelgeAc(b.id); } })]),
                 e('b', {}, [e('span', { sinif: 'alt', metin: ust }),
                     y.calisabilir ? e('button', { sinif: 'i-d kucuk', metin: '✕', title: 'Belgeyi bu işten çıkar (belge silinmez)', stil: 'margin-left:6px', onclick: async function() {
-                        try { await istek('belge_isten_cikar', { belge: b.id, gorev: g.id }); isAc(g.id); } catch (x) { bildir(x.message); }
+                        try { await istek('belge_isten_cikar', { belge: b.id, gorev: g.id }); isAc(g.id); } catch (x) { bildir(x.message, 'hata'); }
                     } }) : null])
             ]));
         });
@@ -1103,7 +1111,7 @@
                 uygun.forEach(function(b) {
                     liste.appendChild(e('div', { sinif: 'sat' }, [e('span', { metin: b.ad }), e('b', {}, [e('span', { sinif: 'alt', metin: [b.birim_adi, b.dosya_no].filter(Boolean).join(' ') + ' · sürüm ' + b.son_surum }),
                         e('button', { sinif: 'i-d kucuk ana', metin: 'Ekle', stil: 'margin-left:6px', onclick: async function() {
-                            try { await istek('belge_ise_ekle', { belge: b.id, gorev: g.id }); bildir('Belge eklendi.'); isAc(g.id); } catch (x) { bildir(x.message); }
+                            try { await istek('belge_ise_ekle', { belge: b.id, gorev: g.id }); bildir('Belge eklendi.'); isAc(g.id); } catch (x) { bildir(x.message, 'hata'); }
                         } })])]));
                 });
             } catch (x) { bos(liste); liste.appendChild(e('div', { sinif: 'alt', metin: x.message })); }
@@ -1119,16 +1127,18 @@
         try {
             const g = await istek('gorev?id=' + id);
             d.secili = id;
+            d.belgeAc = id;   // işe tıklanınca bağlı belge de açılır (paneli yeniden çizen öteki çağrılarda açılmaz)
             isPaneli(g);
-        } catch (x) { bildir(x.message); }
+            d.belgeAc = null;
+        } catch (x) { bildir(x.message, 'hata'); }
     }
     async function durumYap(g, durum, sonuc, notu) {
         try {
             const v = await istek('durum', { id: g.id, durum: durum, sonuc: sonuc || '', not: notu || '' });
-            bildir(v.durum === 'onayda' ? 'Onaya gönderildi.' : v.durum === 'tamamlandi' ? 'İş tamamlandı.' : 'Durum güncellendi.');
+            bildir(v.durum === 'onayda' ? 'Onaya gönderildi.' : v.durum === 'tamamlandi' ? 'İş tamamlandı.' : 'Durum güncellendi.', v.durum === 'onayda' || v.durum === 'tamamlandi' ? 'tamam' : undefined);
             d.oneri = v.oneri ? Object.assign({ onceki: g.id }, v.oneri) : null;
             yukle(); ozetTazele(); isAc(g.id);
-        } catch (x) { bildir(x.message); }
+        } catch (x) { bildir(x.message, 'hata'); }
     }
 
     function isPaneli(g) {
@@ -1146,8 +1156,16 @@
                     try {
                         const v = await istek('oneriden_ac', { onceki: o.onceki, sablon_id: o.sablon_id, son_tarih: t.value, sorumlu_id: Number(s.value) });
                         d.oneri = null; bildir('Sonraki iş açıldı.'); yukle(); ozetTazele(); isAc(v.id);
-                    } catch (x) { bildir(x.message); }
+                    } catch (x) { bildir(x.message, 'hata'); }
                 } }), e('button', { sinif: 'i-d kucuk', metin: 'Gerek yok', onclick: function() { d.oneri = null; isPaneli(g); } })])]));
+        }
+        // İşe bağlı belge (02.12.2026; icra.js `__cuIsBelgesi`): "Belgeyi aç" satırı; işe tıklanınca belge sağdaki
+        // pencerede kendiliğinden açılır (talep işinde Talep | Tensip sekmeleri; kabulde "İşi tamamla").
+        if (g.dosya_id && window.__cuIsBelgesi) {
+            const sb = (d.sablonlar || []).find(function(s) { return s.id === g.sablon_id; });
+            const calisir = (g.durum === 'acik' || g.durum === 'devam') && (y.calisabilir || y.onaylayabilir);
+            const kutu = window.__cuIsBelgesi(g, sb ? sb.anahtar || '' : '', { tamamla: calisir ? function() { durumYap(g, 'tamamla'); } : null, ac: d.belgeAc === g.id });
+            if (kutu) ic.push(kutu);
         }
         // Bilgi
         const dosya = [g.birim_adi, g.dosya_no].filter(Boolean).join(' ');
@@ -1192,7 +1210,7 @@
                             const v = await istek('onay_hatirlat', { gorev: g.id, notu: n });
                             bildir('Hatırlatma gönderildi: ' + v.kime.join(', ') + '.');
                             isAc(g.id);
-                        } catch (x) { b.disabled = false; bildir(x.message); }
+                        } catch (x) { b.disabled = false; bildir(x.message, 'hata'); }
                     } }));
             }
             if (y.onaylayabilir) {
@@ -1218,7 +1236,7 @@
                     const v = await istek('ertele', { id: g.id, yeni_tarih: tarih, gerekce: gerekce.value });
                     bildir(v.uygulandi ? 'İş ' + gunMetni(tarih) + ' tarihine aktarıldı.' : 'Erteleme talebi onaya gönderildi.');
                     yukle(); ozetTazele(); isAc(g.id);
-                } catch (x) { bildir(x.message); }
+                } catch (x) { bildir(x.message, 'hata'); }
             };
             ic.push(e('div', { sinif: 'kutu' }, [e('div', { sinif: 'bolum', stil: 'margin-top:0', metin: 'Ertele' }),
                 e('div', { sinif: 'eylem', stil: 'margin-top:0' }, [
@@ -1231,7 +1249,7 @@
                 x.gerekce ? e('div', { sinif: 'alt', metin: x.gerekce }) : null,
                 y.onaylayabilir ? e('div', { sinif: 'eylem' }, [true, false].map(function(kabul) {
                     return e('button', { sinif: 'i-d kucuk' + (kabul ? ' ana' : ''), metin: kabul ? 'Kabul et' : 'Reddet', onclick: async function() {
-                        try { await istek('erteleme_karar', { id: x.id, kabul: kabul }); bildir('Kaydedildi.'); yukle(); ozetTazele(); isAc(g.id); } catch (z) { bildir(z.message); }
+                        try { await istek('erteleme_karar', { id: x.id, kabul: kabul }); bildir('Kaydedildi.', 'tamam'); yukle(); ozetTazele(); isAc(g.id); } catch (z) { bildir(z.message); }
                     } });
                 })) : e('div', { sinif: 'alt', metin: 'Karar bekleniyor.' })]));
         });
@@ -1243,7 +1261,7 @@
                 const kutucuk = e('input', { type: 'checkbox' }); kutucuk.checked = a.durum === 'tamamlandi';
                 kutucuk.disabled = !(y.calisabilir || y.onaylayabilir) || a.durum === 'iptal';
                 kutucuk.addEventListener('change', async function() {
-                    try { await istek('durum', { id: a.id, durum: kutucuk.checked ? 'tamamla' : 'acik' }); isAc(g.id); yukle(); } catch (x) { bildir(x.message); kutucuk.checked = !kutucuk.checked; }
+                    try { await istek('durum', { id: a.id, durum: kutucuk.checked ? 'tamamla' : 'acik' }); isAc(g.id); yukle(); } catch (x) { bildir(x.message, 'hata'); kutucuk.checked = !kutucuk.checked; }
                 });
                 kutu.appendChild(e('label', { sinif: 'i-onay', stil: 'color:inherit;margin:3px 0' }, [kutucuk,
                     e('span', { stil: a.durum === 'tamamlandi' ? 'text-decoration:line-through;opacity:.7' : '', metin: a.baslik + (a.sorumlu_adi && a.sorumlu_id !== g.sorumlu_id ? ' — ' + a.sorumlu_adi : '') })]));
@@ -1252,7 +1270,7 @@
                 const yeni = e('input', { type: 'text', placeholder: 'Alt iş ekle (Enter)', stil: 'width:100%;margin-top:6px' });
                 yeni.addEventListener('keydown', async function(ev) {
                     if (ev.key !== 'Enter' || !yeni.value.trim()) return;
-                    try { await istek('ac', { baslik: yeni.value.trim(), ust_gorev_id: g.id }); isAc(g.id); yukle(); } catch (x) { bildir(x.message); }
+                    try { await istek('ac', { baslik: yeni.value.trim(), ust_gorev_id: g.id }); isAc(g.id); yukle(); } catch (x) { bildir(x.message, 'hata'); }
                 });
                 kutu.appendChild(yeni);
             }
@@ -1265,7 +1283,7 @@
             hl.forEach(function(h) {
                 hk.appendChild(e('div', { sinif: 'sat' }, [e('span', { metin: '🔔 ' + kisaZaman(h.zaman) }), e('b', {}, [h.notu || '',
                     e('button', { sinif: 'i-d kucuk', metin: '✕', title: 'Hatırlatıcıyı sil', 'aria-label': 'Hatırlatıcıyı sil', stil: 'margin-left:6px', onclick: async function() {
-                        try { await istek('hatirlatici_sil', { id: h.id }); bildir('Hatırlatıcı silindi.'); isAc(g.id); yukle(); ozetTazele(); } catch (x) { bildir(x.message); }
+                        try { await istek('hatirlatici_sil', { id: h.id }); bildir('Hatırlatıcı silindi.'); isAc(g.id); yukle(); ozetTazele(); } catch (x) { bildir(x.message, 'hata'); }
                     } })])]));
             });
             if (acik) {
@@ -1280,7 +1298,7 @@
                         await istek('hatirlatici', { gorev_id: g.id, zaman: z, notu: not.value });
                         bildir('Hatırlatıcı kuruldu: ' + kisaZaman(z));
                         isAc(g.id); yukle();
-                    } catch (x) { bildir(x.message); }
+                    } catch (x) { bildir(x.message, 'hata'); }
                 } })]));
                 hk.appendChild(e('div', { sinif: 'alt', metin: 'Zamanı gelince Çoklu UYAP\'ta yalnız size uyarı çıkar.' }));
             }
@@ -1294,7 +1312,7 @@
             notKutu.appendChild(metin);
             notKutu.appendChild(e('div', { sinif: 'eylem' }, [e('button', { sinif: 'i-d kucuk', metin: 'Not ekle', onclick: async function() {
                 if (!metin.value.trim()) return;
-                try { await istek('not', { id: g.id, metin: metin.value }); isAc(g.id); } catch (x) { bildir(x.message); }
+                try { await istek('not', { id: g.id, metin: metin.value }); isAc(g.id); } catch (x) { bildir(x.message, 'hata'); }
             } })]));
         }
         ic.push(notKutu);
@@ -1306,14 +1324,14 @@
             const rolAdi = { sorumlu: 'Ek sorumlu', onaylayici: 'Onaylayıcı', izleyici: 'İzleyici' };
             (g.kisiler || []).forEach(function(k) {
                 kk.appendChild(e('div', { sinif: 'sat' }, [e('span', { metin: rolAdi[k.rol] || k.rol }), e('b', {}, [kisiAdi(k.id) || k.ad, y.yonetebilir ? e('button', { sinif: 'i-d kucuk', metin: '✕', stil: 'margin-left:6px', onclick: async function() {
-                    try { await istek('kisi_cikar', { id: g.id, kullanici: k.id, rol: k.rol }); isAc(g.id); } catch (x) { bildir(x.message); }
+                    try { await istek('kisi_cikar', { id: g.id, kullanici: k.id, rol: k.rol }); isAc(g.id); } catch (x) { bildir(x.message, 'hata'); }
                 } }) : null])]));
             });
             if (y.yonetebilir) {
                 const kisi = e('select', {}, d.kisiler.map(function(k) { return secenek(k.id, k.ad, ''); }));
                 const rol = e('select', {}, [secenek('onaylayici', 'Onaylayıcı', ''), secenek('sorumlu', 'Ek sorumlu', ''), secenek('izleyici', 'İzleyici', '')]);
                 kk.appendChild(e('div', { sinif: 'eylem' }, [kisi, rol, e('button', { sinif: 'i-d kucuk', metin: 'Ekle', onclick: async function() {
-                    try { await istek('kisi_ekle', { id: g.id, kullanici: Number(kisi.value), rol: rol.value }); isAc(g.id); } catch (x) { bildir(x.message); }
+                    try { await istek('kisi_ekle', { id: g.id, kullanici: Number(kisi.value), rol: rol.value }); isAc(g.id); } catch (x) { bildir(x.message, 'hata'); }
                 } })]));
             }
             ic.push(kk);
@@ -1341,7 +1359,7 @@
                         if (Number(sorumlu.value) !== g.sorumlu_id) gv.sorumlu_id = Number(sorumlu.value);
                         if (onay.checked !== g.onay_gerekir) gv.onay_gerekir = onay.checked;
                     }
-                    try { await istek('guncelle', gv); bildir('Kaydedildi.'); yukle(); isAc(g.id); } catch (x) { bildir(x.message); }
+                    try { await istek('guncelle', gv); bildir('Kaydedildi.', 'tamam'); yukle(); isAc(g.id); } catch (x) { bildir(x.message, 'hata'); }
                 } })])]));
             ic.push(e('button', { sinif: 'i-d kucuk', metin: 'Düzenle', stil: 'margin-bottom:10px', onclick: function(ev) { dz.style.display = dz.style.display ? '' : 'none'; ev.currentTarget.remove(); } }));
             ic.push(dz);
@@ -1358,6 +1376,9 @@
         if (g.tur !== 'is') chipler.push(e('span', { sinif: 'chip', metin: adlar(d.sabitler && d.sabitler.turler, g.tur) }));
         etiketCipleri(g.etiketler).forEach(function(c) { chipler.push(c); });
         const dugmeler = [];
+        if (g.dosya_id && window.__cuDosyaPenceresi) dugmeler.push(e('button', { sinif: 'i-d kucuk', metin: 'Dosya penceresi',
+            title: 'Dosyanın kendi penceremizi açar (Nedir / Ne oldu / Ne yapılacak). UYAP\'a istek atmaz; İş Listesi görev çubuğuna iner.',
+            onclick: function() { window.__cuDosyaPenceresi(g.dosya_id); } }));
         if (g.uyap_karti) dugmeler.push(e('button', { sinif: 'i-d kucuk', metin: 'UYAP\'ta aç', title: 'Dosyayı UYAP\'ta bulup kartını açar', onclick: function() { uyaptaAc(g.uyap_karti); } }));
         if (g.ust_gorev_id) dugmeler.push(e('button', { sinif: 'i-d kucuk', metin: 'Ana iş', onclick: function() { isAc(g.ust_gorev_id); } }));
         d.panel = { baslik: g.baslik, chipler: chipler, dugmeler: dugmeler, icerik: ic };

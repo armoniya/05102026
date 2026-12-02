@@ -38,7 +38,7 @@
     const asilSecici = window.showSaveFilePicker;
     const asilOlustur = URL.createObjectURL;
 
-    function bildir(m) { try { if (window.__uyapBildirim) window.__uyapBildirim(m); } catch (x) {} }
+    function bildir(m, tur) { try { if (window.__uyapBildirim) window.__uyapBildirim(m, tur); } catch (x) {} }
     function uzanti(ad) { const m = /\.([a-z0-9]{1,6})$/i.exec(ad || ''); return m ? m[1].toLowerCase() : ''; }
     function tur(ad, varsayilan) { return TURLER[uzanti(ad)] || varsayilan || 'application/octet-stream'; }
     function etiketi(u) { return u === 'tif' ? 'TIFF' : u === 'htm' ? 'HTML' : u === 'jpeg' ? 'JPG' : (u || 'UDF').toUpperCase(); }
@@ -453,20 +453,21 @@
             + '.cu-bk-grup[hidden]{display:none}'
             + '.cu-bk-ayrac{width:1px;height:22px;background:var(--cu-t-kenar,rgba(0,0,0,.15))}'
             + '.cu-bk button{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 11px;border-radius:8px;cursor:pointer;white-space:nowrap;'
-            + 'font:600 12.5px/1 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;transition:filter .1s,background .1s;'
+            + 'font:600 12.5px/1 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;transition:filter .1s,background .1s,transform 120ms var(--cu-ease-out,ease-out);'
             + 'color:var(--cu-vurgu-koyu,var(--cu-vurgu,#1d4ed8));background:var(--cu-t-yuzey,#fff);border:1px solid var(--cu-vurgu-kenar,rgba(var(--cu-vurgu-rgb,37,99,235),.45))}'
-            + '.cu-bk button:hover{background:var(--cu-vurgu-zemin,rgba(var(--cu-vurgu-rgb,37,99,235),.1))}'
+            + '@media (hover:hover) and (pointer:fine){.cu-bk button:hover{background:var(--cu-vurgu-zemin,rgba(var(--cu-vurgu-rgb,37,99,235),.1))}.cu-bk button.cu-bk-paylas:hover{filter:brightness(1.1)}}'
             + '.cu-bk button.cu-bk-paylas{color:var(--cu-vurgu-uzeri,#fff);background:var(--cu-vurgu,#2563eb);border-color:var(--cu-vurgu,#2563eb)}'
-            + '.cu-bk button.cu-bk-paylas:hover{filter:brightness(1.1)}'
-            + '.cu-bk button.cu-bk-tamam,.cu-bk button.cu-bk-tamam:disabled{color:var(--cu-vurgu-yazi,#fff);background:var(--cu-vurgu-koyu,var(--cu-vurgu,#1d4ed8));border-color:var(--cu-vurgu-koyu,var(--cu-vurgu,#1d4ed8));opacity:1}'
+                        + '.cu-bk button.cu-bk-tamam,.cu-bk button.cu-bk-tamam:disabled{color:var(--cu-vurgu-yazi,#fff);background:var(--cu-vurgu-koyu,var(--cu-vurgu,#1d4ed8));border-color:var(--cu-vurgu-koyu,var(--cu-vurgu,#1d4ed8));opacity:1}'
+            + '.cu-bk button:not([disabled]):active{transform:scale(.97)}'
             + '.cu-bk button:focus-visible{outline:2px solid var(--cu-vurgu,#2563eb);outline-offset:2px}'
             + '.cu-bk button[disabled]{opacity:.6;cursor:progress;filter:none}'
             + '.cu-bk svg{flex:none}'
             + '#cu-pano-uyari{position:fixed;z-index:2147483647;max-width:340px;border-radius:12px;overflow:hidden;cursor:default;'
             + 'background:var(--cu-t-yuzey,#fff);color:var(--cu-t-yazi,#1f2937);border:1px solid var(--cu-vurgu-kenar,rgba(var(--cu-vurgu-rgb,37,99,235),.45));'
             + 'box-shadow:0 10px 30px rgba(0,0,0,.22),0 2px 6px rgba(0,0,0,.12);font:13px/1.4 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;'
-            + 'opacity:0;transform:translateY(-6px) scale(.97);transition:opacity .2s,transform .2s}'
-            + '#cu-pano-uyari.cu-pu-acik{opacity:1;transform:none}'
+            + 'opacity:0;transform:translateY(-6px) scale(.97);transition:opacity 140ms ease-out,transform 140ms ease-out}'
+            + '#cu-pano-uyari.cu-pu-acik{opacity:1;transform:none;transition:opacity 200ms var(--cu-ease-out,ease-out),transform 200ms var(--cu-ease-out,ease-out)}'
+            + '@media (prefers-reduced-motion:reduce){#cu-pano-uyari{transform:none!important}.cu-bk button:not([disabled]):active{transform:none}}'
             + '#cu-pano-uyari .cu-pu-ic{display:flex;gap:11px;align-items:flex-start;padding:12px 14px}'
             + '#cu-pano-uyari .cu-pu-simge{flex:none;width:28px;height:28px;border-radius:50%;background:var(--cu-vurgu,#2563eb);color:var(--cu-vurgu-uzeri,#fff);'
             + 'display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px}'

@@ -92,38 +92,39 @@ fn stdout_arayuze_akit() {
     });
 }
 
-/// Windows: GUI programında println! hiçbir yere gitmiyordu. stdout/stderr bir boruya yönlendirilir; okuyucu
-/// iş parçacığı her satırı şifreli günlüğe yazar, "[" ile başlayan durum satırlarını arayüze iletir
-/// (bağlantı durumu / hata kodu buradan çıkar). Rust'ın stdout'u her yazımda GetStdHandle'ı sorar. 2026-11-14.
+/// Windows: GUI programında println! hiçbir yere gitmiyordu. Paketin println!/eprintln! satırları bekleme
+/// yapmayan bir kanala gider (bkz. `crate::cikti`); bir iş parçacığı "[" ile başlayan durum satırlarını arayüze
+/// iletir (bağlantı durumu / hata kodu buradan çıkar), ayrı bir iş parçacığı her satırı şifreli günlüğe yazar.
+///
+/// 14.11–01.12.2026 arası stdout bir boruya yönlendiriliyordu. Bazı açılışlarda yazanlar stdout kilidinde
+/// takıldı: satırlar boruya hiç ulaşmadı, signaling görevi donup yeniden bağlanmadı, arayüz "Bağlanıyor"da kaldı.
+/// Artık stdout kullanılmıyor; günlük yazımı takılsa bile arayüz ve bağlantı etkilenmez.
 #[cfg(windows)]
 fn stdout_arayuze_akit() {
-    use std::io::{BufRead, BufReader};
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-    use windows_sys::Win32::System::Pipes::CreatePipe;
-    let mut okur = std::ptr::null_mut();
-    let mut yazar = std::ptr::null_mut();
-    // SAFETY: CreatePipe iki yeni tanıtıcı döndürür; yazar uç süreç boyunca std tanıtıcısı olarak kalır,
-    // okur ucun sahipliği tek bir File'a devredilir.
-    let okur_dosya = unsafe {
-        if CreatePipe(&mut okur, &mut yazar, std::ptr::null(), 0) == 0 {
-            return;
-        }
-        SetStdHandle(STD_OUTPUT_HANDLE, yazar);
-        SetStdHandle(STD_ERROR_HANDLE, yazar);
-        std::fs::File::from_raw_handle(okur as _)
-    };
+    let (tx, rx) = mpsc::channel::<String>();
+    if !crate::cikti::hedef_kur(tx) {
+        return;
+    }
+    let (gunluk_tx, gunluk_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        for satir in BufReader::new(okur_dosya).split(b'\n') {
-            let Ok(b) = satir else { break };
-            let s = String::from_utf8_lossy(&b);
-            let s = s.trim();
-            crate::sifreli_gunluk::yaz(s);
-            if s.starts_with('[') {
-                if let Some(tx) = UI_LOG_TX.lock().unwrap().as_ref() {
-                    let _ = tx.send(format!("{s}\n"));
+        for parca in rx {
+            for satir in parca.lines() {
+                let s = satir.trim();
+                if s.is_empty() {
+                    continue;
                 }
+                if s.starts_with('[') {
+                    if let Some(tx) = UI_LOG_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        let _ = tx.send(format!("{s}\n"));
+                    }
+                }
+                let _ = gunluk_tx.send(s.to_string());
             }
+        }
+    });
+    std::thread::spawn(move || {
+        for s in gunluk_rx {
+            crate::sifreli_gunluk::yaz(&s);
         }
     });
 }
@@ -1241,6 +1242,7 @@ impl UyapApp {
         let lan_share = self.lan_share_var;
 
         std::thread::spawn(move || {
+            println!("paylaşım adımı: iş parçacığı açıldı");
             let rt = match crate::build_tokio_runtime() {
                 Ok(r) => r,
                 Err(e) => {
@@ -3148,8 +3150,13 @@ pub(crate) fn uyap_tarayicida_ac(log_tx: Option<Sender<String>>) {
             return;
         }
         let url = crate::yerel_giris::tarayici_giris_url(LOCAL_PORT, "/giris", 3.0);
+        // cmd /C start adresteki '&' işaretini komut ayıracı sayıp adresi kesiyordu ('hedef' is not recognized…;
+        // tarayıcıya eksik adres gidiyordu). Adres cmd'den geçmeden varsayılan tarayıcıyla açılır. 01.12.2026.
         let res = if cfg!(windows) {
-            Command::new("cmd").args(["/C", "start", "", &url]).creation_flags_win().spawn()
+            Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", &url])
+                .creation_flags_win()
+                .spawn()
         } else {
             Command::new("xdg-open").arg(&url).spawn()
         };

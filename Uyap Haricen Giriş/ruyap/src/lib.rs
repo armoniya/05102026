@@ -27,6 +27,47 @@ pub fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// Paketin `println!` / `eprintln!` çıktısı için hedef (01.12.2026).
+///
+/// Masaüstü programında (Windows) bu satırlar eskiden stdout'a, oradan bir boruya ve okuyucu iş parçacığına
+/// gidiyordu. Bazı açılışlarda yazan iş parçacıkları süreç genelindeki stdout kilidinde takılıyordu. Sonuç:
+/// signaling görevi "bağlantı koptu" yazarken donup yeniden bağlanmıyor, durum satırları ekrana ve şifreli
+/// günlüğe hiç ulaşmıyordu ("paylaşım açılmadı"). Hedef kurulduysa satır bekleme yapmayan bir kanala gider;
+/// kurulmadıysa (komut satırı araçları, testler, Linux) std'nin kendi yazdırması kullanılır.
+pub mod cikti {
+    use std::sync::mpsc::Sender;
+    use std::sync::OnceLock;
+
+    static HEDEF: OnceLock<Sender<String>> = OnceLock::new();
+
+    /// Satırların gideceği kanalı kurar (bir kez); sonraki çağrılar yok sayılır.
+    pub fn hedef_kur(tx: Sender<String>) -> bool {
+        HEDEF.set(tx).is_ok()
+    }
+
+    #[doc(hidden)]
+    pub fn yaz(satir: String, hata: bool) {
+        match HEDEF.get() {
+            Some(tx) => {
+                let _ = tx.send(satir);
+            }
+            None if hata => ::std::eprint!("{satir}"),
+            None => ::std::print!("{satir}"),
+        }
+    }
+}
+
+// Paket içindeki bütün `println!` / `eprintln!` çağrıları bu tanımlara düşer (metinsel kapsam: aşağıda
+// tanımlanan bütün modüller). Bkz. [`cikti`].
+macro_rules! println {
+    () => { $crate::cikti::yaz(::std::string::String::from("\n"), false) };
+    ($($a:tt)*) => { $crate::cikti::yaz(::std::format!("{}\n", ::std::format_args!($($a)*)), false) };
+}
+macro_rules! eprintln {
+    () => { $crate::cikti::yaz(::std::string::String::from("\n"), true) };
+    ($($a:tt)*) => { $crate::cikti::yaz(::std::format!("{}\n", ::std::format_args!($($a)*)), true) };
+}
+
 pub mod runtime;
 pub use runtime as _runtime;
 
@@ -37,9 +78,11 @@ pub mod udf_converter;
 pub mod belge_disk;
 pub mod belge_veri;
 pub mod udf_alan;
+pub mod udf_oku;
 pub mod udf_pdf;
 pub mod paylas_win;
 pub mod pdf_birlestir;
+pub mod pdf_metin;
 pub mod py_cevir;
 pub mod tiff_pdf;
 pub mod udf_signer;
@@ -61,8 +104,32 @@ pub mod is_listesi;
 pub mod is_otomatik;
 pub mod icra_tebligatlar;
 pub mod icra_dosyalar;
+pub mod icra_bag;
+pub mod borclu_sorgu;
+pub mod sorgu_varlik;
+pub mod sorgu_sgk;
 pub mod icra_kesinlestirme;
 pub mod icra_listeler;
+pub mod icra_sorgu_liste;
+pub mod icra_sorgu_sira;
+pub mod icra_sorgu_tur;
+pub mod banka_cevabi;
+pub mod icra_haciz_belge;
+pub mod icra_haciz_evrak;
+pub mod icra_haciz_indir;
+pub mod icra_haciz_kayit;
+pub mod icra_haciz_liste;
+pub mod icra_haciz_varlik;
+pub mod icra_haciz_gecmis;
+pub mod icra_mali;
+pub mod icra_iletisim;
+pub mod dosya_pdf;
+pub mod maas_haczi;
+pub mod maas_haczi_gonder;
+pub mod banka_haczi_gonder;
+pub mod evrak_belge;
+pub mod talep_gonder;
+pub mod icra_haciz_zincir;
 pub mod icra_mernis;
 pub mod uyap_proxy;
 // Büro veritabanı (ofis bilgisayarında gömülü PostgreSQL) — 2026-11-15
@@ -73,6 +140,7 @@ pub mod icra_kayit;
 pub mod icra_tarama;
 pub mod icra_durum;
 pub mod icra_api;
+pub mod dosya_arama;
 pub mod iban;
 pub mod antet;
 pub mod oturum_al;
@@ -97,6 +165,7 @@ pub mod esas_no;
 pub mod evrak_toplu;
 pub mod gerekceli_karar;
 pub mod icra_guncelle;
+pub mod icra_degisiklik;
 pub mod ipotek;
 pub mod job_handlers;
 pub mod jobs;

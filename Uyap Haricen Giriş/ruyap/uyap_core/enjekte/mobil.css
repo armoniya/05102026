@@ -273,8 +273,8 @@ html.cu-mobil .dosya-sorgula-popup .cu-sk {
     pointer-events: none; }
 .cu-sk-madde {
     display: flex; flex-direction: row-reverse; align-items: center; gap: 10px; padding: 0; border: 0; background: none;
-    cursor: pointer; opacity: 0; transform: translateY(14px) scale(.85); transform-origin: left bottom;
-    transition: opacity .16s, transform .16s; transition-delay: calc(var(--cu-sk-i, 0) * 22ms); -webkit-tap-highlight-color: transparent; }
+    cursor: pointer; opacity: 0; transform: translateY(8px) scale(.95); transform-origin: left bottom;
+    transition: opacity .16s var(--cu-ease-out, ease-out), transform .16s var(--cu-ease-out, ease-out); transition-delay: var(--cu-sk-g, 0ms); -webkit-tap-highlight-color: transparent; }
 .cu-sk.acik .cu-sk-liste, .cu-sk.acik .cu-sk-madde { pointer-events: auto; }
 .cu-sk.acik .cu-sk-madde { opacity: 1; transform: none; }
 .cu-sk-yuv {
@@ -301,6 +301,10 @@ html[data-cu-tema="gunes"] .cu-sk-madde.secili .cu-sk-yuv,
 html[data-cu-tema="gunes"] .cu-sk-madde.secili .cu-sk-ad {
     background: var(--cu-marka-alt, #f7c948) !important; color: var(--cu-cubuk-yazi, #3b2f0b) !important; }
 .cu-sk-madde:active .cu-sk-yuv { transform: scale(.94); }
+/* Az hareket tercihi (işletim sistemi ayarı): menü yalnız belirir, kaymaz ve dönmez. */
+@media (prefers-reduced-motion: reduce) {
+    .cu-sk-madde { transform: none !important; transition-delay: 0ms !important; }
+    .cu-sk-ana svg { transform: none !important; } }
 /* Belge listesinin son satırları düğmenin altında kalmasın */
 html.cu-mobil .dosya-sorgula-popup:not([data-cu-me="belge"]) .cu-sk-tp .dx-multiview-item-content:not(.cu-sk-tp .dx-tabpanel .dx-multiview-item-content) {
     padding-bottom: 76px; box-sizing: border-box; }
@@ -373,3 +377,11 @@ html.cu-mobil #uyap-acma-uyarisi { left: 10px !important; right: 10px !important
 @media (pointer: coarse) {
     html.cu-mobil :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea, .dx-texteditor-input) { font-size: 16px !important; }
 }
+
+/* ══ TELEFON DOKUNUŞU (01.12.2026, mobile-native) ══
+   Dokunulan öğede gri/mavi parlama yok (basma tepkisi :active ile veriliyor); düğmelerde çift dokunma
+   yakınlaştırması için beklenen ~300 ms gecikme yok; basılı tutunca düğme yazısı seçilmez (içerik metni
+   seçilebilir kalır). Yatay çevirmede yazı kendiliğinden büyümez. */
+html.cu-mobil { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+html.cu-mobil :is(button, a, [role="button"], .dx-button, .dx-tab, .dx-item) { touch-action: manipulation; }
+html.cu-mobil :is(button, [role="button"], .dx-button, .dx-tab) { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }

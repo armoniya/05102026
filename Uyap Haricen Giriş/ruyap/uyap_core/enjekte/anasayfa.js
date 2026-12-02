@@ -8,7 +8,10 @@
 //   3. satır  "2026/1234" tek kutusu + Sorgula; sağda UYAP'ın menü arama kutusu (küçültülmüş)
 // Sonuç (kullanıcı kararı): tek dosya → UYAP'ın kartı ana sayfada açılır; birden çok → Dosya
 // Sorgulama sayfasına (yenilemeden) geçilir, form doldurulup UYAP'ın kendi sorgusu çalışır.
-// Yargı birimi seçilmeden arama "Yakında" (veritabanından arama ileride, UyapMasa'daki gibi).
+// Yargı birimi seçilmeden arama (1.12.2026): programın veritabanında, bütün dosyalarda (açık + kapalı, her yargı
+// türü) dosya numarası ve / veya taraf adıyla (`/__cu__/veri/dosya_ara`, UYAP'a istek atmaz). Tek sonuç doğrudan
+// açılır; birden çok sonuç kendi penceremizde listelenir ("Dosya görüntüle": icra dosyası bizim dosya penceremizde,
+// öteki türler UYAP'ın kartında). Birim seçiliyken UYAP yanıt vermezse aynı arama veritabanında yapılır.
 //
 // UYAP'ın menü arama bileşeni (#searchId) KALDIRILMAZ: kartı açan kanca onun içinde (bkz.
 // uyapKartiAc); yalnız küçültülüp sağ sütuna alınır. Banner arka planı (.dash-back, sabit konumlu
@@ -146,6 +149,46 @@
             '.cu-ana-dugme:hover{background:var(--cu-vurgu-zemin)}.cu-ana-dugme:disabled{opacity:.6;cursor:default}',
             '.cu-ana-mesaj{flex-basis:100%;text-align:center;font-size:12px;color:#fde68a;min-height:16px;margin-top:2px}',
             '.cu-ana-mesaj.hata{color:#fecaca}.cu-ana-mesaj.yakinda{color:#bfdbfe}',
+            // Veritabanı arama sonuçları penceresi (1.12.2026): temanın yüzey / yazı / vurgu değişkenleri; Koyu temada
+            // deri değişkenleri olmadığı için kendi koyu tonları.
+            '.cu-dap-ortu{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:rgba(15,18,28,.45)}',
+            '.cu-dap{--y:var(--cu-t-yuzey,#fff);--z:var(--cu-t-serit,#f4f5f8);--k:var(--cu-t-kenar,#dde1e7);--m:var(--cu-t-yazi,#1f2937);',
+              '--s:color-mix(in srgb,var(--m) 80%,var(--y));--v:var(--cu-vurgu,#2d4596);--vu:var(--cu-vurgu-uzeri,#fff);--vy:var(--cu-vurgu-yazi,#1f2f70);--vb:var(--cu-vurgu-koyu,#1f3277);--vz:var(--cu-vurgu-zemin,#e8ecf8);',
+              'display:flex;flex-direction:column;width:min(1180px,100%);max-height:100%;background:var(--y);color:var(--m);border:1px solid var(--k);border-radius:12px;',
+              'box-shadow:0 18px 50px rgba(0,0,0,.28);overflow:hidden;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}',
+            'html[data-cu-tema="koyu"] .cu-dap{--y:#1f2433;--z:#262c3e;--k:#373f58;--m:#e6e9f2;--v:var(--cu-vurgu-orta,#4a64b8);--vb:var(--cu-vurgu-orta,#4a64b8);--vu:#fff;--vy:#dfe5ff;--vz:#2b3350}',
+            '.cu-dap-bas{display:flex;align-items:flex-start;gap:12px;padding:14px 18px 10px;border-bottom:1px solid var(--k);box-shadow:inset 0 3px 0 var(--v)}',
+            '.cu-dap-bas h2{margin:0;font-size:16px;font-weight:700;color:var(--m)}',
+            '.cu-dap-bas p{margin:3px 0 0;font-size:12px;color:var(--s)}',
+            '.cu-dap-kapat{margin-left:auto;flex:none;width:32px;height:32px;border:1px solid var(--k);border-radius:8px;background:transparent;color:var(--m);font-size:18px;line-height:1;cursor:pointer}',
+            '.cu-dap-kapat:hover{background:var(--z)}',
+            '.cu-dap-govde{flex:1 1 auto;min-height:0;overflow:auto}',
+            '.cu-dap table{width:100%;border-collapse:separate;border-spacing:0;table-layout:auto}',
+            '.cu-dap th{position:sticky;top:0;z-index:1;background:var(--z);color:var(--m);text-align:left;vertical-align:top;font-size:12px;font-weight:700;padding:8px 10px 7px;border-bottom:1px solid var(--k);white-space:nowrap}',
+            '.cu-dap th .cu-dap-sir{cursor:pointer;user-select:none}.cu-dap th .cu-dap-sir:hover{color:var(--vy)}',
+            'html[data-cu-tema="koyu"] .cu-dap th .cu-dap-sir:hover{color:var(--cu-vurgu-parlak,#8ea2e6)}',
+            '.cu-dap th input{display:block;width:100%;min-width:70px;margin-top:5px;padding:4px 7px;border:1px solid var(--k);border-radius:6px;background:var(--y);color:var(--m);font-family:inherit;font-size:12px;font-weight:400;outline:none}',
+            '.cu-dap th input:focus{border-color:var(--v);box-shadow:0 0 0 2px color-mix(in srgb,var(--v) 25%,transparent)}',
+            '.cu-dap td{padding:8px 10px;border-bottom:1px solid var(--k);vertical-align:top;color:var(--m)}',
+            '.cu-dap tbody tr:hover td{background:color-mix(in srgb,var(--v) 6%,var(--y))}',
+            '.cu-dap td.no{font-weight:700;white-space:nowrap}.cu-dap td.mah{min-width:150px}.cu-dap td.taraf{min-width:260px}',
+            '.cu-dap .t{margin:0 0 3px}.cu-dap .t:last-child{margin:0}.cu-dap .t b{font-weight:600;color:var(--s)}',
+            '.cu-dap .t .vk{display:block;padding-left:12px;font-size:12px;color:var(--s)}',
+            '.cu-dap .t.eski{opacity:.6}',
+            '.cu-dap .silik{color:var(--s);font-style:italic}',
+            '.cu-dap .cip{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap;',
+              'background:var(--cu-d-notr-zemin,#eef0f3);color:var(--cu-d-notr-yazi,#3a4250)}',
+            '.cu-dap .cip.acik{background:var(--cu-d-iyi-zemin,#e2eee3);color:var(--cu-d-iyi-yazi,#2d6236)}',
+            '.cu-dap-gor{padding:6px 12px;border:0;border-radius:7px;background:var(--vb);color:var(--vu);font-family:inherit;font-size:12px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer}',
+            '.cu-dap-gor:hover{filter:brightness(1.1)}.cu-dap-gor:focus-visible{outline:2px solid var(--v);outline-offset:2px}',
+            '.cu-dap-ayak{padding:8px 18px;border-top:1px solid var(--k);font-size:12px;color:var(--s);background:var(--z)}',
+            '.cu-dap-bos{padding:28px;text-align:center;color:var(--s)}',
+            // Telefon: her dosya bir kart; başlık süzgeçleri gizli (arama kutusu yeter).
+            '@media (max-width:700px){.cu-dap-ortu{padding:8px}.cu-dap{border-radius:10px}.cu-dap thead{display:none}',
+              '.cu-dap table,.cu-dap tbody,.cu-dap tr,.cu-dap td{display:block;width:auto}',
+              '.cu-dap tr{padding:10px 12px;border-bottom:1px solid var(--k)}.cu-dap td{padding:2px 0;border:0;min-width:0!important}',
+              '.cu-dap td[data-ad]::before{content:attr(data-ad) ": ";color:var(--s);font-size:12px}',
+              '.cu-dap td.gor{padding-top:8px}.cu-dap-gor{width:100%;padding:9px}}',
             // Bildirimler + Yaklaşan Duruşmalar: "ajanda" görünümü (kullanıcı kararı 2026-11-11); UYAP'ın kartları yerinde.
             'body.cu-ana :is(.notify-area,.tour-6) .hedef-card{border-radius:10px!important;border:1px solid var(--cu-t-kenar,rgba(127,127,127,.2))!important;box-shadow:0 1px 3px rgba(0,0,0,.06)!important;overflow:hidden}',
             'body.cu-ana :is(.notify-area,.tour-6) span.fs-6{display:inline-block;font-size:14px!important;font-weight:600;padding-left:9px;border-left:3px solid var(--cu-vurgu);line-height:1.2}',
@@ -248,7 +291,8 @@
         el.no = e('input', 'cu-ana-girdi cu-ana-no');
         el.no.type = 'text';
         el.no.autocomplete = 'off';
-        el.no.placeholder = 'Dosya No: 2026/1234 — ya da "İzmir 15. İcra Dairesi 2026/1234" yapıştırın';
+        el.no.placeholder = 'Dosya No (2026/1234) ya da taraf adı — birim seçmezseniz büro veritabanında aranır';
+        el.no.title = 'Yargı birimi seçmeden: dosya numarası ve / veya taraf adı, programın veritabanındaki bütün dosyalarda (açık ve kapalı) aranır; UYAP\'a istek gitmez.\nBirim seçiliyse UYAP\'ta aranır. "İzmir 15. İcra Dairesi 2026/1234" de yapıştırılabilir.';
         el.sorgula = e('button', 'cu-ana-dugme', 'Sorgula');
         el.sorgula.type = 'button';
         el.mesaj = e('div', 'cu-ana-mesaj');
@@ -448,7 +492,7 @@
         if (sorguda) return;
         const m = /(\d{4})\s*\/\s*(\d{1,8})(?!\d)/.exec(el.no.value);
         const yil = m ? Number(m[1]) : 0;
-        if (!d.birim) { mesaj('Yakında: yargı birimi seçmeden, programın veritabanından dosya arama.', 'yakinda'); return; }
+        if (!d.birim) { vtAra(el.no.value); return; }
         if (!m || yil < 1900 || yil > new Date().getFullYear() + 1) { mesaj('Dosya numarasını 2026/1234 biçiminde yazın.', 'hata'); el.no.focus(); return; }
         sorguda = true;
         el.sorgula.disabled = true;
@@ -459,7 +503,9 @@
             const l = Array.isArray(j) && Array.isArray(j[0]) ? j[0] : (Array.isArray(j) ? j : []);
             const kayitlar = l.filter(function(x) { return x && x.dosyaId; });
             if (!Array.isArray(j)) {
-                mesaj((j && (j.error || j.message)) || 'UYAP sorguyu yanıtlamadı.', 'hata');
+                mesaj(((j && (j.error || j.message)) || 'UYAP sorguyu yanıtlamadı.') + ' Veritabanında aranıyor…', 'hata');
+                sorguda = false;
+                await vtAra((d.mahkeme ? d.mahkeme.ad + ' ' : '') + m[1] + '/' + m[2], true);
             } else if (!kayitlar.length) {
                 mesaj('Dosya bulunamadı' + (d.kapali ? ' (kapalı dosyalarda arandı).' : ' (açık dosyalarda arandı; kapalıysa durumu "Kapalı" yapın).'), 'hata');
             } else if (kayitlar.length === 1) {
@@ -469,19 +515,217 @@
                 if (window.__uyapKartiAcDogrudan && window.__uyapKartiAcDogrudan(kart)) mesaj('');
                 else mesaj('Dosya kartı açılamadı (UYAP sayfası değişmiş olabilir).', 'hata');
             } else {
-                mesaj(kayitlar.length + ' dosya bulundu; Dosya Sorgulama listesine geçiliyor…');
-                history.pushState({}, '', '/dosya-sorgulama');
-                window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));
-                const hata = await S().formuDoldurVeSorgula({ tur: d.tur, birim: d.birim, mahkeme: d.mahkeme ? d.mahkeme.id : '',
-                                                              kapali: d.kapali, yil: yil, sira: Number(m[2]) });
-                if (hata && window.__uyapBildirim) window.__uyapBildirim(hata + ' Değerleri elle seçip Sorgula\'ya basın.');
+                // Birden çok dosya: UYAP'ın Dosya Sorgulama listesine geçmek yerine birim seçilmeden yapılan aramadaki
+                // pencerenin aynısı (kullanıcı isteği 01.12.2026). Kayıtlar UYAP'ın yanıtından; taraflar ve icra
+                // dosyasının büro kimliği aynı numarayla büro veritabanından (yerel, UYAP'a ek istek yok).
+                await uyapSonuclariniGoster(kayitlar, m[1] + '/' + m[2]);
             }
         } catch (err) {
-            mesaj('Sorgu yapılamadı: ' + (err && err.message || err), 'hata');
+            // UYAP'a ulaşılamadı (sistem kapalı / oturum düştü): aynı arama büro veritabanında.
+            sorguda = false;
+            await vtAra((d.mahkeme ? d.mahkeme.ad + ' ' : '') + m[1] + '/' + m[2], true);
         } finally {
             sorguda = false;
             if (el.sorgula) el.sorgula.disabled = false;
         }
+    }
+
+    // ── Veritabanında arama (1.12.2026) ──
+    // Bütün dosyalar (açık + kapalı, her yargı türü); numara ve / veya taraf adı. UYAP'a istek atmaz.
+    async function vtAra(metin, uyapYok) {
+        const q = String(metin || '').replace(/\s+/g, ' ').trim();
+        if (!q) { mesaj('Dosya numarasını (2026/1234) ya da bir taraf adını yazın.', 'hata'); el.no.focus(); return; }
+        if (sorguda) return;
+        sorguda = true;
+        el.sorgula.disabled = true;
+        const onEk = uyapYok ? 'UYAP yanıt vermedi; ' : '';
+        mesaj(onEk + 'Büro veritabanında aranıyor…');
+        try {
+            let j = null;
+            try {
+                const r = await fetch('/__cu__/veri/dosya_ara?q=' + encodeURIComponent(q), { cache: 'no-store', credentials: 'same-origin' });
+                j = await r.json();
+            } catch (x) { throw new Error('Büro veritabanına ulaşılamadı.'); }
+            if (!j || !j.ok) throw new Error((j && j.error) || 'Büro veritabanı yanıt vermedi.');
+            const l = j.veri.sonuclar || [];
+            if (!l.length) {
+                mesaj(onEk + 'Veritabanında bulunamadı (açık ve kapalı bütün dosyalarda arandı). Taraf adı yalnız taraf bilgisi alınmış dosyalarda aranabilir.', 'hata');
+            } else if (l.length === 1) {
+                mesaj('');
+                await dosyaGoruntule(l[0]);
+            } else {
+                mesaj(onEk + l.length + (j.veri.fazla ? '+' : '') + ' dosya bulundu.');
+                sonucPenceresi(q, j.veri);
+            }
+        } catch (err) {
+            mesaj(onEk + (err && err.message || err), 'hata');
+        } finally {
+            sorguda = false;
+            if (el.sorgula) el.sorgula.disabled = false;
+        }
+    }
+
+    // Birim seçiliyken UYAP'ın bulduğu birden çok dosya, veritabanı aramasındaki pencerede gösterilir.
+    async function uyapSonuclariniGoster(kayitlar, no) {
+        const secili = function(s) { const o = s && s.options[s.selectedIndex]; return o && o.value ? o.textContent.trim() : ''; };
+        const yargi = secili(el.tur), birim = secili(el.birim);
+        const ad = function(x) { return kucuk(String(x || '')).replace(/\s+/g, ' ').trim(); };
+        // Büro kayıtları (taraflar, icra dosyasının kimliği): aynı numara, yerel arama. Ulaşılamazsa taraflar boş kalır.
+        let vt = [];
+        try {
+            const r = await fetch('/__cu__/veri/dosya_ara?q=' + encodeURIComponent(no), { cache: 'no-store', credentials: 'same-origin' });
+            const j = await r.json();
+            if (j && j.ok) vt = j.veri.sonuclar || [];
+        } catch (x) {}
+        const sonuclar = kayitlar.map(function(k) {
+            const kart = { dosyaId: k.dosyaId, dosyaNo: k.dosyaNo, birimId: k.birimId, birimAdi: k.birimAdi, dosyaTurKod: k.dosyaTurKod,
+                           dosyaTurKodAciklama: k.dosyaTur, dosyaDurum: k.dosyaDurum, dosyaDurumKod: k.dosyaDurumKod, birimTuru3: k.birimTuru3 };
+            const b = vt.find(function(v) { return ad(v.mahkeme) === ad(k.birimAdi) && ad(v.dosya_no) === ad(k.dosyaNo); });
+            return { yargi: (b && b.yargi) || yargi || k.dosyaTur || '', birim: birim || (b && b.birim) || '', mahkeme: k.birimAdi || '',
+                     dosya_no: k.dosyaNo || '', acik: Number(k.dosyaDurumKod) === 0, durum: k.dosyaDurum || (Number(k.dosyaDurumKod) === 0 ? 'Açık' : 'Kapalı'),
+                     taraflar: b ? b.taraflar || [] : [], taraf_bilgisi: !!(b && b.taraf_bilgisi), icra: !!(b && b.icra), id: b ? b.id : null, kart: kart };
+        });
+        mesaj(sonuclar.length + ' dosya bulundu.');
+        sonucPenceresi(no, { sonuclar: sonuclar, fazla: false, uyap: { birim: birim, kapali: d.kapali } });
+    }
+
+    // İcra dosyası bizim dosya penceremizde (veritabanından; UYAP kapalıyken de); öteki türler UYAP'ın kartında
+    // (kayıtlı dosya kimliği oturumluk olduğu için dosya UYAP'ta yeniden bulunur: 1 istek). UYAP'ın az önce
+    // döndürdüğü kayıtta (s.kart) kimlik tazedir: kart ek istek atmadan açılır.
+    async function dosyaGoruntule(s) {
+        if (s.icra && s.id && window.__cuDosyaPenceresi) { pencereKapat(); window.__cuDosyaPenceresi(s.id); return; }
+        if (s.kart && window.__uyapKartiAcDogrudan) {
+            pencereKapat();
+            if (window.__uyapKartiAcDogrudan(s.kart)) mesaj(''); else mesaj('Dosya kartı açılamadı (UYAP sayfası değişmiş olabilir).', 'hata');
+            return;
+        }
+        if (!window.__uyapTazeKart || !window.__uyapKartiAcDogrudan) { mesaj('Dosya kartı bu sayfadan açılamıyor.', 'hata'); return; }
+        mesaj('Dosya UYAP\'ta açılıyor…');
+        const t = await window.__uyapTazeKart(s.uyap).catch(function() { return null; });
+        if (!t || !t.dosyaId) { mesaj('UYAP\'a ulaşılamıyor ya da dosya UYAP\'ta bulunamadı: ' + s.mahkeme + ' ' + s.dosya_no, 'hata'); return; }
+        pencereKapat();
+        if (window.__uyapKartiAcDogrudan(t)) mesaj(''); else mesaj('Dosya kartı açılamadı (UYAP sayfası değişmiş olabilir).', 'hata');
+    }
+
+    let pencere = null;
+    function pencereKapat() { if (pencere) { pencere.remove(); pencere = null; document.removeEventListener('keydown', escKapat, true); } }
+    function escKapat(ev) { if (ev.key === 'Escape' && pencere) { ev.preventDefault(); ev.stopPropagation(); pencereKapat(); el.no.focus(); } }
+    // Sütunlar: süzgeç (yazınca içinde geçenler, Türkçe harf duyarsız) ve sıralama (başlığa tıklayınca).
+    const SUTUNLAR = [
+        { k: 'yargi', ad: 'Yargı Türü', m: function(s) { return s.yargi; } },
+        { k: 'birim', ad: 'Birim', m: function(s) { return s.birim || ''; } },
+        { k: 'mahkeme', ad: 'Mahkeme', m: function(s) { return s.mahkeme; }, sinif: 'mah' },
+        { k: 'no', ad: 'Dosya No', m: function(s) { return s.dosya_no; }, sinif: 'no',
+          s: function(s) { const p = String(s.dosya_no).split('/'); return Number(p[0]) * 1e8 + Number(p[1] || 0); } },
+        { k: 'durum', ad: 'Durum', m: function(s) { return s.durum; } },
+        { k: 'taraf', ad: 'Taraflar (vekilleriyle)', sinif: 'taraf', m: function(s) {
+            return (s.taraflar || []).map(function(t) { return t.rol + ' ' + t.ad + ' ' + (t.vekiller || []).join(' '); }).join(' '); } }
+    ];
+    function sonucPenceresi(q, v) {
+        pencereKapat();
+        const durum = { sirala: '', yon: 1, suz: {} };
+        const ortu = e('div', 'cu-dap-ortu');
+        const kutu = e('div', 'cu-dap');
+        kutu.setAttribute('role', 'dialog');
+        kutu.setAttribute('aria-modal', 'true');
+        kutu.setAttribute('aria-label', v.uyap ? 'UYAP arama sonuçları' : 'Veritabanı arama sonuçları');
+        const bas = e('div', 'cu-dap-bas');
+        const bb = e('div');
+        const baslik = e('h2');
+        const alt = e('p');
+        bb.append(baslik, alt);
+        const kapat = e('button', 'cu-dap-kapat', '×');
+        kapat.type = 'button'; kapat.title = 'Kapat (Esc)'; kapat.setAttribute('aria-label', 'Kapat');
+        kapat.addEventListener('click', pencereKapat);
+        bas.append(bb, kapat);
+        const govde = e('div', 'cu-dap-govde');
+        const tablo = e('table');
+        const thead = e('thead'), tbody = e('tbody');
+        const tr = e('tr');
+        SUTUNLAR.forEach(function(c) {
+            const th = e('th');
+            const ad = e('span', 'cu-dap-sir', c.ad);
+            ad.setAttribute('role', 'button'); ad.tabIndex = 0; ad.title = 'Sıralamak için tıklayın';
+            const sirala = function() { if (durum.sirala === c.k) durum.yon = -durum.yon; else { durum.sirala = c.k; durum.yon = 1; } ciz(); };
+            ad.addEventListener('click', sirala);
+            ad.addEventListener('keydown', function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); sirala(); } });
+            c._ad = ad;
+            const girdi = e('input');
+            girdi.type = 'search'; girdi.placeholder = 'Süz'; girdi.setAttribute('aria-label', c.ad + ' süzgeci');
+            girdi.addEventListener('input', function() { durum.suz[c.k] = kucuk(girdi.value).trim(); ciz(); });
+            th.append(ad, girdi);
+            tr.appendChild(th);
+        });
+        tr.appendChild(e('th'));
+        thead.appendChild(tr);
+        tablo.append(thead, tbody);
+        govde.appendChild(tablo);
+        const ayak = e('div', 'cu-dap-ayak');
+        const tarafsiz = (v.sonuclar || []).filter(function(s) { return !s.taraf_bilgisi; }).length;
+        ayak.textContent = (v.uyap
+                ? 'UYAP\'ta ' + (v.uyap.birim ? v.uyap.birim + ' biriminde, ' : '') + (v.uyap.kapali ? 'kapalı' : 'açık') + ' dosyalarda arandı; taraflar büro veritabanından.'
+                : 'Açık ve kapalı bütün dosyalarda, büro veritabanında arandı; UYAP\'a istek gönderilmedi.')
+            + (v.fazla ? ' İlk ' + v.sonuclar.length + ' sonuç gösteriliyor; aramayı daraltın (ör. numaraya taraf adı ekleyin).' : '')
+            + (tarafsiz ? ' ' + tarafsiz + ' dosyanın taraf bilgisi henüz UYAP\'tan alınmamış.' : '')
+            + ' İcra dosyaları bizim dosya penceremizde, öteki dosyalar UYAP\'ın dosya kartında açılır.';
+        kutu.append(bas, govde, ayak);
+        ortu.appendChild(kutu);
+        ortu.addEventListener('mousedown', function(ev) { if (ev.target === ortu) pencereKapat(); });
+        document.body.appendChild(ortu);
+        pencere = ortu;
+        document.addEventListener('keydown', escKapat, true);
+
+        function ciz() {
+            let l = (v.sonuclar || []).filter(function(s) {
+                return SUTUNLAR.every(function(c) { const z = durum.suz[c.k]; return !z || kucuk(c.m(s)).indexOf(z) >= 0; });
+            });
+            const c = SUTUNLAR.find(function(x) { return x.k === durum.sirala; });
+            if (c) {
+                const anahtar = c.s || function(s) { return kucuk(c.m(s)); };
+                l = l.slice().sort(function(a, b) { const x = anahtar(a), y = anahtar(b); return (x < y ? -1 : x > y ? 1 : 0) * durum.yon; });
+            }
+            SUTUNLAR.forEach(function(x) { x._ad.textContent = x.ad + (durum.sirala === x.k ? (durum.yon > 0 ? ' ▲' : ' ▼') : ''); });
+            baslik.textContent = (v.sonuclar.length + (v.fazla ? '+' : '')) + ' dosya bulundu' + (l.length !== v.sonuclar.length ? ' · süzgeçte ' + l.length : '');
+            alt.textContent = 'Aranan: “' + q + '”';
+            tbody.innerHTML = '';
+            if (!l.length) {
+                const td = e('td', 'cu-dap-bos', 'Bu süzgece uyan dosya yok.');
+                td.colSpan = SUTUNLAR.length + 1;
+                const r = e('tr'); r.appendChild(td); tbody.appendChild(r);
+                return;
+            }
+            l.forEach(function(s) {
+                const r = e('tr');
+                const hucre = function(ad, sinif) { const td = e('td', sinif || ''); td.setAttribute('data-ad', ad); r.appendChild(td); return td; };
+                hucre('Yargı türü').textContent = s.yargi;
+                hucre('Birim').textContent = s.birim || '—';
+                hucre('Mahkeme', 'mah').textContent = s.mahkeme;
+                hucre('Dosya no', 'no').textContent = s.dosya_no;
+                hucre('Durum').appendChild(e('span', 'cip' + (s.acik ? ' acik' : ''), s.durum));
+                const tt = hucre('Taraflar', 'taraf');
+                if (!s.taraflar.length) tt.appendChild(e('span', 'silik', 'Taraf bilgisi henüz alınmamış'));
+                s.taraflar.forEach(function(t) {
+                    const sat = e('div', 't' + (t.eski ? ' eski' : ''));
+                    sat.append(e('b', null, t.rol + ': '), document.createTextNode(t.ad));
+                    if (t.eski) sat.title = 'UYAP\'taki son taramada bu taraf görülmedi';
+                    if (t.vekiller && t.vekiller.length) sat.appendChild(e('span', 'vk', 'Vekil: ' + t.vekiller.join(', ')));
+                    tt.appendChild(sat);
+                });
+                const gt = e('td', 'gor');
+                const g = e('button', 'cu-dap-gor', 'Dosya görüntüle');
+                g.type = 'button';
+                g.title = s.icra && s.id ? 'Dosya penceremizde açar (veritabanından; UYAP\'a istek atmaz)'
+                    : s.kart ? 'UYAP\'ın dosya kartında açar' : 'UYAP\'ın dosya kartında açar (1 UYAP isteği)';
+                g.addEventListener('click', function() { dosyaGoruntule(s); });
+                gt.appendChild(g);
+                r.appendChild(gt);
+                r.addEventListener('dblclick', function() { dosyaGoruntule(s); });
+                tbody.appendChild(r);
+            });
+        }
+        ciz();
+        const ilk = tbody.querySelector('.cu-dap-gor');
+        (ilk || kapat).focus();
     }
 
     // ── Alt bölümler: yalnız Bildirimler (notify-area) ve Yaklaşan Duruşmalarım (tour-6)

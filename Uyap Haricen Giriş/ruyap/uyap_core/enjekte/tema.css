@@ -132,6 +132,36 @@ html[data-cu-tema="grafit"] {
     --cu-t-yuzey: #ffffff; --cu-t-serit: #f1f2f4; --cu-t-kenar: #d6d9de; --cu-t-yazi: #1f2937;
 }
 
+/* ── Durum renkleri (2026-11-28): listelerdeki durum kartları, durum hapları ve uyarı etiketleri ──
+   Vurgu renginden bağımsız ANLAM renkleri; bütün temalarda aynı anlama gelir:
+     iyi (tamam, haczimiz var) · uyari (süre azalıyor, eskidi) · kritik (düşmüş, reddedildi) ·
+     bilgi (bekleniyor, eksik) · mor (sırada, ilan / ihale) · notr (yok, bilinmiyor)
+   Her birinin üç tonu var:
+     --cu-d-X        çizgi, nokta, kenar            (yüzey üstünde en az 3:1)
+     --cu-d-X-zemin  hap / bant zemini
+     --cu-d-X-yazi   o zeminin ve temanın açık yüzeylerinin (yüzey, şerit, vurgu zemini) üstünde yazı (en az 4.5:1)
+   Açık temaların hepsinde aynı değerler; Koyu temada koyu yüzeye göre ayrıca tanımlı. Nötr ton temanın kendi
+   yazı ve yüzey renginden türer (Grafit'te soğuk, Armonia'da ılık gri olur). Karşıtlık 9 temada hesaplandı
+   (en düşük: yazı / hap 5.9, yazı / yüzey 5.7, çizgi / yüzey 3.5, nötr 4.9). */
+:root {
+    --cu-d-iyi: #4f8a57; --cu-d-iyi-zemin: #e2eee3; --cu-d-iyi-yazi: #2d6236;
+    --cu-d-uyari: #a8821a; --cu-d-uyari-zemin: #f5ecd2; --cu-d-uyari-yazi: #735507;
+    --cu-d-kritik: #b84444; --cu-d-kritik-zemin: #f5dddd; --cu-d-kritik-yazi: #8c2c2c;
+    --cu-d-bilgi: #3f7fa3; --cu-d-bilgi-zemin: #dceaf2; --cu-d-bilgi-yazi: #215a79;
+    --cu-d-mor: #7a5fb0; --cu-d-mor-zemin: #e9e3f4; --cu-d-mor-yazi: #54398c;
+    --cu-d-notr: color-mix(in srgb, var(--cu-t-yazi, #212529) 55%, var(--cu-t-yuzey, #fff));
+    --cu-d-notr-zemin: color-mix(in srgb, var(--cu-t-yazi, #212529) 10%, var(--cu-t-yuzey, #fff));
+    --cu-d-notr-yazi: color-mix(in srgb, var(--cu-t-yazi, #212529) 82%, var(--cu-t-yuzey, #fff));
+}
+html[data-cu-tema="koyu"] {
+    --cu-d-iyi: #7fbf88; --cu-d-iyi-zemin: #24382a; --cu-d-iyi-yazi: #a8dcae;
+    --cu-d-uyari: #dab64e; --cu-d-uyari-zemin: #3d3520; --cu-d-uyari-yazi: #ecd27f;
+    --cu-d-kritik: #e08080; --cu-d-kritik-zemin: #432828; --cu-d-kritik-yazi: #f0aaaa;
+    --cu-d-bilgi: #7db6d6; --cu-d-bilgi-zemin: #203747; --cu-d-bilgi-yazi: #a9d4ec;
+    --cu-d-mor: #b09ae0; --cu-d-mor-zemin: #332c4a; --cu-d-mor-yazi: #cdbff0;
+    --cu-d-notr: #98a0ae; --cu-d-notr-zemin: #353b4e; --cu-d-notr-yazi: #cfd3dc;
+}
+
 /* ══ Deri: UYAP'ın kendi yüzeyleri temanın renklerinde (UYAP ve Koyu dışındaki temalar) ══
    Yalnız zemin / kenar / metin renkleri değişir; yerleşim ve UYAP'ın durum renkleri (kırmızı uyarı vb.)
    olduğu gibi kalır. Değişkenlerin yedek değerleri UYAP'ın aydınlık görünümü. */
@@ -365,11 +395,13 @@ html[data-cu-deri] .u-navbar .durusma-nav-item button.nav-link::before {
     content: ""; position: absolute; left: 50%; top: 50%; width: 36px; height: 36px; margin: -18px 0 0 -18px;
     box-sizing: border-box; border-radius: 50%;
     border: 3px solid rgba(var(--cu-vurgu-rgb, 45, 69, 150), 0.18); border-top-color: var(--cu-vurgu, #2d4596);
-    animation: cu-don 0.9s linear infinite;
+    animation: cu-don 0.7s linear infinite;
 }
 html[data-cu-tema="koyu"] .custom-loader .dx-loadpanel-content::after,
 html[data-cu-tema="koyu"] .hedef-loader::after { border-color: rgba(255, 255, 255, 0.15); border-top-color: #8fa4ff; }
 @keyframes cu-don { to { transform: rotate(360deg); } }
+/* Hareket eğrisi (01.12.2026, E. Kowalski ilkeleri): beliren öğeler hızlı başlar, yavaşça oturur. */
+:root { --cu-ease-out: cubic-bezier(0.23, 1, 0.32, 1); }
 
 /* UYAP'ın ikinci yükleyicisi (AdaletBlockUI → body.adalet-block-ui, 2026-11-14): ::before %60 siyah zemin +
    UYAP spinner SVG'si, ::after yanıp sönen beyaz "yükleniyor" yazısıydı. Yukarıdakiyle aynı görünüm: hafif
@@ -383,7 +415,7 @@ html[data-cu-tema="koyu"] .hedef-loader::after { border-color: rgba(255, 255, 25
     content: "" !important; left: 50% !important; top: 50% !important; width: 36px !important; height: 36px !important;
     margin: -18px 0 0 -18px; padding: 0 !important; box-sizing: border-box; border-radius: 50%;
     border: 3px solid rgba(var(--cu-vurgu-rgb, 45, 69, 150), 0.18); border-top-color: var(--cu-vurgu, #2d4596);
-    animation: cu-don 0.9s linear infinite !important;
+    animation: cu-don 0.7s linear infinite !important;
 }
 /* Üçüncü yükleyici: DevExtreme'in sınıfsız varsayılan göstergesi (gri dönen bölmeler; belge yüklenirken
    tema halkasının yanında ikinci bir gri animasyon olarak görünüyordu, kullanıcı bildirimi 2026-11-14).
@@ -398,7 +430,7 @@ html[data-cu-tema="koyu"] .hedef-loader::after { border-color: rgba(255, 255, 25
     content: ""; position: absolute; left: 50%; top: 50%; width: 32px; height: 32px; margin: -16px 0 0 -16px;
     box-sizing: border-box; border-radius: 50%;
     border: 3px solid rgba(var(--cu-vurgu-rgb, 45, 69, 150), 0.18); border-top-color: var(--cu-vurgu, #2d4596);
-    animation: cu-don 0.9s linear infinite;
+    animation: cu-don 0.7s linear infinite;
 }
 html[data-cu-tema="koyu"] .adalet-block-ui::before { color: #e5e7eb; }
 html[data-cu-tema="koyu"] .adalet-block-ui::after { border-color: rgba(255, 255, 255, 0.15); border-top-color: #8fa4ff; }
@@ -1000,3 +1032,39 @@ html[data-cu-tema="koyu"] body .swal2-container .swal2-popup button.swal2-styled
     min-width: 0 !important;
   }
 }
+
+/* 12. Koyu tema: bizim açık zeminli öğelerimiz ve dosya penceresindeki UYAP camgöbeği vurgusu (kullanıcı bulgusu 1.12.2026).
+   Koyu temada --cu-t-* ve deri yok; --cu-vurgu-zemin açık kalıyordu. UYAP koyu modu seçili ağaç satırının ve görüntüleyici
+   düğmelerinin yazısını !important ile açık griye zorladığı için açık zeminde yazı kayboluyordu. */
+html[data-cu-tema="koyu"] {
+    --cu-k-bant: #262c42; --cu-k-bant-kenar: #3d4770; --cu-k-yazi: #e6e9f2; --cu-k-soluk: #b8bfd3; --cu-k-link: #b9c6f5;
+}
+/* Evrak ağacında işi olan belge */
+html[data-cu-tema="koyu"] .dx-treeview .uyap-isli-belge,
+html[data-cu-tema="koyu"] .dx-treeview .dx-state-selected > .uyap-isli-belge { background: rgba(var(--cu-vurgu-parlak-rgb), 0.18) !important; box-shadow: inset 3px 0 0 var(--cu-vurgu-parlak); }
+html[data-cu-tema="koyu"] .dx-treeview .uyap-isli-belge,
+html[data-cu-tema="koyu"] .dx-treeview .uyap-isli-belge :is(.dx-treeview-item-content, span) { color: var(--cu-k-yazi) !important; }
+html[data-cu-tema="koyu"] .dx-treeview .uyap-belge-is { background: var(--cu-vurgu-orta); }
+html[data-cu-tema="koyu"] .dx-treeview .uyap-belge-is.bos { background: var(--cu-k-bant); color: var(--cu-k-yazi); border-color: var(--cu-k-bant-kenar); }
+/* "Bu dosyada yapılacak iş var" bandı */
+html[data-cu-tema="koyu"] .uyap-is-uyari { background: var(--cu-k-bant); border-color: var(--cu-k-bant-kenar); box-shadow: inset 4px 0 0 var(--cu-vurgu-parlak); color: var(--cu-k-yazi); }
+html[data-cu-tema="koyu"] .uyap-is-uyari-is { color: var(--cu-k-link); }
+html[data-cu-tema="koyu"] .uyap-is-uyari-kucuk { background: transparent; border-color: var(--cu-k-bant-kenar); color: var(--cu-k-yazi); }
+html[data-cu-tema="koyu"] .uyap-is-uyari-kucuk:hover { background: rgba(255, 255, 255, 0.08); }
+html[data-cu-tema="koyu"] .uyap-is-uyari-dugme { background: var(--cu-vurgu-orta); }
+/* Belge görüntüleyicideki İndir / Paylaş düğmeleri (paylas.js; UYAP yazıyı #a9a9a9'a zorluyor) */
+html[data-cu-tema="koyu"] .cu-bk button,
+html[data-cu-tema="koyu"] .documentViewerHeader .cu-bk button { background: var(--cu-k-bant) !important; border-color: var(--cu-k-bant-kenar) !important; color: var(--cu-k-yazi) !important; }
+html[data-cu-tema="koyu"] .cu-bk button:hover,
+html[data-cu-tema="koyu"] .documentViewerHeader .cu-bk button:hover { background: #313955 !important; }
+html[data-cu-tema="koyu"] .cu-bk button.cu-bk-paylas,
+html[data-cu-tema="koyu"] .documentViewerHeader .cu-bk button.cu-bk-paylas { background: var(--cu-vurgu-orta) !important; border-color: var(--cu-vurgu-orta) !important; color: #fff !important; }
+html[data-cu-tema="koyu"] .documentViewerHeader :is(p, div) { color: var(--cu-k-soluk) !important; }
+html[data-cu-tema="koyu"] .cu-bk-ayrac { background: var(--cu-k-bant-kenar); }
+/* UYAP'ın camgöbeği vurgusu → temanın vurgusu (dosya penceresinde görünenler) */
+html[data-theme="dark"][data-cu-tema="koyu"] .dx-splitter { background-color: rgba(var(--cu-vurgu-parlak-rgb), 0.45) !important; }
+html[data-theme="dark"][data-cu-tema="koyu"] .dx-pagination .dx-page.dx-selection { background-color: var(--cu-vurgu-orta) !important; color: #fff !important; }
+html[data-theme="dark"][data-cu-tema="koyu"] .dx-treeview-item-without-checkbox.dx-state-focused > .dx-treeview-item { background-color: rgba(var(--cu-vurgu-parlak-rgb), 0.32) !important; color: var(--cu-k-yazi) !important; }
+html[data-theme="dark"][data-cu-tema="koyu"] .dx-treeview-item-without-checkbox.dx-state-focused > .dx-treeview-item * { color: inherit !important; }
+/* Güneş: vurgu rengi (sarı) yazı olarak açık zeminde okunmuyordu (bant bağlantısı, "Tamamla", "PDF İndir"; 1.12.2026). */
+html[data-cu-tema="gunes"] :is(.uyap-is-uyari-is, .uyap-is-uyari-kucuk, .cu-bk button:not(.cu-bk-paylas):not(.cu-bk-tamam)) { color: var(--cu-vurgu-yazi) !important; }

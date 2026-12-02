@@ -30,7 +30,7 @@
         s.textContent = [
             '#cu-gnc-ortu{position:fixed;inset:0;z-index:2147483600;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;padding:16px}',
             '#cu-gnc{--g-yuzey:var(--cu-t-yuzey,#fff);--g-yazi:var(--cu-t-yazi,#212529);--g-kenar:var(--cu-t-kenar,#dee2e6);',
-            '--g-soluk:color-mix(in srgb,var(--g-yazi) 80%,var(--g-yuzey));width:min(460px,100%);max-height:calc(100vh - 32px);overflow:auto;',
+            '--g-soluk:color-mix(in srgb,var(--g-yazi) 80%,var(--g-yuzey));width:min(460px,100%);max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow:auto;',
             'background:var(--g-yuzey);color:var(--g-yazi);border:1px solid var(--g-kenar);border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.3);',
             'padding:18px 20px;font:14px/1.5 "Segoe UI",system-ui,sans-serif}',
             'html[data-cu-tema="koyu"] #cu-gnc{--g-yuzey:#2a2f40;--g-yazi:#dedede;--g-kenar:#3a4055}',

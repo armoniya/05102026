@@ -4,8 +4,9 @@
 //! Ödeme emri İADE dönen borçlu için (`dosya_taraf.tebligat_durumu = 'iade'`):
 //!   1. Borçlunun Mernis adresi sorgulanır: `borclu_bilgileri_goruntule_mernis.ajx {dosyaId, kisiKurumId}` (kisiKurumId
 //!      dosyanın borçlu listesinden; eşleşme kimlikle, yoksa tam adla — tahmin yok). Sonuç `borclu_mernis`e yazılır.
-//!      Aynı kişi başka dosyada son [`ONBELLEK_GUN`] günde sorgulandıysa UYAP'a yeniden sorulmaz (kullanıcı bulgusu
-//!      14.08.2026: aynı kişiye tekrar tekrar Mernis sorgusu istenmiyor); dosya panelinden "yeniden sorgula" bunu aşar.
+//!      Kesin sonuca (uygun / farklı) varmış borçlu toplu sorguda yeniden sorulmaz; dosya panelinden "yeniden sorgula"
+//!      sorar. (Eski 30 günlük "aynı kişi başka dosyada sorgulandıysa sorma" kuralı 28.11.2026'da kaldırıldı: o kural
+//!      veritabanı yokken 21/2 menüsüne her girişte yeniden sorgu atılmasın diye konmuştu; sonuç artık kayıtlı.)
 //!   2. Borçluya İLK giden fiziki ödeme emri zarfının adresi PDF'ten okunur ("TC:<maskeli kimlik>" ile "Mühür ve
 //!      İmza" arası). Okunan adres tebligat satırında saklanır (`t212_teblig_adresi`), PDF bir daha indirilmez.
 //!   3. Karşılaştırma (alan alan, Türkçe harf / "Mah." "Sk." eki farkı yok sayılarak): aynıysa **21/2 şerhli** yeniden
@@ -42,7 +43,6 @@ pub const MERNIS_SORGUSU: &str = "borclu_bilgileri_goruntule_mernis.ajx";
 /// Zarf PDF'i indirildi ama adres okunamadı (`t212_teblig_adresi`); PDF bir daha indirilmez.
 pub const ADRES_OKUNAMADI: &str = "-";
 /// Aynı kişinin başka dosyadaki Mernis sonucu bu kadar gün geçerli sayılır.
-pub const ONBELLEK_GUN: i64 = 30;
 const TALEP_EVRAK_TURU: &str = "ICR_AVUKAT_PORTAL_TEBLIGAT_TALEP";
 const TEBLIGAT_TALEP_GRUBU: &str = "1";
 /// e-Barobirlik Kart (gerçek gönderimde kullanılan değer; bu alan olmadan UYAP başka ödeme yöntemine yönlendiriyor).
@@ -206,24 +206,6 @@ pub fn isleri_oku<C: GenericClient>(c: &mut C, baglar: &[i64]) -> Result<Vec<Mer
     }
     // Seçim sırası korunur.
     Ok(baglar.iter().filter_map(|b| out.remove(b)).collect())
-}
-
-/// Aynı kişinin başka dosyadaki yakın tarihli Mernis sonucu: (adres, ham yanıt).
-fn onbellek<C: GenericClient>(c: &mut C, taraf: i64, bag: i64) -> Result<Option<(Adres, Value)>, String> {
-    Ok(c.query_opt(
-        "SELECT m.mahalle, m.sokak, m.dis_no, m.ic_no, m.ilce, m.il, m.adres, m.ham_yanit FROM borclu_mernis m
-           JOIN dosya_taraf x ON x.id = m.dosyataraf_id
-          WHERE x.taraf_id = $1 AND m.dosyataraf_id <> $2 AND m.adres <> '' AND m.zaman > now() - make_interval(days => $3)
-          ORDER BY m.zaman DESC LIMIT 1",
-        &[&taraf, &bag, &(ONBELLEK_GUN as i32)],
-    )
-    .map_err(hata)?
-    .map(|s| {
-        (
-            Adres { mahalle: s.get(0), sokak: s.get(1), dis_no: s.get(2), ic_no: s.get(3), ilce: s.get(4), il: s.get(5), ham: s.get(6) },
-            s.get::<_, Option<Value>>(7).unwrap_or(Value::Null),
-        )
-    }))
 }
 
 /// Sorgu sonucunu borçluya yazar (önceki sonuç ezilir); okunan zarf adresi tebligat satırında saklanır.
@@ -410,31 +392,21 @@ async fn tek_mernis<U: Uyap>(
     ob: &mut HashMap<i64, DosyaOnbellegi>,
     yeniden: bool,
 ) -> Result<Result<&'static str, String>, String> {
-    let (bag, taraf) = (is_.bag, is_.taraf);
+    let bag = is_.bag;
     // Kesin sonuca varmış borçlu (uygun / farklı) toplu sorguda yeniden sorulmaz; panelden "yeniden sorgula" sorar.
     if !yeniden && matches!(is_.kategori.as_str(), "uygun" | "farkli") {
         t.inner.lock().unwrap().mer_onbellek += 1;
         return Ok(Ok(if is_.kategori == "uygun" { "uygun" } else { "farkli" }));
     }
-    // 1) Mernis adresi: yakın tarihli başka dosyadaki sonuç, yoksa UYAP.
-    let eski = if yeniden { None } else { vt(move |c| onbellek(c, taraf, bag)).await? };
-    let (adres, ham) = match eski {
-        Some((a, h)) => {
-            t.inner.lock().unwrap().mer_onbellek += 1;
-            (Some(a), h)
-        }
-        None => {
-            let kkid = match kisi_kurum(t, u, is_, uyap_id, ob).await? {
-                Kimlik::Tamam(k) => k,
-                Kimlik::Engel(m) | Kimlik::Red(m) => return Ok(Err(m)),
-            };
-            t.inner.lock().unwrap().mer_sorulan += 1;
-            let v = dosya_istegi_at(t, u, MERNIS_SORGUSU, is_.dosya, uyap_id, json!({"kisiKurumId": kkid})).await?;
-            match v {
-                Some(v) if v.get("sorguSonucDVO").is_some() => (mernis_adresi(&v), v),
-                v => return Ok(Err(format!("Mernis sorgusu yanıt vermedi ({})", neden(&v)))),
-            }
-        }
+    // 1) Mernis adresi (UYAP).
+    let kkid = match kisi_kurum(t, u, is_, uyap_id, ob).await? {
+        Kimlik::Tamam(k) => k,
+        Kimlik::Engel(m) | Kimlik::Red(m) => return Ok(Err(m)),
+    };
+    t.inner.lock().unwrap().mer_sorulan += 1;
+    let (adres, ham) = match dosya_istegi_at(t, u, MERNIS_SORGUSU, is_.dosya, uyap_id, json!({"kisiKurumId": kkid})).await? {
+        Some(v) if v.get("sorguSonucDVO").is_some() => (mernis_adresi(&v), v),
+        v => return Ok(Err(format!("Mernis sorgusu yanıt vermedi ({})", neden(&v)))),
     };
     // 2) İlk ödeme emri zarfının adresi (kayıtlıysa PDF indirilmez).
     let mut zarf_ham = is_.zarf.as_ref().map(|z| z.2.clone()).unwrap_or_default();
@@ -704,7 +676,7 @@ pub(crate) fn rapor_satirlari(g: &TaramaInner) -> Vec<String> {
         out.push(format!(
             "✔ Mernis: {} borçlu UYAP'a soruldu{}.",
             g.mer_sorulan,
-            if g.mer_onbellek > 0 { format!(", {} borçlunun adresi aynı kişinin başka dosyadaki yakın tarihli sorgusundan alındı", g.mer_onbellek) } else { String::new() }
+            if g.mer_onbellek > 0 { format!(", {} borçlunun kayıtlı kesin sonucu kullanıldı (yeniden sorulmadı)", g.mer_onbellek) } else { String::new() }
         ));
         out.push(format!(
             "Kıyas: {} borçlu 21/2 şerhli tebliğe uygun, {} borçluda tebligat Mernis adresine çıkmamış (normal tebligat), {} borçlu elle incelenmeli.",

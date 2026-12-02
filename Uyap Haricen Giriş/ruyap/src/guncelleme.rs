@@ -247,7 +247,7 @@ pub fn kur() -> Result<(), String> {
         }
         let y = d.yeni.clone().ok_or("Kurulacak yeni sürüm yok.")?;
         if crate::icra_guncelle::suruyor() {
-            return Err("Toplu tarama sürüyor; bitince yeniden deneyin.".into());
+            return Err("Toplu işlem sürüyor; bitince yeniden deneyin.".into());
         }
         d.asama = "indiriliyor".into();
         d.inen = 0;

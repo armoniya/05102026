@@ -9,6 +9,7 @@
 //! Uçlar (`/__cu__/veri/…`, `icra_api::dagit`):
 //!   GET  tebligatlar                 ?<süzgeçler>&sirala=&yon=artan|azalan&sayfa=&boyut= — satırlar + adetli seçenekler
 //!   GET  tebligat_dosya_kimlikleri   ?<süzgeçler> — süzgeçteki bütün tebligatların dosyaları (seçim için)
+//!   POST tebligat_istek              {dosyalar} — "Tebligatları UYAP'tan al" tahmini (`icra_guncelle::tebligat_tahmini`)
 //!   GET  tebligatlar_excel           ?<süzgeçler>&sirala=&yon= — .xlsx (süzülmüş liste, sıralı, her tebligat bir satır)
 //!   GET  tur_eslestirme              şablon dışı tebligat türü yazılışları (gruplu) + tür seçenekleri
 //!   POST tur_eslestir                {eslesmeler: [{anahtar, tur}]} — kaydet, mevcut kayıtlara uygula, yeniden hesapla

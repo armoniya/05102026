@@ -38,7 +38,7 @@
         return x;
     }
     function bos(x) { while (x && x.firstChild) x.removeChild(x.firstChild); return x; }
-    function bildir(m) { if (window.__uyapBildirim) window.__uyapBildirim(m); }
+    function bildir(m, tur) { if (window.__uyapBildirim) window.__uyapBildirim(m, tur); }
     const dar = function() { return !!(window.__cuDar && window.__cuDar()); };
     function oku(k, v) { try { const x = localStorage.getItem(k); return x === null ? v : x; } catch (y) { return v; } }
     function yaz(k, v) { try { localStorage.setItem(k, v); } catch (y) {} }

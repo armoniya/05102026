@@ -295,8 +295,19 @@ async fn _fetch_uyap(
         .unwrap_or("")
         .to_string();
 
-    let (ctype, govde) = uyap_proxy::_ek_zip_pdf_ac(path, &orig_ctype, &resp_body);
-    let out_body = uyap_proxy::_rewrite_body(&ctype, &govde, proxy_base, true);
+    // Belge yanıtları (uyap_proxy.rs "Belge yanıtları"): KEP kabuğu yerine cevabı taşıyan ek, sade içerik türü; belgenin
+    // gövdesine dokunulmaz.
+    uyap_proxy::_ekleri_ogren(path, status, &resp_body);
+    let ek = match uyap_proxy::_kabuk_eki_sorgusu(path, query, status, &orig_ctype, &resp_body) {
+        Some(sorgu) => {
+            let _izi = uyap_istek_izi().await;
+            _gw_forward(&gw, method, &format!("{}/{}?{}", uyap_proxy::UYAP_BASE, path, sorgu), body, fwd_headers).await.ok()
+        }
+        None => None,
+    };
+    let ek_tur = ek.as_ref().and_then(|(_, h, _)| h.get("content-type")).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let (ctype, govde) = uyap_proxy::_belge_yaniti(path, &orig_ctype, &resp_body, ek.as_ref().map(|(s, _, b)| (*s, ek_tur.as_str(), b.as_slice())));
+    let out_body = if uyap_proxy::_belge_yolu_mu(path) { govde } else { uyap_proxy::_rewrite_body(&ctype, &govde, proxy_base, true) };
     let mut out_headers = uyap_proxy::_build_response_headers_from_map(&resp_headers, proxy_base);
     if ctype != orig_ctype {
         out_headers = uyap_proxy::_ek_pdf_basliklari(out_headers, &ctype);
@@ -437,7 +448,7 @@ pub async fn handle_uyap_request(
     }
     if crate::icra_api::is_path(&path) {
         let capraz = header_ci(&req_headers, "sec-fetch-site").is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
-        return crate::icra_api::handle(&method, &path, &query, body, capraz).await;
+        return crate::icra_api::handle(&method, &path, &query, body, capraz, hesap.as_deref()).await;
     }
 
     if uyap_proxy::is_gecit_path(&path) {
@@ -854,6 +865,7 @@ pub async fn run_signaling(args: OfficeArgs, ice_servers: Vec<RTCIceServerConfig
     let sig_url = args.signaling.clone().unwrap_or_default();
 
     loop {
+        baslangic_adimi("signaling'e bağlanılıyor");
         let ws_cfg = WebSocketConfig {
             max_message_size: Some(4 * 1024 * 1024),
             max_frame_size: Some(4 * 1024 * 1024),
@@ -1110,7 +1122,14 @@ pub async fn run_signaling(args: OfficeArgs, ice_servers: Vec<RTCIceServerConfig
     }
 }
 
+/// Paylaşım başlangıcının adım günlüğü: şifreli günlüğe yazılır, "[" ile başlamadığı için arayüze gitmez.
+/// 01.12.2026: bazı açılışlarda paylaşım sunucuya bağlanmadan takılıyordu; hangi adımda durduğu buradan okunur.
+fn baslangic_adimi(s: &str) {
+    println!("paylaşım adımı: {s}");
+}
+
 pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
+    baslangic_adimi("başladı");
     let user = args
         .user
         .clone()
@@ -1118,6 +1137,7 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
         .unwrap_or_default();
     let sig_url = args.signaling.clone().unwrap_or_default();
 
+    baslangic_adimi("iş listesi ayarı");
     is_listesi::baglantidan_configure(
         &sig_url,
         &args.office_code,
@@ -1125,7 +1145,9 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
         args.password.as_deref().unwrap_or(""),
     );
 
+    baslangic_adimi("çalışma durumu sıfırlanıyor");
     runtime::dongu_icin_sifirla();
+    baslangic_adimi("UYAP ağ geçidi ayarı");
 
     uyap_proxy::configure(
         &args.host,
@@ -1138,6 +1160,7 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
         args.password.as_deref(),
     );
     // İş Listesi: bu bilgisayardaki isteklerin sahibi (paylaşımı başlatan hesap) + büro üyeleri (ad, rol).
+    baslangic_adimi("ofis hesabı ve üye eşitleme");
     crate::kimlik::ofis_hesabi_ayarla(&crate::kimlik::hesap_adi(&user, &args.office_code));
     tokio::spawn(crate::is_api::uyeleri_esitle());
     // Telegram / telefon için içeriksiz bildirim sinyali (plan L6).
@@ -1145,6 +1168,7 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
     // UYAP oturumunu ilk istekte değil hemen aç (durum satırı "kuruldu"yu ya da hatayı göstersin).
     tokio::spawn(uyap_proxy::oturumu_hemen_ac());
 
+    baslangic_adimi("yerel ağ kapısı hazırlanıyor");
     let bind_host = uyap_proxy::_resolve_bind_host(&args.host);
     let mut lan_token: Option<String> = None;
     let mut lan_tls_handle = None;
@@ -1153,7 +1177,9 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
         let mut rnd = [0u8; 24];
         rand::thread_rng().fill_bytes(&mut rnd);
         let bilet = B64_URL.encode(rnd);
+        baslangic_adimi("yerel ağ sertifikası");
         let (sert, anahtar, izi) = lan_tls::sertifika_hazirla(&detect_local_ips())?;
+        baslangic_adimi("yerel ağ sunucusu kuruluyor");
         lan_token = Some(lan_tls::bilet_birlestir(&bilet, &izi));
         uyap_proxy::set_gw_lan_ticket(Some(bilet));
         let lan_srv = uyap_proxy::build_server(
@@ -1175,6 +1201,7 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
     }
     args.lan_token = lan_token;
 
+    baslangic_adimi("ICE sunucuları alınıyor");
     let ice_servers = if !sig_url.is_empty() && (sig_url.contains("127.0.0.1") || sig_url.contains("localhost")) {
         Vec::new()
     } else {
@@ -1186,6 +1213,7 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
     } else {
         args.host.clone()
     };
+    baslangic_adimi("yerel sunucu ve signaling başlatılıyor");
     let http_srv = uyap_proxy::build_server(&http_host, args.proxy_port, true, None, None, "auto");
     let http_handle = tokio::spawn(async move { http_srv.run().await });
 

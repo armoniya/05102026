@@ -6,6 +6,7 @@
 - Kalıcı notlar `docs/claude-notlar/hafiza/` altında. Dizin: `MEMORY.md`. Konuyla ilgili notu, iş yapmadan önce oku.
 - "Yol haritasından devam et" denirse: `docs/ARMONIA_LINUX_YOL_HARITASI.md` → "▶ DEVAM NOKTASI" bölümü.
 - Ana kod: `Uyap Haricen Giriş/ruyap/` (Rust). Arayüz eklentileri `ruyap/uyap_core/enjekte/` altında; asıl kopya bu.
+- Arayüz yapmadan ya da değiştirmeden önce **`DESIGN.md`**'yi oku; işten sonra `ruyap/araclar/arayuz_denetim.py`'yi çalıştır.
 - Commit, push ve yayın yalnız kullanıcı isteyince yapılır. Büyük işte önce plan yapılır ve onay alınır.
 
 ## Raspberry Pi'ye kurulum (bir kez)

@@ -13,7 +13,7 @@ use crate::icra_tebligat::{self as teb, TarafBilgisi};
 use crate::icra_veri::{self as veri, durum_olayi_yaz, kirp, OlayKaynak, OlayTur, Rol, YeniOlay};
 use postgres::{GenericClient, Row};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -343,7 +343,13 @@ fn dosya_tarafi_yaz<C: GenericClient>(
         let id: i64 = s.get(0);
         match baglar.iter_mut().find(|b| b.id == id) {
             Some(b) => b.sira = sira,
-            None => baglar.push(Bag { id, rol: rol.to_string(), sira, gorulmedi: s.get(1), taraf }),
+            None => {
+                // Güncelleme değişikliği (1.12.2026): tarafları önceden alınmış dosyaya yeni taraf geldi.
+                if !baglar.is_empty() {
+                    crate::icra_degisiklik::yaz(c, dosya, Some(id), OlayTur::TarafEklendi, "", &Rol::etiket_bul(rol), "")?;
+                }
+                baglar.push(Bag { id, rol: rol.to_string(), sira, gorulmedi: s.get(1), taraf });
+            }
         }
         return Ok(id);
     }
@@ -565,6 +571,8 @@ pub fn dosya_taraf_kaydet_roller<C: GenericClient>(
         kaybolan_taraflari_isaretle(&mut tx, dosya, &gorulen, roller, log)?;
     }
     tx.commit().map_err(hata)?;
+    // Rolümüz (vekil işaretleri) ve dosya bağları taraflarla birlikte kalıcı yazılır (`icra_bag`).
+    crate::icra_bag::dosya_guncelle(c, dosya)?;
     Ok(gorulen.len())
 }
 
@@ -602,6 +610,7 @@ pub fn borclu_vekillerini_yaz<C: GenericClient>(c: &mut C, dosya: i64, taraf_ham
         yazilan += 1;
     }
     tx.commit().map_err(hata)?;
+    crate::icra_bag::dosya_guncelle(c, dosya)?;
     Ok(yazilan)
 }
 
@@ -634,6 +643,7 @@ pub fn borclu_kimliklerini_kaydet<C: GenericClient>(c: &mut C, dosya: i64, borcl
         kaybolan_taraflari_isaretle(&mut tx, dosya, &gorulen, Some(&[Rol::Borclu.kod()]), log)?;
     }
     tx.commit().map_err(hata)?;
+    crate::icra_bag::dosya_guncelle(c, dosya)?;
     Ok(gorulen.len())
 }
 
@@ -798,26 +808,67 @@ pub fn birim_evrak_no(evrak: &Value) -> Option<i32> {
     teb::tam(evrak, "birimEvrakNo").and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0)
 }
 
-/// Dosyanın evrak listesini (tür, açıklama, tarih) `evrak` tablosuna yazar; içerik indirilmez.
-/// Takip aşamasının "Ödeme Emri" adımı bu listeden okunur. Döner: yazılan evrak sayısı.
+/// Evrak satırının ekleri: `[{"sira": 1, "ad": "…"}]` (ad = UYAP'ın `ekTuru` alanı; tensipte ilişkili talep, banka
+/// cevabında ek dosyasının adı). Satırda ek alanı hiç yoksa `None` (kayıtlı değer korunur).
+pub fn evrak_ekleri(evrak: &Value) -> Option<Value> {
+    let ekler = evrak.get("ekEvrakListesi")?.as_array()?;
+    Some(Value::Array(
+        ekler
+            .iter()
+            .filter(|k| k.is_object())
+            .enumerate()
+            .map(|(i, k)| json!({"sira": teb::tam(k, "sira").unwrap_or(i as i64 + 1), "ad": kirp(teb::metin(k, "ekTuru").trim(), 300)}))
+            .collect(),
+    ))
+}
+
+/// Dosyanın evrak listesini `evrak` tablosuna yazar; içerik indirilmez. Yazılan alanlar: tür, açıklama, tarih ve
+/// (28.11.2026, şema 0032) evrak tipi, gönderen, gönderenin dosya numarası, sisteme gönderilme tarihi, ekler.
+/// Takip aşamasının "Ödeme Emri" adımı ve haciz zinciri (talep → tensip → işlem) bu listeden okunur.
+/// Döner: yazılan evrak sayısı.
 pub fn evrak_listesi_kaydet<C: GenericClient>(c: &mut C, dosya: i64, evraklar: &[Value]) -> Result<usize, String> {
     let mut tx = c.transaction().map_err(hata)?;
     let mut n = 0;
     for e in evraklar {
         let Some(no) = birim_evrak_no(e) else { continue };
         let tarih = e.get("onaylandigiTarih").and_then(veri::tarih::coz);
+        let sisteme = e.get("sistemeGonderildigiTarih").and_then(veri::tarih::coz);
+        // Öteki alanlar yanıtta yoksa (eski kayıt biçimi, sınama verisi) kayıtlı değerlerin üstüne boş yazılmaz.
+        let alanli = ["tip", "gonderenYerKisi", "ekEvrakListesi"].iter().any(|a| e.get(*a).is_some());
         tx.execute(
-            "INSERT INTO evrak (dosya_id, birim_evrak_no, evrak_turu, aciklama, evrak_tarihi)
-             VALUES ($1, $2, $3, $4, $5::timestamp)
+            "INSERT INTO evrak (dosya_id, birim_evrak_no, evrak_turu, aciklama, evrak_tarihi, evrak_tip, gonderen, gonderen_dosya_no,
+                                sisteme_tarihi, ekler, alanlar_zamani)
+             VALUES ($1, $2, $3, $4, $5::timestamp, $6, $7, $8, $9::timestamp, $10, CASE WHEN $11 THEN now() END)
              ON CONFLICT ON CONSTRAINT uq_dosya_evrak DO UPDATE SET evrak_turu = EXCLUDED.evrak_turu,
                  aciklama = EXCLUDED.aciklama, evrak_tarihi = COALESCE(EXCLUDED.evrak_tarihi, evrak.evrak_tarihi),
+                 evrak_tip = CASE WHEN $11 THEN EXCLUDED.evrak_tip ELSE evrak.evrak_tip END,
+                 gonderen = CASE WHEN $11 THEN EXCLUDED.gonderen ELSE evrak.gonderen END,
+                 gonderen_dosya_no = CASE WHEN $11 THEN EXCLUDED.gonderen_dosya_no ELSE evrak.gonderen_dosya_no END,
+                 sisteme_tarihi = COALESCE(EXCLUDED.sisteme_tarihi, evrak.sisteme_tarihi),
+                 ekler = COALESCE(EXCLUDED.ekler, evrak.ekler),
+                 alanlar_zamani = COALESCE(EXCLUDED.alanlar_zamani, evrak.alanlar_zamani),
                  son_erisim_zamani = now()",
-            &[&dosya, &no, &kirp(&teb::metin(e, "tur"), 64), &kirp(&teb::metin(e, "aciklama"), 500), &tarih],
+            &[
+                &dosya,
+                &no,
+                &kirp(&teb::metin(e, "tur"), 64),
+                &kirp(&teb::metin(e, "aciklama"), 500),
+                &tarih,
+                &kirp(teb::metin(e, "tip").trim(), 16),
+                &kirp(teb::metin(e, "gonderenYerKisi").trim(), 300),
+                &kirp(teb::metin(e, "gonderenDosyaNo").trim(), 60),
+                &sisteme,
+                &evrak_ekleri(e),
+                &alanli,
+            ],
         )
         .map_err(hata)?;
         n += 1;
     }
+    tx.execute("UPDATE dosya SET evrak_listesi_zamani = now() WHERE id = $1", &[&dosya]).map_err(hata)?;
     tx.commit().map_err(hata)?;
+    // Satış evrakı (satış talebi, kıymet takdiri …) varsa kullanıcının onayına sunulur (`icra_bag`, 28.11.2026).
+    crate::icra_bag::satis_isaretle(c, dosya)?;
     Ok(n)
 }
 
@@ -1033,4 +1084,47 @@ mod tests {
         assert_eq!(takip_secenekleri(&v), vec![("1".to_string(), "İlamsız Takip".to_string()), ("0".to_string(), "İlamlı Takip".to_string())]);
         assert!(takip_secenekleri(&json!({"errorCode": "X"})).is_empty());
     }
+}
+
+/// Gerçek veritabanı üzerinde senaryo (evrak listesinin öteki alanları); `veritabani::tests::uctan_uca` içinden çağrılır.
+#[cfg(test)]
+pub(crate) fn evrak_alanlari_senaryosu(c: &mut postgres::Client) {
+    use crate::icra_veri::{dosya_kunyesi_kaydet, YargiTuru};
+    let rec = json!({"dosyaId": "ea-1", "dosyaNo": "2026/951", "dosyaDurumKod": 0, "dosyaDurum": "Açık", "dosyaTurKod": 35, "dosyaTur": "İcra Dosyası",
+                     "birimAdi": "Evrak Alanı Denemesi İcra Dairesi", "birimId": 98401, "dosyaAcilisTarihi": "01.03.2026"});
+    let (d, _) = dosya_kunyesi_kaydet(c, &rec, Some(YargiTuru::Icra.kod())).unwrap();
+    let liste = vec![
+        json!({"evrakId": "x1", "birimEvrakNo": 10, "tur": "Avukat Portal Haciz Talebi", "aciklama": "Araç Haczi Talebi, Banka Haczi Talebi, ", "tip": "GLN",
+               "onaylandigiTarih": "27/10/2026 10:15", "sistemeGonderildigiTarih": "27/10/2026 10:14", "gonderenYerKisi": " Av. ÖRNEK VEKİL ", "ekEvrakListesi": []}),
+        json!({"evrakId": "x2", "birimEvrakNo": 11, "tur": "Tensip zaptı", "aciklama": "Karar/Kabul", "tip": "DOSYA", "onaylandigiTarih": "27/10/2026 16:00",
+               "ekEvrakListesi": [{"evrakId": "x2a", "sira": 1, "ekTuru": "Kararla İlişkili Tensip - Genel Haciz Talebi-Araç Haczi Talebi, Banka Haczi Talebi, "}]}),
+        json!({"evrakId": "x3", "birimEvrakNo": 12, "tur": "89/1 Haciz İhbarnamesi Cevabı", "aciklama": "Kurum Tarafından Gelen Dönüş Yazısı mersule id = 12345678901", "tip": "GLN",
+               "onaylandigiTarih": "05/11/2026 09:00", "gonderenYerKisi": "Tebligat Yapılacak 3. Taraf ÖRNEK BANKASI ANONİM ŞİRKETİ  ", "gonderenDosyaNo": "2026/77",
+               "ekEvrakListesi": [{"evrakId": "x3a", "sira": 1, "ekTuru": "HCZ26-1_EYP.eyp"}, {"evrakId": "x3b", "sira": 2, "ekTuru": "gelen_kep_gönderisi.eml"}]}),
+        // Düzleştirilmiş ek kaydı (numarası "12-ek1"): yazılmaz.
+        json!({"evrakId": "x3a", "birimEvrakNo": "12-ek1", "tur": "89/1 Haciz İhbarnamesi Cevabı (ek)"}),
+    ];
+    assert_eq!(evrak_listesi_kaydet(c, d, &liste).unwrap(), 3);
+    let satir = |c: &mut postgres::Client, no: i32| -> (String, String, String, Option<Value>, bool, bool) {
+        let r = c
+            .query_one("SELECT evrak_tip, gonderen, gonderen_dosya_no, ekler, sisteme_tarihi IS NOT NULL, alanlar_zamani IS NOT NULL FROM evrak WHERE dosya_id = $1 AND birim_evrak_no = $2", &[&d, &no])
+            .unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5))
+    };
+    assert_eq!(satir(c, 10), ("GLN".into(), "Av. ÖRNEK VEKİL".into(), String::new(), Some(json!([])), true, true));
+    let (tip, _, _, ekler, _, _) = satir(c, 11);
+    assert_eq!((tip.as_str(), ekler.unwrap()[0]["ad"].as_str().map(|a| a.ends_with("Banka Haczi Talebi,"))), ("DOSYA", Some(true)));
+    let (_, gonderen, dosya_no, ekler, _, _) = satir(c, 12);
+    assert_eq!((gonderen.as_str(), dosya_no.as_str()), ("Tebligat Yapılacak 3. Taraf ÖRNEK BANKASI ANONİM ŞİRKETİ", "2026/77"));
+    assert_eq!(ekler.unwrap(), json!([{"sira": 1, "ad": "HCZ26-1_EYP.eyp"}, {"sira": 2, "ad": "gelen_kep_gönderisi.eml"}]));
+    // Alanları taşımayan (eski biçimli) kayıtla yeniden yazınca kayıtlı alanlar silinmez; tür ve açıklama güncellenir.
+    evrak_listesi_kaydet(c, d, &[json!({"birimEvrakNo": 12, "tur": "89/1 Haciz İhbarnamesi Cevabı", "aciklama": "yeni açıklama"})]).unwrap();
+    let (tip, gonderen, _, ekler, _, alanli) = satir(c, 12);
+    assert_eq!((tip.as_str(), gonderen.starts_with("Tebligat"), ekler.unwrap().as_array().unwrap().len(), alanli), ("GLN", true, 2, true));
+    assert_eq!(c.query_one("SELECT aciklama FROM evrak WHERE dosya_id = $1 AND birim_evrak_no = 12", &[&d]).unwrap().get::<_, String>(0), "yeni açıklama");
+    // Alanları olmayan yeni kayıtta işaret boş kalır (liste yeniden okununca dolar).
+    evrak_listesi_kaydet(c, d, &[json!({"birimEvrakNo": 13, "tur": "Tensip Zaptı", "onaylandigiTarih": "06/11/2026"})]).unwrap();
+    assert_eq!(satir(c, 13), (String::new(), String::new(), String::new(), None, false, false));
+    assert_eq!(evrak_ekleri(&json!({"ekEvrakListesi": [{"ekTuru": " a.pdf "}, "bozuk", {"sira": 5, "ekTuru": "b.eyp"}]})),
+               Some(json!([{"sira": 1, "ad": "a.pdf"}, {"sira": 5, "ad": "b.eyp"}])));
 }

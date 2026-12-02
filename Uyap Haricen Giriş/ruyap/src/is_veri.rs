@@ -446,6 +446,8 @@ pub struct YeniGorev {
     pub etiketler: Vec<i64>,
     pub onaylayicilar: Vec<i64>,
     pub ek_sorumlular: Vec<i64>,
+    /// İşin dosyadaki konusu (şema 37): 'kesinlesme', 'haciz:<kalem>', 'odeme_sozu', 'iletisim' ya da boş.
+    pub konu: String,
 }
 
 impl YeniGorev {
@@ -490,6 +492,7 @@ impl YeniGorev {
             etiketler: liste("etiketler"),
             onaylayicilar: liste("onaylayicilar"),
             ek_sorumlular: liste("ek_sorumlular"),
+            konu: m("konu").chars().take(60).collect(),
         })
     }
 }
@@ -644,14 +647,15 @@ pub fn gorev_ac<C: GenericClient>(c: &mut C, acan: Option<&Kisi>, y: &YeniGorev,
         &y.tekrar_id,
         &y.durum_olayi_id,
         &y.eski_id,
+        &y.konu,
     ];
     let id: i64 = tx
         .query_one(
             "INSERT INTO gorev (ust_gorev_id, baslik, aciklama, tur, onay_gerekir, oncelik, gizli, sorumlu_id, olusturan_id,
                 son_tarih, son_saat, bitis_saati, yer, dosya_id, taraf_id, evrak_id, tebligat_id, birim_adi, dosya_no,
                 dosya_turu, taraf_adi, evrak_adi, barkod, uyap_karti, sablon_id, surec_asama_id, onceki_gorev_id,
-                tekrar_id, durum_olayi_id, eski_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
+                tekrar_id, durum_olayi_id, eski_id, konu)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
              RETURNING id",
             p,
         )
@@ -904,7 +908,7 @@ pub fn oneriden_ac<C: GenericClient>(
     let r = c
         .query_one(
             "SELECT g.dosya_id, g.taraf_id, g.evrak_id, g.tebligat_id, g.birim_adi, g.dosya_no, g.dosya_turu, g.taraf_adi,
-                    g.barkod, g.uyap_karti, g.oncelik, g.gizli, g.sorumlu_id, s.baslik, s.aciklama, s.tur, s.onay_gerekir, s.taraf
+                    g.barkod, g.uyap_karti, g.oncelik, g.gizli, g.sorumlu_id, s.baslik, s.aciklama, s.tur, s.onay_gerekir, s.taraf, g.konu
              FROM gorev g, sablon s WHERE g.id = $1 AND s.id = $2",
             &[&onceki, &sablon_id],
         )
@@ -939,6 +943,7 @@ pub fn oneriden_ac<C: GenericClient>(
         uyap_karti: r.get(9),
         sablon_id: Some(sablon_id),
         onceki_gorev_id: Some(onceki),
+        konu: r.get(18),
         ..Default::default()
     };
     gorev_ac(c, Some(k), &y, bugun)
@@ -1199,7 +1204,8 @@ const GOREV_SEC: &str = "SELECT g.id, g.ust_gorev_id, g.baslik, g.aciklama, g.tu
         (SELECT count(*) FROM gorev a WHERE a.ust_gorev_id = g.id AND a.durum IN ('tamamlandi','iptal')),
         (SELECT count(*) FROM gorev_not n WHERE n.gorev_id = g.id),
         (SELECT coalesce(array_agg(ge.etiket_id ORDER BY ge.etiket_id), '{}') FROM gorev_etiket ge WHERE ge.gorev_id = g.id),
-        EXISTS (SELECT 1 FROM gorev_erteleme e WHERE e.gorev_id = g.id AND e.durum = 'bekliyor')
+        EXISTS (SELECT 1 FROM gorev_erteleme e WHERE e.gorev_id = g.id AND e.durum = 'bekliyor'),
+        g.konu
     FROM gorev g
     LEFT JOIN kullanici su ON su.id = g.sorumlu_id
     LEFT JOIN kullanici ol ON ol.id = g.olusturan_id
@@ -1265,6 +1271,7 @@ fn gorev_json(r: &postgres::Row, bugun: NaiveDate) -> Value {
         "not_sayisi": r.get::<_, i64>(41),
         "etiketler": r.get::<_, Vec<i64>>(42),
         "erteleme_bekliyor": r.get::<_, bool>(43),
+        "konu": r.get::<_, String>(44),
         "gecikti": acik && son_tarih < bugun,
         "gecikme_gun": if acik && son_tarih < bugun { (bugun - son_tarih).num_days() } else { 0 },
     });
@@ -1331,11 +1338,15 @@ pub fn gorevler<C: GenericClient>(c: &mut C, k: &Kisi, s: &Suzgec, bugun: NaiveD
         let x = ekle(Box::new(format!("%{w}%")), &mut p);
         kosul.push(format!("g.arama_metni LIKE {x}"));
     }
-    if let Some(d) = s.dosya_id {
+    if let (Some(d), false, false) = (s.dosya_id, s.dosya_no.is_empty(), s.birim_adi.is_empty()) {
+        let x = ekle(Box::new(d), &mut p);
+        let y = ekle(Box::new(s.dosya_no.clone()), &mut p);
+        let z = ekle(Box::new(s.birim_adi.clone()), &mut p);
+        kosul.push(format!("(g.dosya_id = {x} OR (g.dosya_no = {y} AND g.birim_adi = {z}))"));
+    } else if let Some(d) = s.dosya_id {
         let x = ekle(Box::new(d), &mut p);
         kosul.push(format!("g.dosya_id = {x}"));
-    }
-    if !s.dosya_no.is_empty() {
+    } else if !s.dosya_no.is_empty() {
         let x = ekle(Box::new(s.dosya_no.clone()), &mut p);
         kosul.push(format!("g.dosya_no = {x}"));
         if !s.birim_adi.is_empty() {
@@ -2131,12 +2142,20 @@ pub fn etiketler<C: GenericClient>(c: &mut C, k: &Kisi) -> Result<Vec<Value>, St
 /// Eski sistemin kodlanmış süreç, şablon ve etiketlerini (zs_store::hazir_*) tablolara yazar.
 /// Yalnız eksikleri ekler; kullanıcının sonradan yaptığı değişikliklere dokunmaz. Eklenen kayıt sayısı.
 /// Açılışta: büroda hiç hazır şablon yoksa (yeni kurulum) hazır verileri yükler; varsa dokunmaz.
+/// Hazır veri sürümü: yeni hazır şablon eklendikçe değişir. Var olan büroya yeni şablonlar bir kez eklenir
+/// (`hazir_surum`); eklenen şablon sonra pasife alınırsa geri gelmez (yükleme anahtarı olanı atlar).
+pub const HAZIR_SURUM: &str = "dosya-penceresi-4";
+
 pub fn hazir_verileri_ilk_kez<C: GenericClient>(c: &mut C) -> Result<usize, String> {
     let var: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM sablon WHERE hazir)", &[]).map_err(hata)?.get(0);
-    if var {
+    let isaretli: bool =
+        c.query_one("SELECT EXISTS (SELECT 1 FROM hazir_surum WHERE anahtar = $1)", &[&HAZIR_SURUM]).map_err(hata)?.get(0);
+    if var && isaretli {
         return Ok(0);
     }
-    hazir_verileri_yukle(c)
+    let n = hazir_verileri_yukle(c)?;
+    c.execute("INSERT INTO hazir_surum (anahtar) VALUES ($1) ON CONFLICT DO NOTHING", &[&HAZIR_SURUM]).map_err(hata)?;
+    Ok(n)
 }
 
 pub fn hazir_verileri_yukle<C: GenericClient>(c: &mut C) -> Result<usize, String> {
@@ -2408,6 +2427,30 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     let say = |c: &mut postgres::Client, sql: &str| -> i64 { c.query_one(sql, &[]).unwrap().get(0) };
     assert_eq!(say(c, "SELECT count(*) FROM surec_asama"), 13);
     assert!(say(c, "SELECT count(*) FROM sablon_sonraki WHERE sonraki_sablon_id IS NOT NULL") > 10);
+    // Dosya penceresi 4. aşama: haciz adımları ve ödeme sözü şablonları, etiketleri ve dalları.
+    assert_eq!(say(c, "SELECT count(*) FROM sablon WHERE anahtar IN ('h-hz-talep','h-hz-tensip','h-hz-teb-olustu','h-hz-ptt','h-hz-teblig','h-odeme-sozu')"), 6);
+    assert_eq!(say(c, "SELECT count(*) FROM sablon_etiket se JOIN sablon s ON s.id = se.sablon_id JOIN etiket e ON e.id = se.etiket_id
+                       WHERE s.anahtar = 'h-odeme-sozu' AND e.anahtar = 'is-odeme-sozu'"), 1);
+    assert_eq!(say(c, "SELECT count(*) FROM sablon_etiket se JOIN sablon s ON s.id = se.sablon_id JOIN etiket e ON e.id = se.etiket_id
+                       WHERE s.anahtar = 'h-kes-tarih' AND e.anahtar = 'is-kesinlestirme'"), 1, "kesinleşme şablonu Takip Kesinleştirme etiketli");
+    let dal: Option<String> = c
+        .query_one("SELECT h.baslik FROM sablon_sonraki ss JOIN sablon s ON s.id = ss.sablon_id JOIN sablon h ON h.id = ss.sonraki_sablon_id
+                     WHERE s.anahtar = 'h-hz-tensip' AND ss.sonuc = 'olumlu'", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(dal.as_deref(), Some("Haciz tebligatı oluşturuldu kontrol"));
+    let tekrar: (Option<i64>, String) = c
+        .query_one("SELECT ss.sonraki_sablon_id, ss.sonuc_adi FROM sablon_sonraki ss JOIN sablon s ON s.id = ss.sablon_id
+                     WHERE s.anahtar = 'h-hz-teb-olustu' AND ss.sonuc = 'olumsuz'", &[])
+        .map(|r| (r.get(0), r.get(1)))
+        .unwrap();
+    assert_eq!(tekrar, (None, "Oluşturulmadı".to_string()), "boş hedef = aynı iş yinelenir");
+    // Açılışta: sürüm işaretli değilse bir kez yüklenir (eksik yoksa 0), sonra hiç.
+    assert_eq!(hazir_verileri_ilk_kez(c).unwrap(), 0);
+    assert_eq!(say(c, "SELECT count(*) FROM hazir_surum"), 1);
+    c.execute("UPDATE sablon SET aktif = false WHERE anahtar = 'h-hz-ptt'", &[]).unwrap();
+    assert_eq!(hazir_verileri_ilk_kez(c).unwrap(), 0, "işaretliyken yükleme yok");
+    c.execute("UPDATE sablon SET aktif = true WHERE anahtar = 'h-hz-ptt'", &[]).unwrap();
 
     let _amir_id = kullanici_esitle(c, "amir", "Av. Amir", true, true).unwrap();
     let uye_id = kullanici_esitle(c, "uye", "Üye Kişi", false, true).unwrap();
@@ -2432,9 +2475,19 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
         dosya_id: Some(dosya),
         taraf_adi: "ŞAHİN ÇİFTÇİ".into(),
         onay_gerekir: true,
+        konu: "kesinlesme".into(),
         ..Default::default()
     };
     let g1 = gorev_ac(c, Some(&amir), &y, bugun).unwrap();
+    // Dosya süzgeci: kimlik ya da künye (UYAP kartından açılan iş yalnız künyeyle bağlı olabilir).
+    let kunyeli = gorev_ac(c, Some(&amir), &YeniGorev { baslik: "Künyeyle bağlı".into(), son_tarih: Some(bugun), dosya_no: "2025/999".into(),
+                                                          birim_adi: "İzmir 2. İcra Dairesi".into(), ..Default::default() }, bugun).unwrap();
+    let sz = Suzgec { dosya_id: Some(dosya), dosya_no: "2025/999".into(), birim_adi: "İzmir 2. İcra Dairesi".into(), ..Default::default() };
+    let bulunan: Vec<i64> = gorevler(c, &amir, &sz, bugun).unwrap().iter().map(|x| x["id"].as_i64().unwrap()).collect();
+    assert!(bulunan.contains(&g1) && bulunan.contains(&kunyeli), "{bulunan:?}");
+    let yalniz_id = Suzgec { dosya_id: Some(dosya), ..Default::default() };
+    assert_eq!(gorevler(c, &amir, &yalniz_id, bugun).unwrap().len(), 1, "yalnız kimlikle künyeli iş gelmez");
+    durum_degistir(c, &amir, kunyeli, "iptal", "", "", bugun).unwrap();
     let a = gorev_ayrinti(c, &uye, g1, bugun).unwrap().unwrap();
     assert_eq!(a["son_tarih"], "2026-11-18", "3 iş günü: Pzt-Sal-Çar");
     assert!(!a["dosya_no"].as_str().unwrap().is_empty(), "künye dosyadan gelir");
@@ -2471,6 +2524,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     let a2 = gorev_ayrinti(c, &uye, g2, bugun).unwrap().unwrap();
     assert_eq!(a2["onceki_gorev_id"], g1);
     assert_eq!(a2["dosya_id"], dosya);
+    assert_eq!(a2["konu"], "kesinlesme", "sıradaki iş konuyu devralır");
     assert!(a2["baslik"].as_str().unwrap().starts_with("ŞAHİN ÇİFTÇİ – "));
 
     // Alt iş varken tamamlanamaz

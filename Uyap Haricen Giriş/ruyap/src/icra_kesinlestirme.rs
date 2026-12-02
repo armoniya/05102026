@@ -33,7 +33,7 @@ use postgres::GenericClient;
 use serde_json::{json, Value};
 
 use crate::icra_api::{haric_listesi, metin_uyar, secenek_sinirli, AYRAC, SECENEK_SINIRI};
-use crate::icra_dosyalar::{ad_anahtari, avukat_adlari, benim_rolum, tr_sira_anahtari, VekilliTaraf, AYLAR};
+use crate::icra_dosyalar::{ad_anahtari, avukat_adlari, kayitli_rol, tr_sira_anahtari, AYLAR};
 use crate::icra_guncelle::{
     ag_hatasi_mi, dosya_istegi_at, guncel_kimlik, kimlik_bayat_mi, kimlik_yenile, mola, sayfa_gecersiz, uyap_reddi, vt, Tarama,
     TaramaInner, Uyap, YazilanDosya, AG_ONEKI, BORCLU_LISTESI,
@@ -155,7 +155,7 @@ pub(crate) fn kimlik_listesi(tckn: Option<String>, vergi: Option<String>, mersis
     [tckn, vergi, mersis].into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-fn dosya_borclulari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Vec<BizimBorclu>, String> {
+pub(crate) fn dosya_borclulari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Vec<BizimBorclu>, String> {
     let ad = crate::icra_api::ad_sql("t");
     Ok(c.query(
         &format!(
@@ -183,6 +183,19 @@ pub fn kesinlesme_isaretle<C: GenericClient>(c: &mut C, bag: i64, kesinlesti: bo
 }
 
 fn kesinlesme_yaz<C: GenericClient>(c: &mut C, bag: i64, kesinlesti: bool, bugun: NaiveDate) -> Result<usize, String> {
+    // Güncelleme değişikliği (1.12.2026): UYAP'taki kesinleşme bilgisi değişti (ilk okumada "kesinleşmedi" değişiklik
+    // sayılmaz; kesinleşti görülmesi her zaman yazılır).
+    if let Some(s) = c.query_opt("SELECT dosya_id, uyap_kesinlesti FROM dosya_taraf WHERE id = $1", &[&bag]).map_err(hata)? {
+        let (dosya, once): (i64, Option<bool>) = (s.get(0), s.get(1));
+        if once != Some(kesinlesti) && (kesinlesti || once == Some(true)) {
+            let metin = |k: Option<bool>| match k {
+                Some(true) => "Kesinleşti",
+                Some(false) => "Kesinleşmedi",
+                None => "Bilinmiyor",
+            };
+            crate::icra_degisiklik::yaz(c, dosya, Some(bag), crate::icra_veri::OlayTur::UyapKesinlesme, metin(once), metin(Some(kesinlesti)), "")?;
+        }
+    }
     c.execute(
         "UPDATE dosya_taraf SET uyap_kesinlesti = $2, uyap_kesinlesme_zamani = now(),
                 uyap_kesinlesti_gunu = CASE WHEN $2 THEN COALESCE(uyap_kesinlesti_gunu, $3) ELSE NULL END
@@ -218,7 +231,9 @@ fn isleri_kapat<C: GenericClient>(c: &mut C, bag: i64) -> Result<usize, String> 
     Ok(kapanan.len())
 }
 
-/// Dosyanın UYAP kesinleşen borçlu listesini veritabanındaki borçlularla eşleyip yazar.
+/// Dosyanın UYAP kesinleşen borçlu listesini veritabanındaki borçlularla eşleyip yazar. Listedeki borçlunun UYAP kimliği
+/// (`uyap_kisi_kurum_id`; borçlu sorgularında gerekir) de aynı okumadan saklanır: kesinleşmesi ve kimliği kayıtlı
+/// borçluda sorgu adımı bu listeyi yeniden okumaz (`borclu_sorgu::sorgu_adimi`).
 /// Döner: (kesinleşmiş borçlu, kapanan iş, UYAP'ta olup eşleşmeyen adlar).
 pub fn uyap_kesinlesmesini_yaz<C: GenericClient>(
     c: &mut C,
@@ -233,6 +248,10 @@ pub fn uyap_kesinlesmesini_yaz<C: GenericClient>(
     for b in &borclular {
         let bulunan: Vec<usize> = kayitlar.iter().enumerate().filter(|(_, r)| eslesir(b, r)).map(|(i, _)| i).collect();
         let k = !bulunan.is_empty();
+        if let Some(id) = bulunan.iter().find_map(|&i| kisi_kurum_id(kayitlar[i])) {
+            c.execute("UPDATE dosya_taraf SET uyap_kisi_kurum_id = $2 WHERE id = $1 AND uyap_kisi_kurum_id IS DISTINCT FROM $2", &[&b.bag, &id])
+                .map_err(hata)?;
+        }
         eslesen.extend(bulunan);
         kapanan += kesinlesme_yaz(c, b.bag, k, bugun)?;
         kesinlesen += usize::from(k);
@@ -248,6 +267,17 @@ fn talep_yaz<C: GenericClient>(c: &mut C, bag: i64, sonuc: &str, mesaj: &str) ->
         &[&bag, &sonuc, &crate::icra_veri::kirp(mesaj, 1000)],
     )
     .map_err(hata)?;
+    // Güncelleme değişikliği (1.12.2026): talebin sonucu (gönderildi, gönderilemedi, zaten kesinleşmiş …).
+    if let Some(s) = c.query_opt("SELECT dosya_id FROM dosya_taraf WHERE id = $1", &[&bag]).map_err(hata)? {
+        let etiket = match sonuc {
+            "gonderildi" => "Talep gönderildi",
+            "kesinlesmis" => "Gönderilmedi: zaten kesinleşmiş",
+            "tur_yok" => "Gönderilmedi: talep türü yok",
+            _ => "Talep gönderilemedi",
+        };
+        crate::icra_degisiklik::yaz(c, s.get(0), Some(bag), crate::icra_veri::OlayTur::KesTalebi, "", etiket,
+                                    &crate::icra_veri::kirp(mesaj, 300))?;
+    }
     Ok(())
 }
 
@@ -675,7 +705,7 @@ fn uyap_etiketi(kod: &str) -> &'static str {
     match kod {
         "evet" => "UYAP'ta kesinleşti",
         "hayir" => "UYAP'ta kesinleşmedi",
-        _ => "UYAP'tan sorulmadı",
+        _ => "UYAP'tan henüz alınmadı",
     }
 }
 
@@ -920,7 +950,6 @@ pub fn talep_adayi(s: &Satir) -> bool {
 
 pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Kapsam, String> {
     let avukatlar = avukat_adlari(c)?;
-    let taraf_ad = crate::icra_api::ad_sql("vt");
     let mts = crate::icra_api::MTS_KAYNAKLI_SQL;
     // Kapsamdaki dosyalar ve avukatın rolü (Dosya Listesi ile aynı hesap).
     let uygun = format!(
@@ -929,29 +958,9 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
                           AND lower(ih.takibin_turu_aciklama || ' ' || ih.takibin_yolu_aciklama || ' ' || ih.takibin_sekli_aciklama) ~ 'ihtiyat[iı]')"
     );
     let mut rol: HashMap<i64, &'static str> = HashMap::new();
-    for s in c
-        .query(
-            &format!(
-                "SELECT d.id, ARRAY(SELECT x.rol || chr(9) || {taraf_ad} || chr(9) || string_agg(btrim(v.ad || ' ' || v.soyad), ', ' ORDER BY dv.id)
-                                     FROM dosya_taraf x JOIN taraf vt ON vt.id = x.taraf_id
-                                     JOIN dosya_taraf_vekiller dv ON dv.dosyataraf_id = x.id JOIN vekil v ON v.id = dv.vekil_id
-                                    WHERE x.dosya_id = d.id AND x.uyapta_gorulmedi IS NULL
-                                    GROUP BY x.id, x.rol, vt.id, vt.tur, vt.unvan, vt.mersis_no, vt.vergi_no, vt.ad, vt.soyad, vt.tckn)
-                   FROM dosya d WHERE {uygun}"
-            ),
-            &[],
-        )
-        .map_err(hata)?
-    {
-        let vekilli: Vec<VekilliTaraf> = s
-            .get::<_, Vec<String>>(1)
-            .into_iter()
-            .filter_map(|x| {
-                let mut p = x.splitn(3, '\t');
-                Some(VekilliTaraf { rol: p.next()?.to_string(), ad: p.next()?.to_string(), vekiller: p.next()?.to_string() })
-            })
-            .collect();
-        rol.insert(s.get(0), benim_rolum(&vekilli, &avukatlar).0);
+    let bizim = crate::icra_dosyalar::bizim_taraflar_sql("d");
+    for s in c.query(&format!("SELECT d.id, {bizim} FROM dosya d WHERE {uygun}"), &[]).map_err(hata)? {
+        rol.insert(s.get(0), kayitli_rol(&s.get::<_, Vec<String>>(1)).0);
     }
     let alacakli_ad = crate::icra_api::ad_sql("a");
     let borclu_ad = crate::icra_api::ad_sql("t");
@@ -1066,6 +1075,9 @@ pub struct Filtre {
     pub azalan: bool,
     pub sayfa: usize,
     pub boyut: usize,
+    /// Satırlarda işaretli borçlular (dosya_taraf kimlikleri; 1.12.2026): verilirse işin kimlikleri ve tahmini yalnız
+    /// bunlardır. İstek gövdesindeki `secim`den (`icra_api`, POST).
+    pub secim: Option<HashSet<i64>>,
 }
 
 impl Filtre {
@@ -1086,6 +1098,7 @@ impl Filtre {
             }
         }
         Filtre {
+            secim: None,
             acilis: (gun("acilis_bas"), gun("acilis_son")),
             liste: crate::icra_listeler::liste_oku(q),
             sutun,
@@ -1265,14 +1278,17 @@ fn ise_uygun(s: &Satir, is_: &str) -> bool {
 
 /// Süzgeçteki satırlardan işe uygun olanların dosyaları (listedeki sırayla, tekil) ve borçluları.
 pub fn kimlikler<C: GenericClient>(c: &mut C, f: &Filtre, is_: &str, bugun: NaiveDate) -> Result<(Vec<i64>, Vec<i64>), String> {
-    if !["talep", "kesinlesme", "mernis", "teblig"].contains(&is_) {
+    if !["talep", "kesinlesme", "mernis", "teblig", "hepsi"].contains(&is_) {
         return Err("İş türü geçersiz.".into());
     }
-    let (satirlar, _) = suz(crate::icra_listeler::suz(satirlari_oku(c, bugun)?.satirlar, c, f.liste, |s| s.dosya)?, f);
+    let (mut satirlar, _) = suz(crate::icra_listeler::suz(satirlari_oku(c, bugun)?.satirlar, c, f.liste, |s| s.dosya)?, f);
+    if let Some(sec) = &f.secim {
+        satirlar.retain(|s| sec.contains(&s.bag));
+    }
     let mut dosyalar: Vec<i64> = Vec::new();
     let mut gorulen: HashSet<i64> = HashSet::new();
     let mut borclular = Vec::new();
-    for s in satirlar.iter().filter(|s| ise_uygun(s, is_)) {
+    for s in satirlar.iter().filter(|s| is_ == "hepsi" || ise_uygun(s, is_)) {
         if gorulen.insert(s.dosya) {
             dosyalar.push(s.dosya);
         }
@@ -1285,7 +1301,10 @@ pub fn kimlikler<C: GenericClient>(c: &mut C, f: &Filtre, is_: &str, bugun: Naiv
 pub fn istek_tahmini<C: GenericClient>(c: &mut C, f: &Filtre, is_: &str, bugun: NaiveDate) -> Result<Value, String> {
     use crate::icra_guncelle::{ISTEK_ARASI_SN, MOLA_HER_DOSYA, MOLA_SN, SAYFA_BOYU};
     let (dosyalar, borclular) = kimlikler(c, f, is_, bugun)?;
-    let (satir, _) = suz(crate::icra_listeler::suz(satirlari_oku(c, bugun)?.satirlar, c, f.liste, |s| s.dosya)?, f);
+    let (mut satir, _) = suz(crate::icra_listeler::suz(satirlari_oku(c, bugun)?.satirlar, c, f.liste, |s| s.dosya)?, f);
+    if let Some(sec) = &f.secim {
+        satir.retain(|s| sec.contains(&s.bag));
+    }
     let acik: i64 = c.query_one("SELECT count(*) FROM dosya WHERE yargi_turu = 2 AND durum_kod = 0", &[]).map_err(hata)?.get(0);
     let sayfa = (acik.max(0) as usize).div_ceil(SAYFA_BOYU).max(1);
     let (n, m) = (dosyalar.len(), borclular.len());
@@ -1433,6 +1452,11 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
         (g.kes_dosya, g.kes_kesinlesen)
     };
     assert_eq!((kd, kk, u.say(KESINLESEN_LISTESI)), (1, 2, 1));
+    // Aynı okumadan borçluların UYAP kimlikleri de saklanır (borçlu sorgusu bu dosyada listeyi yeniden okumaz).
+    let mut kimlik: Vec<Option<i64>> =
+        [b1, b2].iter().map(|b| c.query_one("SELECT uyap_kisi_kurum_id FROM dosya_taraf WHERE id = $1", &[b]).unwrap().get(0)).collect();
+    kimlik.sort();
+    assert_eq!(kimlik, vec![Some(501), Some(502)]);
     let l = kesinlestirme_listesi(c, &Filtre::oku(&q(&[("grup", "uyap_kesinlesti")])), bugun).unwrap();
     assert_eq!(l["toplam"], 2);
     assert_eq!(l["satirlar"][0]["uyap_gunu"], json!(bugun.to_string()));

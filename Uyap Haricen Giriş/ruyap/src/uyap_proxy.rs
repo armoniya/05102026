@@ -278,16 +278,26 @@ pub static GW_LAN_TICKET: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(
 /// Son geçici UYAP giriş hatası (e-imza istemcisi hazır değil, kart takılı değil, UYAP'a ulaşılamadı).
 /// Kontrol Ekranı durum satırı için; başarılı girişte temizlenir. 2026-11-16.
 pub static SON_GECICI_HATA: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+/// Son geçici giriş hatasının zamanı: imza sonrası hatalar da geçici sayıldığından her deneme karta imza attırır ve
+/// UYAP'a istek gönderir; keepalive (5 sn) ve gelen istekler bu süreden sık yeniden giriş denemez. 01.12.2026.
+static SON_GECICI_DENEME: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+const GECICI_DENEME_ARALIGI: Duration = Duration::from_secs(20);
 
 /// Paylaşım başlarken UYAP oturumunu hemen açar (ilk sayfa isteğini beklemez): kullanıcı "Bağlantı kuruldu"yu
 /// ya da hatayı hemen görür. Geçici hatada 20 sn arayla yeniden dener; PIN hatası kapıyı kilitleyince durur.
 /// Paylaşımın tokio çalışma zamanında koşar; paylaşım durunca görev de düşer.
 pub async fn oturumu_hemen_ac() {
     *SON_GECICI_HATA.lock() = None;
+    *SON_GECICI_DENEME.lock() = None;
     tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("paylaşım adımı: UYAP oturumu açılıyor");
     loop {
-        let Some(gw) = get_gw() else { return };
-        if gw.check_giris_kapisi().is_err() {
+        let Some(gw) = get_gw() else {
+            println!("paylaşım adımı: UYAP ağ geçidi yok, oturum açılmadı");
+            return;
+        };
+        if let Err(e) = gw.check_giris_kapisi() {
+            println!("paylaşım adımı: giriş kapısı kapalı, oturum açılmadı ({e})");
             return;
         }
         match gw.ensure_alive().await {
@@ -439,6 +449,10 @@ impl GatewaySession {
         if self.logged_in.load(Ordering::SeqCst) && self._probe().await {
             return Ok(());
         }
+        if SON_GECICI_DENEME.lock().is_some_and(|t| t.elapsed() < GECICI_DENEME_ARALIGI) {
+            let e = SON_GECICI_HATA.lock().clone().unwrap_or_else(|| "UYAP girişi şimdilik yapılamadı".into());
+            return Err(e);
+        }
         println!("[*] Oturum yok/koptu — e-imza ile yeniden giriş yapılıyor...");
         if let Err(e) = self._login_blocking().await {
             self.logged_in.store(false, Ordering::SeqCst);
@@ -446,6 +460,7 @@ impl GatewaySession {
             // E-imza istemcisi hazır değil / kart takılı değil / UYAP'a ulaşılamadı gibi hatalar bir sonraki
             // istekte yeniden denenir (Armonia: istemci açılıştan ~20-30 sn sonra hazır olur). 2026-11-14.
             if e.contains(uyap_login::GECICI_HATA) {
+                *SON_GECICI_DENEME.lock() = Some(Instant::now());
                 *SON_GECICI_HATA.lock() = Some(e.replace(uyap_login::GECICI_HATA, "").replace("Giris hatasi: ", ""));
                 println!("[!] UYAP girişi şimdilik yapılamadı: {}", e.replace(uyap_login::GECICI_HATA, ""));
                 return Err(e.replace(uyap_login::GECICI_HATA, ""));
@@ -459,6 +474,7 @@ impl GatewaySession {
             return Err(e);
         }
         *SON_GECICI_HATA.lock() = None;
+        *SON_GECICI_DENEME.lock() = None;
         println!("[+] Oturum hazır.");
         Ok(())
     }
@@ -4107,7 +4123,13 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         });
         acmaSuruyor = true;
         try { dosya = (await tazeKart(dosya)) || dosya; } finally { acmaSuruyor = false; }
-        if (uyapKartiAc(dosya)) { sil(); evrakSekmesiIstendi = Date.now(); return; }
+        if (uyapKartiAc(dosya)) {
+            sil();
+            evrakSekmesiIstendi = Date.now();
+            const ev = kayit.evrak;
+            evrakBelgeIstendi = ev && typeof ev.bno === 'number' && ev.bno > 0 ? { bno: ev.bno, tur: String(ev.tur || '').slice(0, 120) } : null;
+            return;
+        }
         sil();
         if (!acmaUyarisi && document.body) {
             acmaUyarisi = el('div', 'position:fixed;left:16px;bottom:60px;z-index:2147483646;max-width:360px;padding:10px 12px;border-radius:10px;background:rgba(var(--cu-panel-rgb),0.95);color:#fca5a5;font:12px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;',
@@ -4575,10 +4597,16 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         }
         return kart;
     }
+    // İşe bağlı belge ("birim evrak no|tür|tarih") → { bno, tur } (02.12.2026: kart açılınca belge ağaçta seçilir).
+    function belgeIpucu(t) {
+        const p = typeof t.evrak_id === 'string' ? t.evrak_id.split('|') : [];
+        const bno = parseInt(p[0], 10);
+        return bno > 0 ? { bno: bno, tur: String(p[1] || '').slice(0, 120) } : null;
+    }
     function dosyaKartiAc(t) {
         const kart = isKarti(t);
         // Her durumda bekleyenDosyaAc yolundan: kimlik önce UYAP'tan tazelenir (bkz. tazeKart).
-        try { sessionStorage.setItem('cokluuyapDosyaAc', JSON.stringify({ t: Date.now(), dosya: kart })); } catch (e) {}
+        try { sessionStorage.setItem('cokluuyapDosyaAc', JSON.stringify({ t: Date.now(), dosya: kart, evrak: belgeIpucu(t) })); } catch (e) {}
         if (document.getElementById('searchId')) { panelKapat(); bekleyenDosyaAc(); }
         else anaSayfayaGit();
     }
@@ -4624,7 +4652,11 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
 
         uyariBandi(kart, d, isler);
         belgeleriIsaretle(kart, d, isler);
-        if (evrakSekmesiIstendi && Date.now() - evrakSekmesiIstendi < 20000 && sekmeSec(kart, 'Evrak')) evrakSekmesiIstendi = 0;
+        if (evrakSekmesiIstendi && Date.now() - evrakSekmesiIstendi < 20000 && sekmeSec(kart, 'Evrak')) {
+            evrakSekmesiIstendi = 0;
+            if (evrakBelgeIstendi && window.__cuKartBelgeSec) window.__cuKartBelgeSec(kart, evrakBelgeIstendi.bno, evrakBelgeIstendi.tur);
+            evrakBelgeIstendi = null;
+        }
     }
 
     // Kartın sekmeleri (Dosya Bilgileri, Evrak, …): DevExtreme [role=tab]; metin iki kez yazılı olabilir.
@@ -4640,7 +4672,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         return true;
     }
     // İş Listesi'nden (panel / web "UYAP'ta aç") açılan kart Evrak sekmesiyle gelsin.
-    let evrakSekmesiIstendi = 0;
+    let evrakSekmesiIstendi = 0, evrakBelgeIstendi = null;
 
     // "Dosya Bilgileri" ve "Evrak" sekmelerinde, sekme başlıklarının hemen altında mor uyarı bandı.
     const UYARI_SEKMELERI = { 'Dosya Bilgileri': 1, 'Evrak': 1 };
@@ -4670,8 +4702,14 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
             satir.className = 'uyap-is-uyari-satir';
             const a = el('span', null, (t.priority === 2 ? 'Acil · ' : '') + t.title + (t.evrak_adi ? ' (belge: ' + t.evrak_adi + ')' : ''));
             a.className = 'uyap-is-uyari-is';
-            a.title = 'İş Listesi\'nde aç';
-            a.addEventListener('click', function(ev) { ev.stopPropagation(); isAc(t.id); });
+            // Bağlı belgesi olan işte tıklama belgeyi Evrak sekmesinde açar (02.12.2026; kart zaten açık).
+            const ip = belgeIpucu(t);
+            a.title = ip ? 'Bağlı belgeyi aç (Evrak sekmesi)' : 'İş Listesi\'nde aç';
+            a.addEventListener('click', function(ev) {
+                ev.stopPropagation();
+                if (ip && window.__cuKartBelgeSec && sekmeSec(kart, 'Evrak')) window.__cuKartBelgeSec(kart, ip.bno, ip.tur);
+                else isAc(t.id);
+            });
             satir.appendChild(a);
             if (t.status === 'onayda') satir.appendChild(el('span', 'font-size:11px;opacity:.8;', 'onayda'));
             const pb = pttDugmesi(t, 'uyap-is-uyari-kucuk');
@@ -4882,11 +4920,51 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
     function sagMenuKapali() {
         try { return localStorage.getItem('cokluuyapSagMenu') === 'kapali'; } catch (e) { return false; }
     }
-    function kisaBildirim(m) {
-        const b = el('div', 'position:fixed;left:50%;bottom:40px;transform:translateX(-50%);z-index:2147483647;padding:6px 14px;border-radius:8px;background:rgba(var(--cu-panel-rgb),0.95);color:#e5e7eb;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;', m);
-        b.className = 'uyap-kisa-bildirim';
+    // Kısa bildirim (01.12.2026): eskiden her mesaj 1,2 sn görünüp aniden kayboluyordu; uzun hatalar okunamıyor,
+    // başarı ile hata ayırt edilmiyordu. Şimdi: tur 'tamam' (yeşil ✓) / 'hata' (kırmızı !; verilmezse metinden
+    // tanınır), süre metin uzunluğuna göre 2–6 sn (hata en az 3,5 sn), tıklayınca kapanır, fare üstündeyken
+    // durmaz (kullanıcı isteği 17.11.2026). Yeni bildirim eskisinin yerine geçer, üst üste yığılmaz.
+    // Belirme 200 ms / kaybolma 140 ms; işletim sisteminde "animasyonları azalt" açıksa kaymaz, yalnız belirir.
+    let kisaBildirimKutusu = null, kisaBildirimZamani = null;
+    function kisaBildirimStili() {
+        if (document.getElementById('cu-kb-stil')) return;
+        const s = document.createElement('style');
+        s.id = 'cu-kb-stil';
+        s.textContent = '.uyap-kisa-bildirim{position:fixed;left:50%;bottom:calc(var(--cu-cubuk-yuk,16px) + 24px);z-index:2147483647;'
+            + 'display:flex;align-items:flex-start;gap:8px;box-sizing:border-box;max-width:min(560px,calc(100vw - 32px));padding:8px 14px;'
+            + 'border-radius:10px;background:rgba(var(--cu-panel-rgb,17,22,40),.96);color:#eef2ff;cursor:pointer;'
+            + 'font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.25);'
+            + 'opacity:0;transform:translate(-50%,6px);transition:opacity 140ms ease-out,transform 140ms ease-out}'
+            + '.uyap-kisa-bildirim.cu-kb-acik{opacity:1;transform:translate(-50%,0);'
+            + 'transition:opacity 200ms cubic-bezier(.23,1,.32,1),transform 200ms cubic-bezier(.23,1,.32,1)}'
+            + '.uyap-kisa-bildirim::before{flex:none;font-weight:700}'
+            + '.uyap-kisa-bildirim.cu-kb-tamam::before{content:"✓";color:#4ade80}'
+            + '.uyap-kisa-bildirim.cu-kb-hata{box-shadow:inset 3px 0 0 #f87171,0 6px 20px rgba(0,0,0,.25)}'
+            + '.uyap-kisa-bildirim.cu-kb-hata::before{content:"!";color:#f87171}'
+            + '@media (prefers-reduced-motion:reduce){.uyap-kisa-bildirim{transform:translate(-50%,0)!important}}';
+        (document.head || document.documentElement).appendChild(s);
+    }
+    function kisaBildirim(m, tur) {
+        m = String(m == null ? '' : m);
+        if (!tur && /ulaşılamadı|açılamadı|yapılamadı|alınamadı|başarısız|olamaz|^Hata\b/i.test(m)) tur = 'hata';
+        kisaBildirimStili();
+        if (kisaBildirimKutusu) kisaBildirimKutusu.remove();
+        clearTimeout(kisaBildirimZamani);
+        const b = el('div', '', m);
+        b.className = 'uyap-kisa-bildirim' + (tur === 'tamam' || tur === 'hata' ? ' cu-kb-' + tur : '');
+        b.setAttribute('role', tur === 'hata' ? 'alert' : 'status');
+        b.title = 'Kapatmak için tıklayın';
+        function kapat() {
+            if (kisaBildirimKutusu === b) { kisaBildirimKutusu = null; clearTimeout(kisaBildirimZamani); }
+            b.classList.remove('cu-kb-acik');
+            setTimeout(function() { b.remove(); }, 160);
+        }
+        b.addEventListener('click', kapat);
         document.body.appendChild(b);
-        setTimeout(function() { b.remove(); }, 1200);
+        kisaBildirimKutusu = b;
+        void b.offsetWidth;  // başlangıç durumu çizilsin; yoksa geçiş çalışmaz
+        b.classList.add('cu-kb-acik');
+        kisaBildirimZamani = setTimeout(kapat, Math.min(6000, Math.max(tur === 'hata' ? 3500 : 2000, 1200 + m.length * 45)));
     }
     let kendiKopyam = false;   // panoya()'nın execCommand yedeği: UYAP'ın copy engeline takılmasın
     let sonKopya = '';         // çoklu pano: seçim yokken Ctrl+Shift+N / sağ tık bunu kaydeder
@@ -4902,7 +4980,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
             kendiKopyam = true;
             try { document.execCommand('copy'); } finally { kendiKopyam = false; ta.remove(); }
         }
-        if (!sessiz) kisaBildirim('Kopyalandı');
+        if (!sessiz) kisaBildirim('Kopyalandı', 'tamam');
     }
     // ── Belge görüntüleyicide seçili metin ──
     // UYAP'ın kartındaki belge görüntüleyicisi metin seçtiriyor ama kopyalatmıyor: Ctrl+C sonuçsuz,
@@ -5861,7 +5939,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
             const kesTur = /^(ödeme emri|tahliye emri|103 davetiyesi|kıymet takdiri raporu)$/.test(kucukHarf(kayit.tur || ''));
             satir(kesTur ? 'Borçlunun kesinleşmesi' : 'Kesinleşme', kesTur ? kes : 'Bu tebligat türünde kesinleşme yok');
             if (!kayit.tur || kayit.tur === 'Belirsiz') govde.appendChild(el('div', 'margin-top:6px;color:#fde68a;',
-                'Tür belgeden anlaşılamadı. İcra Süreçleri › Tebligatlar › "Tür eşleştir" ile türünü seçebilirsiniz.'));
+                'Tür belgeden anlaşılamadı. İcra Takip Süreçleri › Tebligatlar › "Tanınmayan türler…" ile türünü seçebilirsiniz.'));
         } else {
             govde.appendChild(el('div', 'color:#fde68a;font-weight:600;', 'Tebligat kaydedilemedi.'));
             if (neden) satir('Neden', neden);
@@ -6069,7 +6147,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
                 return [n, l[i] ? function() { panoYapistir(i, alan); } : null, n + ': ' + (l[i] ? panoOnizleme(l[i]) : 'boş'), !!l[i]];
             }) });
         }
-        if (g.length && l.some(Boolean)) g.push(['Çoklu panoyu temizle', function() { panoYaz([]); kisaBildirim('Çoklu pano temizlendi.'); }]);
+        if (g.length && l.some(Boolean)) g.push(['Çoklu panoyu temizle', function() { panoYaz([]); kisaBildirim('Çoklu pano temizlendi.', 'tamam'); }]);
         return g.length ? [g] : [];
     }
     // Ctrl+N / Alt+N (bkz. yukarı). Armonia Yazı penceresi aynı kuralı çerçevede uygular (panoTusu).
@@ -6416,9 +6494,374 @@ pub fn _ek_zip_pdf_ac(path: &str, content_type: &str, body: &[u8]) -> (String, V
             pdfler.into_iter().next().unwrap(),
         );
     }
-    // Birden fazla PDF birleştirme: harici PDF birleştirici yoksa Python'daki `except Exception` gibi
-    // orijinal zip gövdesi korunur.
-    (content_type.to_string(), body.to_vec())
+    // Birden çok farklı PDF (ör. banka cevabında cevap yazısı + haciz tebliğ yazısı): zipteki sırayla tek PDF'te
+    // birleştirilir (Python sürümündeki gibi; 28.11.2026'ya dek Rust portu zip'i olduğu gibi veriyor, UYAP
+    // görüntüleyicisi "Desteklenmeyen belge türü" diyordu). Birleştirilemezse özgün zip değişmeden döner.
+    match crate::pdf_birlestir::birlestir_bellekte(&pdfler) {
+        Some(tek) => ("application/pdf".to_string(), tek),
+        None => (content_type.to_string(), body.to_vec()),
+    }
+}
+
+// --------------------------------------------------------------------------------------
+// Belge yanıtları: KEP kabuğu yerine cevap eki, sade içerik türü, belgeye eklenti gömülmez
+// --------------------------------------------------------------------------------------
+// Canlı ölçüm (29.11.2026, gerçek dosya kartında 33 banka cevabı): KEP ile gelen cevapların çoğunda ana evrak yalnız
+// "KEP İletisi: … ileti ekte yer almaktadır" kabuğudur; cevap ekte (.pdf ya da .eyp) durur. UYAP'ın yeni evrak
+// listesinde eke ulaşmak üç tıktır ("Alt Evrakları Göster" → "Ekler" → ek). Satıra tıklanınca kabuk yerine cevabın
+// kendisi verilir. Hangi evrakın hangi eki olduğu, vekilden geçen evrak listesi yanıtlarından öğrenilir.
+
+fn _yol_sonu(path: &str, son: &str) -> bool {
+    path.split('?').next().unwrap_or("").trim_end_matches('/').ends_with(son)
+}
+
+/// Belge içeriği veren uç mu (görüntüleme / indirme). Böyle bir yanıtın gövdesine dokunulmaz: 29.11.2026'ya dek HTML
+/// belgelere de sayfa eklentileri gömülüyor, 600 baytlık bir KEP kabuğu tarayıcıya 1,5 MB gidiyordu.
+pub fn _belge_yolu_mu(path: &str) -> bool {
+    let son = path.split('?').next().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    son.ends_with(".uyap") && son.contains("document")
+}
+
+/// Evrak listesinden öğrenilen ekler: ana evrakId → [(ek evrakId, ek adı)]. Yalnız bellekte; sınır aşılınca boşalır.
+static _EVRAK_EKLERI: Lazy<Mutex<HashMap<String, Vec<(String, String)>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+const _EVRAK_EKLERI_SINIR: usize = 20_000;
+
+/// Evrak listesi yanıtından (`list_dosya_evraklar.ajx`) eki olan evrakı öğrenir. Yanıt değişmez.
+pub fn _ekleri_ogren(path: &str, status: u16, body: &[u8]) {
+    if status != 200 || !_yol_sonu(path, "list_dosya_evraklar.ajx") {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return };
+    let mut yeni: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    {
+        let mut ekle = |e: &serde_json::Value| {
+            let (Some(ana), Some(ekler)) = (e.get("evrakId").and_then(|x| x.as_str()), e.get("ekEvrakListesi").and_then(|x| x.as_array())) else {
+                return;
+            };
+            let liste: Vec<(String, String)> = ekler
+                .iter()
+                .filter_map(|k| Some((k.get("evrakId")?.as_str()?.to_string(), k.get("ekTuru").and_then(|x| x.as_str()).unwrap_or("").to_string())))
+                .collect();
+            if !liste.is_empty() {
+                yeni.push((ana.to_string(), liste));
+            }
+        };
+        if let Some(gruplar) = v.get("tumEvraklar").and_then(|x| x.as_object()) {
+            gruplar.values().filter_map(|g| g.as_array()).flatten().for_each(&mut ekle);
+        }
+        if let Some(son) = v.get("son20Evrak").and_then(|x| x.as_array()) {
+            son.iter().for_each(&mut ekle);
+        }
+    }
+    if yeni.is_empty() {
+        return;
+    }
+    let mut m = _EVRAK_EKLERI.lock();
+    if m.len() + yeni.len() > _EVRAK_EKLERI_SINIR {
+        m.clear();
+    }
+    m.extend(yeni);
+}
+
+/// KEP kabuğu mu: küçük bir HTML belgesi; GÖRÜNEN metninde "KEP" geçer ("KEP İletisi: … ekte yer almaktadır",
+/// "KEP Paketi: …"). Dokuz bankanın gerçek kabuğu 265–854 bayt.
+pub fn _kep_kabugu_mu(content_type: &str, body: &[u8]) -> bool {
+    if !content_type.trim_start().to_ascii_lowercase().starts_with("text/html") || body.is_empty() || body.len() > 16 * 1024 {
+        return false;
+    }
+    let Ok(t) = std::str::from_utf8(body) else { return false };
+    let mut metin = String::with_capacity(t.len());
+    let mut etiket = false;
+    for c in t.chars() {
+        match c {
+            '<' => etiket = true,
+            '>' => {
+                etiket = false;
+                metin.push(' ');
+            }
+            c if !etiket => metin.push(c),
+            _ => {}
+        }
+    }
+    metin.contains("KEP")
+}
+
+/// Kabuk yerine gösterilecek ekin sorgusu: aynı sorgu, `evrakId` cevabı taşıyan ekinkiyle değişmiş. Koşullar: belge
+/// görüntüleme ucu, 200, gövde KEP kabuğu, evrakın ekleri biliniyor ve aralarında cevap belgesi (.pdf / .eyp) var.
+/// Koşul tutmazsa `None`: yanıt olduğu gibi verilir (bugünkü davranış).
+pub fn _kabuk_eki_sorgusu(path: &str, query: &str, status: u16, content_type: &str, body: &[u8]) -> Option<String> {
+    if status != 200 || !_yol_sonu(path, "view_document_brd.uyap") || !_kep_kabugu_mu(content_type, body) {
+        return None;
+    }
+    let ana = query.split('&').find_map(|p| p.strip_prefix("evrakId=")).and_then(|v| urlencoding::decode(v).ok())?.into_owned();
+    let ekler = _EVRAK_EKLERI.lock().get(&ana).cloned()?;
+    let adlar: Vec<&str> = ekler.iter().map(|(_, ad)| ad.as_str()).collect();
+    let ek = &ekler.get(crate::banka_cevabi::cevap_belgesi(&adlar)?)?.0;
+    Some(
+        query
+            .split('&')
+            .map(|p| if p.starts_with("evrakId=") { format!("evrakId={}", urlencoding::encode(ek)) } else { p.to_string() })
+            .collect::<Vec<_>>()
+            .join("&"),
+    )
+}
+
+/// UYAP görüntüleyicisi içerik türünü harfi harfine karşılaştırır: "text/plain; charset=utf-8" için "Desteklenmeyen
+/// belge türü" der (UYAP'ın geçici hata metinleri böyle gelir; canlıda görüldü). Tanıdığı türlerde parametre atılır.
+pub fn _belge_turu_sade(content_type: &str) -> String {
+    const TURLER: &[&str] = &[
+        "application/pdf", "text/html", "text/plain", "application/rtf", "image/tiff", "image/jpeg", "image/gif", "image/bmp", "image/png", "text/udf", "text/usf",
+    ];
+    let taban = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if content_type.contains(';') && TURLER.contains(&taban.as_str()) {
+        taban
+    } else {
+        content_type.to_string()
+    }
+}
+
+/// Belge yanıtının tarayıcıya gidecek hâli: (içerik türü, gövde). `ek`: KEP kabuğu yerine istenen ekin yanıtı
+/// (durum, içerik türü, gövde); PDF'e çevrilebiliyorsa kabuğun yerini alır, çevrilemiyorsa kabuk kalır.
+pub fn _belge_yaniti(path: &str, content_type: &str, body: &[u8], ek: Option<(u16, &str, &[u8])>) -> (String, Vec<u8>) {
+    let (mut tur, mut govde) = _ek_zip_pdf_ac(path, content_type, body);
+    if let Some((200, ek_tur, ek_govde)) = ek {
+        let (t, g) = _ek_zip_pdf_ac(path, ek_tur, ek_govde);
+        if t == "application/pdf" && g.starts_with(b"%PDF") {
+            tur = t;
+            govde = g;
+        }
+    }
+    if _yol_sonu(path, "view_document_brd.uyap") {
+        tur = _belge_turu_sade(&tur);
+    }
+    (tur, govde)
+}
+
+#[cfg(test)]
+mod belge_yaniti_testleri {
+    use super::*;
+    use crate::pdf_birlestir::deneme_pdf;
+
+    const YOL: &str = "view_document_brd.uyap";
+    const KABUK: &str = "<html ><meta http-equiv='Content-Type' content='text/html; charset=utf-8' /><body><table><tr><td class=baslik>KEP İletisi:</td></tr>\
+                         <tr><td><b>2026-07-27T10:47:14+0300</b> tarihinde <b>ornek@hs02.kep.tr</b> kullanıcısı tarafından gönderilen ileti ekte yer almaktadır.</td></tr></table></body></html>";
+
+    fn zip_yap(girdiler: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (ad, veri) in girdiler {
+            z.start_file(*ad, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(veri).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn belge_yollari_ve_turler() {
+        assert!(_belge_yolu_mu("view_document_brd.uyap") && _belge_yolu_mu("x/download_document_brd.uyap?evrakId=1"));
+        assert!(!_belge_yolu_mu("list_dosya_evraklar.ajx") && !_belge_yolu_mu("kullanici_bilgileri.uyap") && !_belge_yolu_mu("") && !_belge_yolu_mu("document/index.html"));
+        assert_eq!(_belge_turu_sade("text/plain; charset=utf-8"), "text/plain");
+        assert_eq!(_belge_turu_sade("TEXT/HTML;charset=UTF-8"), "text/html");
+        assert_eq!(_belge_turu_sade("application/pdf"), "application/pdf");
+        // Görüntüleyicinin tanımadığı türe dokunulmaz.
+        assert_eq!(_belge_turu_sade("application/zip;charset=UTF-8"), "application/zip;charset=UTF-8");
+    }
+
+    #[test]
+    fn kep_kabugu() {
+        assert!(_kep_kabugu_mu("text/html", KABUK.as_bytes()));
+        assert!(_kep_kabugu_mu("text/html;charset=UTF-8", "<html><body><b>KEP Paketi:</b> Re: haciz yazısı</body></html>".as_bytes()));
+        // "KEP" yalnız etiketin içinde; kabuk değil.
+        assert!(!_kep_kabugu_mu("text/html", b"<html><body><div class='KEP'>Tutanak</div></body></html>"));
+        assert!(!_kep_kabugu_mu("text/html", b"<html><body>Tebligat mazbatasi</body></html>"));
+        assert!(!_kep_kabugu_mu("application/pdf", KABUK.as_bytes()));
+        assert!(!_kep_kabugu_mu("text/html", b""));
+        // Büyük HTML belge (ör. rapor) kabuk sayılmaz.
+        let buyuk = format!("<html><body>KEP {}</body></html>", "x".repeat(20_000));
+        assert!(!_kep_kabugu_mu("text/html", buyuk.as_bytes()));
+    }
+
+    #[test]
+    fn kabuk_yerine_ek() {
+        // Kimliklerde "+" ve "@" olabilir (canlıda görüldü): sorguda kodlanır.
+        let liste = serde_json::json!({
+            "tumEvraklar": {"2025/1 (İcra Dosyası)": [
+                {"evrakId": "kt-ana+1@", "ekEvrakListesi": [{"evrakId": "kt-ek+eml", "ekTuru": "gelen_kep_gönderisi.eml"}, {"evrakId": "kt-ek@eyp", "ekTuru": "0928HV.eyp"}]},
+                {"evrakId": "kt-ana2", "ekEvrakListesi": [{"evrakId": "kt-eml2", "ekTuru": "a.eml"}, {"evrakId": "kt-eyp2", "ekTuru": "a.eyp"}, {"evrakId": "kt-pdf2", "ekTuru": "cevap.pdf"}]},
+                {"evrakId": "kt-ana3", "ekEvrakListesi": [{"evrakId": "kt-eml3", "ekTuru": "a.eml"}, {"evrakId": "kt-html3", "ekTuru": "a.html"}]},
+                {"evrakId": "kt-eksiz", "ekEvrakListesi": []}
+            ]},
+            "son20Evrak": [{"evrakId": "kt-son", "ekEvrakListesi": [{"evrakId": "kt-son-eyp", "ekTuru": "b.EYP"}]}],
+            "pageTotal": 1
+        })
+        .to_string();
+        // Başka uçların ve başarısız yanıtın gövdesi öğrenilmez.
+        _ekleri_ogren("search_phrase_detayli.ajx", 200, liste.as_bytes());
+        _ekleri_ogren("list_dosya_evraklar.ajx", 500, liste.as_bytes());
+        assert_eq!(_kabuk_eki_sorgusu(YOL, "evrakId=kt-ana2&dosyaId=D", 200, "text/html", KABUK.as_bytes()), None);
+        _ekleri_ogren("list_dosya_evraklar.ajx", 200, liste.as_bytes());
+        let sor = |q: &str| _kabuk_eki_sorgusu(YOL, q, 200, "text/html", KABUK.as_bytes());
+        // .eml + .eyp → .eyp; öteki parametreler ve sıraları korunur.
+        assert_eq!(sor("evrakId=kt-ana%2B1%40&dosyaId=D%2B9"), Some("evrakId=kt-ek%40eyp&dosyaId=D%2B9".to_string()));
+        assert_eq!(sor("dosyaId=D&evrakId=kt-ana%2B1%40"), Some("dosyaId=D&evrakId=kt-ek%40eyp".to_string()));
+        // .pdf eki varsa o (TEB kalıbı); büyük harfli uzantı; yalnız .eml + .html ise cevap ana evraktadır.
+        assert_eq!(sor("evrakId=kt-ana2&dosyaId=D"), Some("evrakId=kt-pdf2&dosyaId=D".to_string()));
+        assert_eq!(sor("evrakId=kt-son&dosyaId=D"), Some("evrakId=kt-son-eyp&dosyaId=D".to_string()));
+        assert_eq!(sor("evrakId=kt-ana3&dosyaId=D"), None);
+        assert_eq!(sor("evrakId=kt-eksiz&dosyaId=D"), None);
+        assert_eq!(sor("evrakId=kt-bilinmeyen&dosyaId=D"), None);
+        assert_eq!(sor("dosyaId=D"), None);
+        // Kabuk olmayan belge, başka uç, başarısız yanıt: dokunulmaz.
+        assert_eq!(_kabuk_eki_sorgusu(YOL, "evrakId=kt-ana2&dosyaId=D", 200, "application/pdf", b"%PDF-1.4"), None);
+        assert_eq!(_kabuk_eki_sorgusu(YOL, "evrakId=kt-ana2&dosyaId=D", 200, "text/html", b"<html><body>Tutanak</body></html>"), None);
+        assert_eq!(_kabuk_eki_sorgusu("download_document_brd.uyap", "evrakId=kt-ana2&dosyaId=D", 200, "text/html", KABUK.as_bytes()), None);
+        assert_eq!(_kabuk_eki_sorgusu(YOL, "evrakId=kt-ana2&dosyaId=D", 404, "text/html", KABUK.as_bytes()), None);
+    }
+
+    #[test]
+    fn belge_yaniti() {
+        let pdf = deneme_pdf(1, 200);
+        let eyp = zip_yap(&[("ana_evrak.pdf", &pdf)]);
+        // Kabuk + ek (.eyp paketi) → cevabın PDF'i.
+        assert_eq!(_belge_yaniti(YOL, "text/html", KABUK.as_bytes(), Some((200, "application/zip", &eyp))), ("application/pdf".to_string(), pdf.clone()));
+        // Ek doğrudan PDF.
+        assert_eq!(_belge_yaniti(YOL, "text/html", KABUK.as_bytes(), Some((200, "application/pdf", &pdf))).1, pdf);
+        // Ek alınamadı / PDF'e çevrilemedi / hata metni: kabuk kalır.
+        for ek in [Some((500u16, "application/zip", eyp.as_slice())), Some((200, "application/zip", b"PK\x03\x04bozuk".as_slice())), Some((200, "text/plain; charset=utf-8", "hata".as_bytes())), None] {
+            assert_eq!(_belge_yaniti(YOL, "text/html", KABUK.as_bytes(), ek), ("text/html".to_string(), KABUK.as_bytes().to_vec()));
+        }
+        // Ek istenmeyen sıradan yanıtlar: zip → PDF (eski davranış), hata metninin türü sadeleşir, indirme ucuna dokunulmaz.
+        assert_eq!(_belge_yaniti(YOL, "application/zip", &eyp, None), ("application/pdf".to_string(), pdf.clone()));
+        assert_eq!(_belge_yaniti(YOL, "text/plain; charset=utf-8", "hata".as_bytes(), None), ("text/plain".to_string(), b"hata".to_vec()));
+        assert_eq!(_belge_yaniti("download_document_brd.uyap", "text/plain; charset=utf-8", b"x", None).0, "text/plain; charset=utf-8");
+        assert_eq!(_belge_yaniti("list_dosya_evraklar.ajx", "text/json;charset=UTF-8", b"{}", None), ("text/json;charset=UTF-8".to_string(), b"{}".to_vec()));
+    }
+
+    /// Gerçek veriyle elle sınama (veri depoya girmez; yalnız sayılar yazdırılır):
+    ///   `CU_ORNEK_LISTE` = evrak listesi yanıtlarının (`*_liste.json`) klasörü; banka cevaplarında hangi ekin seçildiği,
+    ///   `CU_ORNEK_KABUK` = kaydedilmiş HTML belgelerin klasörü; eklentinin gömdüğü `<script>` / `<style>` atılıp bakılır.
+    /// `cargo test --lib belge_yaniti_testleri::gercek_veri -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gercek_veri() {
+        use serde_json::Value;
+        use std::collections::BTreeMap;
+        let uzanti = |ad: &str| ad.rsplit('.').next().unwrap_or("").to_lowercase();
+        if let Ok(klasor) = std::env::var("CU_ORNEK_LISTE") {
+            let mut secim: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+            for p in std::fs::read_dir(&klasor).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|u| u == "json")) {
+                let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+                let sayfalar: Vec<Value> = match v {
+                    Value::Array(a) => a,
+                    o => vec![o],
+                };
+                for y in &sayfalar {
+                    _ekleri_ogren("list_dosya_evraklar.ajx", 200, y.to_string().as_bytes());
+                    for e in y.get("tumEvraklar").and_then(Value::as_object).into_iter().flat_map(|g| g.values()).filter_map(Value::as_array).flatten() {
+                        if !e.get("tur").and_then(Value::as_str).unwrap_or("").contains("Cevab") {
+                            continue;
+                        }
+                        let ekler: Vec<(String, String)> = e.get("ekEvrakListesi").and_then(Value::as_array).into_iter().flatten()
+                            .map(|k| (k["evrakId"].as_str().unwrap_or("").to_string(), uzanti(k["ekTuru"].as_str().unwrap_or(""))))
+                            .collect();
+                        let mut kalip: Vec<&str> = ekler.iter().map(|(_, u)| u.as_str()).collect();
+                        kalip.sort();
+                        let sorgu = format!("evrakId={}&dosyaId=D", urlencoding::encode(e["evrakId"].as_str().unwrap_or("")));
+                        let secilen = match _kabuk_eki_sorgusu(YOL, &sorgu, 200, "text/html", KABUK.as_bytes()) {
+                            Some(q) => {
+                                let ek = urlencoding::decode(q.split('&').next().unwrap().trim_start_matches("evrakId=")).unwrap().into_owned();
+                                ekler.iter().find(|(id, _)| *id == ek).map(|(_, u)| format!(".{u} eki")).unwrap_or_else(|| "BİLİNMEYEN EK".to_string())
+                            }
+                            None => "ana evrak".to_string(),
+                        };
+                        *secim.entry(kalip.join("+")).or_default().entry(secilen).or_default() += 1;
+                    }
+                }
+            }
+            println!("EK KALIBI → GÖSTERİLEN BELGE: {secim:?}");
+        }
+        if let Ok(klasor) = std::env::var("CU_ORNEK_KABUK") {
+            let temizle = regex::Regex::new(r"(?is)<script.*?</script>|<style.*?</style>").unwrap();
+            let (mut kabuk, mut degil, mut boyutlar) = (0, 0, Vec::new());
+            for p in std::fs::read_dir(&klasor).unwrap().filter_map(|e| e.ok()).map(|e| e.path()) {
+                let Ok(ham) = std::fs::read(&p) else { continue };
+                if !ham.to_ascii_lowercase().starts_with(b"<html") {
+                    continue;
+                }
+                let ozgun = temizle.replace_all(&String::from_utf8_lossy(&ham), "").into_owned();
+                boyutlar.push(ozgun.len());
+                if _kep_kabugu_mu("text/html", ozgun.as_bytes()) {
+                    kabuk += 1;
+                } else {
+                    degil += 1;
+                }
+            }
+            boyutlar.sort();
+            println!("HTML BELGE: kabuk sayılan {kabuk} | sayılmayan {degil} | özgün boyutlar (bayt) {boyutlar:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ek_zip_testleri {
+    use super::{_ek_pdf_basliklari, _ek_zip_pdf_ac};
+    use crate::pdf_birlestir::{deneme_pdf, sayfa_sayisi};
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    const YOL: &str = "view_document_brd.uyap";
+    const ZIP: &str = "application/zip";
+
+    fn zip_yap(dosyalar: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (ad, veri) in dosyalar {
+            z.start_file(*ad, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(veri).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    /// Python `test_ek_zip_pdf.py` ile aynı durumlar.
+    #[test]
+    fn kep_eki_zipi_pdf_olur() {
+        let pdf = deneme_pdf(1, 200);
+        // eyp: tek PDF.
+        assert_eq!(_ek_zip_pdf_ac(YOL, ZIP, &zip_yap(&[("ana_evrak.pdf", &pdf)])), ("application/pdf".to_string(), pdf.clone()));
+        // eml: HTML gövde + PDF eki.
+        let eml = zip_yap(&[("ana_evrak.html", b"<html>PTT KEPHS</html>"), ("(ek evrak 1)ustyazi.pdf.pdf", &pdf)]);
+        assert_eq!(_ek_zip_pdf_ac("x/view_document_brd.uyap?evrakId=1", "application/zip;charset=UTF-8", &eml), ("application/pdf".to_string(), pdf.clone()));
+        // Aynı PDF iki kez: tek sayılır.
+        assert_eq!(_ek_zip_pdf_ac(YOL, ZIP, &zip_yap(&[("a.pdf", &pdf), ("b.PDF", &pdf)])).1, pdf);
+        // Farklı PDF'ler birleşir (banka cevabı + haciz tebliğ yazısı): 1 + 2 = 3 sayfa, zipteki sırayla.
+        let ikinci = deneme_pdf(2, 300);
+        let (ct, govde) = _ek_zip_pdf_ac(YOL, ZIP, &zip_yap(&[("ana_evrak.pdf", &pdf), ("(Ek 1)bilgi.xml", b"<dava/>"), ("(Ek 2)yazi.pdf", &ikinci)]));
+        assert_eq!((ct.as_str(), sayfa_sayisi(&govde)), ("application/pdf", Some(3)));
+        // PDF yoksa, PDF uzantılı ama PDF değilse, zip bozuksa: değişmez.
+        for z in [zip_yap(&[("ana_evrak.html", b"<html></html>")]), zip_yap(&[("sahte.pdf", b"pdf degil")]), b"PK\x03\x04bozuk".to_vec()] {
+            assert_eq!(_ek_zip_pdf_ac(YOL, ZIP, &z), (ZIP.to_string(), z.clone()));
+        }
+        // Biri bozuk PDF ise yarım birleştirme yapılmaz: özgün zip.
+        let karisik = zip_yap(&[("a.pdf", &pdf), ("b.pdf", b"%PDF-bozuk")]);
+        assert_eq!(_ek_zip_pdf_ac(YOL, ZIP, &karisik), (ZIP.to_string(), karisik.clone()));
+        // Başka yol ve başka tür: dokunulmaz.
+        let tek = zip_yap(&[("ana_evrak.pdf", &pdf)]);
+        assert_eq!(_ek_zip_pdf_ac("download_document_brd.uyap", ZIP, &tek).0, ZIP);
+        assert_eq!(_ek_zip_pdf_ac(YOL, "application/pdf", &tek), ("application/pdf".to_string(), tek));
+        let b = _ek_pdf_basliklari(HashMap::from([("Content-Type".to_string(), ZIP.to_string()), ("X-A".to_string(), "1".to_string())]), "application/pdf");
+        assert_eq!(b, HashMap::from([("X-A".to_string(), "1".to_string()), ("content-type".to_string(), "application/pdf".to_string())]));
+    }
+
+    /// Gerçek bir KEP eki zip'iyle elle sınama (belge depoya girmez):
+    /// `CU_ORNEK_ZIP=<zip yolu> cargo test --lib ek_zip_testleri::gercek_ornek -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gercek_ornek() {
+        let yol = std::env::var("CU_ORNEK_ZIP").expect("CU_ORNEK_ZIP verilmeli");
+        let zip = std::fs::read(&yol).unwrap();
+        let (ct, govde) = _ek_zip_pdf_ac(YOL, ZIP, &zip);
+        println!("tür: {ct} | {} bayt → {} bayt | sayfa: {:?}", zip.len(), govde.len(), sayfa_sayisi(&govde));
+        assert_eq!(ct, "application/pdf");
+    }
 }
 
 pub fn _ek_pdf_basliklari(
@@ -7612,7 +8055,7 @@ async fn proxy_handler(
             .map(|v| v.eq_ignore_ascii_case("cross-site"))
             .unwrap_or(false);
         let (status, out_headers, out_body) =
-            crate::icra_api::handle(method.as_str(), &full_path, &query, &body, capraz).await;
+            crate::icra_api::handle(method.as_str(), &full_path, &query, &body, capraz, hesap.as_deref()).await;
         return tuple_to_axum_response(status, out_headers, out_body);
     }
 
@@ -7753,8 +8196,17 @@ async fn proxy_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let (ctype, govde) = _ek_zip_pdf_ac(&full_path, &orig_ctype, &resp_bytes);
-    let out_body = _rewrite_body(&ctype, &govde, &proxy_base, true);
+    _ekleri_ogren(&full_path, status, &resp_bytes);
+    // KEP kabuğu: cevabı taşıyan ek ayrıca istenir (kullanıcının eke elle tıklamasıyla aynı tek istek).
+    let ek = match _kabuk_eki_sorgusu(&full_path, &query, status, &orig_ctype, &resp_bytes) {
+        Some(sorgu) => _forward_with_relogin(&gw, &req_method, &format!("{}/{}?{}", UYAP_BASE, full_path, sorgu), &fwd_headers, &body)
+            .await
+            .ok(),
+        None => None,
+    };
+    let ek_tur = ek.as_ref().and_then(|(_, h, _)| h.get("content-type")).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let (ctype, govde) = _belge_yaniti(&full_path, &orig_ctype, &resp_bytes, ek.as_ref().map(|(s, _, b)| (*s, ek_tur.as_str(), b.as_slice())));
+    let out_body = if _belge_yolu_mu(&full_path) { govde } else { _rewrite_body(&ctype, &govde, &proxy_base, true) };
     let mut out_headers = _build_response_headers_from_map(&resp_headers, &proxy_base);
     if ctype != orig_ctype {
         out_headers = _ek_pdf_basliklari(out_headers, &ctype);

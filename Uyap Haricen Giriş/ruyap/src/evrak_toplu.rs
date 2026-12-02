@@ -27,6 +27,9 @@ pub const ESZAMANLI_TEKRAR: usize = 4;
 pub const ESZAMANLI_BEKLEME_SN: f64 = 3.0;
 pub const AG_BEKLEMELERI_SN: &[f64] = &[2.0, 4.0, 8.0];
 pub const YAVAS_EN_COK_SN: f64 = 4.0;
+/// Ağ hatasından sonra yavaşlayan iş, art arda bu kadar ağ hatasız istekten sonra bir kademe hızlanır (yavaşlatma yarıya
+/// iner; taban hızın altına inmez). Ağ hatası seriyi sıfırlar.
+pub const HIZLANMA_ESIGI: u32 = 20;
 pub const ARDISIK_AG_HATASI_SINIRI: usize = 3;
 
 pub const CAPTCHA_KODLARI: &[&str] = &["PRTL_GNL_100063", "PRTL_GNL_100063-1"];
@@ -99,10 +102,15 @@ pub struct IndirmeInner {
     pub captcha_jeton: Option<String>,
     pub captcha_sayisi: usize,
     pub yavaslatma: f64,
+    /// Son ağ hatasından beri art arda başarılı istek sayısı ([`HIZLANMA_ESIGI`]).
+    pub basarili_seri: u32,
     /// İki istek arası taban süre ve yavaşlayınca üst sınır. Gerekçeli Kararlar (gerekceli_karar.rs)
     /// aynı kapıyı daha yavaş hızla kullanır (Python: Tarama.aralik()).
     pub istek_arasi_sn: f64,
     pub yavas_en_cok_sn: f64,
+    /// Bekleme her istekte `aralik() ± oynama_sn / 2` içinde rastgele seçilir (0: sabit aralık). İcra işlerinde 1 sn:
+    /// istekler 3–4 sn arayla, düzensiz gider (kullanıcı kararı 29.11.2026).
+    pub oynama_sn: f64,
 }
 
 pub struct Indirme {
@@ -140,8 +148,10 @@ impl Indirme {
                 captcha_jeton: None,
                 captcha_sayisi: 0,
                 yavaslatma: 1.0,
+                basarili_seri: 0,
                 istek_arasi_sn: ISTEK_ARASI_SN,
                 yavas_en_cok_sn: YAVAS_EN_COK_SN,
+                oynama_sn: 0.0,
             }),
             captcha_notify: Notify::new(),
         })
@@ -201,9 +211,38 @@ impl Indirme {
         (g.istek_arasi_sn * g.yavaslatma).min(g.yavas_en_cok_sn.max(g.istek_arasi_sn))
     }
 
+    /// Ağ hatası: istek aralığı iki katına çıkar (üst sınır `yavas_en_cok_sn`). Çarpan üst sınırın ötesine büyümez:
+    /// büyüseydi ağ düzelince hızlanmak ([`basarili`]) o kadar uzun sürerdi.
+    /// Sıradaki isteğe kadar beklenecek süre: [`aralik`] çevresinde `oynama_sn` genişliğinde rastgele.
+    pub fn bekleme(&self) -> f64 {
+        let oynama = self.inner.lock().unwrap().oynama_sn;
+        let a = self.aralik();
+        if oynama <= 0.0 {
+            return a;
+        }
+        use rand::Rng;
+        (a + rand::thread_rng().gen_range(-oynama / 2.0..=oynama / 2.0)).max(0.0)
+    }
+
     pub fn yavaslat(&self) {
         let mut g = self.inner.lock().unwrap();
-        g.yavaslatma *= 2.0;
+        let tavan = (g.yavas_en_cok_sn / g.istek_arasi_sn).max(1.0);
+        g.yavaslatma = (g.yavaslatma * 2.0).min(tavan);
+        g.basarili_seri = 0;
+    }
+
+    /// Ağ hatasız geçen istek. Yavaşlamış iş, art arda [`HIZLANMA_ESIGI`] başarılı istekten sonra bir kademe hızlanır
+    /// (29.11.2026: 2.604 kalemlik sorgu işi iki ağ hatasından sonra bitene kadar 3 sn yerine 12 sn aralıkla sürdü).
+    pub fn basarili(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.yavaslatma <= 1.0 {
+            return;
+        }
+        g.basarili_seri += 1;
+        if g.basarili_seri >= HIZLANMA_ESIGI {
+            g.basarili_seri = 0;
+            g.yavaslatma = (g.yavaslatma / 2.0).max(1.0);
+        }
     }
 
     pub fn iptal_kontrol(&self) -> Result<(), String> {
@@ -298,7 +337,7 @@ async fn hiz_siniri(ind: &Indirme) {
         let son = SON_ISTEK.lock().unwrap();
         if let Some(t) = *son {
             let elapsed = t.elapsed().as_secs_f64();
-            let aralik = ind.aralik();
+            let aralik = ind.bekleme();
             if aralik > elapsed {
                 Some(aralik - elapsed)
             } else {
@@ -413,6 +452,7 @@ pub async fn _uyap(
                 }
 
                 if ag_ok {
+                    ind.basarili();
                     break;
                 }
                 if ag_deneme < AG_BEKLEMELERI_SN.len() {
@@ -483,6 +523,45 @@ pub async fn _uyap_multipart(ind: &Indirme, path: &str, alanlar: Vec<(String, Op
     gw.touch();
     if _looks_like_login_wall(r.status().as_u16(), r.headers()) {
         // Giriş sayfası döndü: istek UYAP'a ulaşmadı, yeniden giriş sonrası bir kez gönderilir.
+        gw.logged_in.store(false, std::sync::atomic::Ordering::SeqCst);
+        gw.relogin().await?;
+        r = gonder().await.map_err(|e| format!("{AG_ONEKI_}{e}"))?;
+        *SON_ISTEK.lock().unwrap() = Some(Instant::now());
+    }
+    let st = r.status().as_u16();
+    let mut hdrs = HashMap::new();
+    for (k, v) in r.headers() {
+        if let Ok(vs) = v.to_str() {
+            hdrs.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+        }
+    }
+    let bytes = r.bytes().await.map_err(|e| format!("UYAP yanıt okunamadı: {e}"))?.to_vec();
+    Ok((st, json_coz(&hdrs, &bytes)))
+}
+
+/// JSON POST, YENİDEN DENENMEZ (01.12.2026; mahkeme harç / masraf ödemesi): para çeken bir yazma işlemidir; ağ
+/// hatasında ikinci kez gönderilmesi çift ödeme yapabilir. `_uyap_multipart` ile aynı kapı; giriş sayfası dönerse istek
+/// UYAP'a ulaşmamıştır, yeniden giriş sonrası bir kez gönderilir. Döner: (HTTP durumu, JSON yanıt).
+pub async fn _uyap_json_tek(ind: &Indirme, path: &str, govde: &Value) -> Result<(u16, Option<Value>), String> {
+    let gw = uyap_proxy::get_gw().ok_or_else(|| "UYAP oturumu hazır değil.".to_string())?;
+    let url = format!("{}/{}", UYAP_BASE, path.trim_start_matches('/'));
+    ind.iptal_kontrol()?;
+    hiz_siniri(ind).await;
+    let _izi = runtime::uyap_istek_izi().await;
+    let _batch = runtime::batch_write().await;
+    gw.ensure_alive().await?;
+    let gonder = || {
+        gw.client
+            .post(&url)
+            .header("Referer", format!("{}/dosya-sorgulama", UYAP_BASE))
+            .header("Accept", "application/json, text/plain, */*")
+            .json(govde)
+            .send()
+    };
+    let mut r = gonder().await.map_err(|e| format!("{AG_ONEKI_}{e}"))?;
+    *SON_ISTEK.lock().unwrap() = Some(Instant::now());
+    gw.touch();
+    if _looks_like_login_wall(r.status().as_u16(), r.headers()) {
         gw.logged_in.store(false, std::sync::atomic::Ordering::SeqCst);
         gw.relogin().await?;
         r = gonder().await.map_err(|e| format!("{AG_ONEKI_}{e}"))?;
@@ -574,44 +653,44 @@ pub fn _duzlestir(evraklar: Vec<Value>) -> Vec<Value> {
 
 /// Dosyanın tüm evrakı (`evrak_toplu.py::_evrak_listesi`): önce sayfa sayısı, sonra her sayfanın
 /// `tumEvraklar` grupları. Eski biçimli (düz dizi) yanıt da kabul edilir.
+/// Evrak listesi yanıtındaki sayfa sayısı (`pageTotal`); yanıtta yoksa `None`.
+pub fn _sayfa_toplami(v: &Value) -> Option<u64> {
+    let t = v.get("pageTotal")?;
+    t.as_u64().or_else(|| t.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Bir sayfa yanıtındaki evrak kayıtları (gruplar düzleştirilmiş; ekler henüz ayrılmamış).
+pub fn _sayfa_evraklari(v: &Value) -> Vec<Value> {
+    match v.get("tumEvraklar").and_then(|g| g.as_object()) {
+        Some(gruplar) => gruplar.values().filter_map(|g| g.as_array()).flatten().filter(|e| e.is_object()).cloned().collect(),
+        None => evraklar_dizisi(v).into_iter().filter(|e| e.is_object()).collect(),
+    }
+}
+
+/// Dosyanın evrak listesi. Dosya başına TEK istek: sayfa sayısı ilk sayfanın yanıtında gelir (`pageTotal`; canlı
+/// 28.11.2026: 206 evraklı dosyada bile 1). Ayrı "toplam" isteği yalnız yanıtta sayı yoksa atılır (eski yol; 29.11.2026'ya
+/// dek her dosyada atılıyordu).
 pub async fn _evrak_listesi(ind: &Indirme) -> Result<Vec<Value>, String> {
     let dosya_id = ind.inner.lock().unwrap().dosya_id.clone();
-    let (_, _, toplam_bayt, toplam_v) = _uyap(
-        ind,
-        "POST",
-        EVRAK_LISTESI_TOPLAM,
-        Some(&json!({"dosyaId": dosya_id, "pageNumber": 1})),
-        None,
-    )
-    .await?;
-    let toplam_sayfa = toplam_v
-        .as_ref()
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-        .or_else(|| String::from_utf8_lossy(&toplam_bayt).trim().parse::<u64>().ok())
-        .unwrap_or(1)
-        .clamp(1, 200) as usize;
+    let (_, _, _, ilk) = _uyap(ind, "POST", EVRAK_LISTESI, Some(&json!({"dosyaId": dosya_id, "pageNumber": 1})), None).await?;
+    let toplam_sayfa = match ilk.as_ref().and_then(_sayfa_toplami) {
+        Some(n) => n,
+        None => {
+            let (_, _, toplam_bayt, toplam_v) = _uyap(ind, "POST", EVRAK_LISTESI_TOPLAM, Some(&json!({"dosyaId": dosya_id, "pageNumber": 1})), None).await?;
+            toplam_v
+                .as_ref()
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                .or_else(|| String::from_utf8_lossy(&toplam_bayt).trim().parse::<u64>().ok())
+                .unwrap_or(1)
+        }
+    }
+    .clamp(1, 200) as usize;
 
-    let mut tum = Vec::new();
-    for sayfa in 1..=toplam_sayfa {
-        let (_, _, _, v_opt) = _uyap(
-            ind,
-            "POST",
-            EVRAK_LISTESI,
-            Some(&json!({"dosyaId": dosya_id, "pageNumber": sayfa})),
-            None,
-        )
-        .await?;
-        let Some(v) = v_opt else {
-            continue;
-        };
-        if let Some(gruplar) = v.get("tumEvraklar").and_then(|g| g.as_object()) {
-            for grup in gruplar.values() {
-                if let Some(arr) = grup.as_array() {
-                    tum.extend(arr.iter().filter(|e| e.is_object()).cloned());
-                }
-            }
-        } else {
-            tum.extend(evraklar_dizisi(&v).into_iter().filter(|e| e.is_object()));
+    let mut tum: Vec<Value> = ilk.as_ref().map(_sayfa_evraklari).unwrap_or_default();
+    for sayfa in 2..=toplam_sayfa {
+        let (_, _, _, v_opt) = _uyap(ind, "POST", EVRAK_LISTESI, Some(&json!({"dosyaId": dosya_id, "pageNumber": sayfa})), None).await?;
+        if let Some(v) = v_opt {
+            tum.extend(_sayfa_evraklari(&v));
         }
     }
     Ok(_duzlestir(tum))
@@ -868,6 +947,12 @@ pub fn _pdfe_cevir(bayt: &[u8], tur: &str, baslik: &str) -> Result<Vec<u8>, Stri
             Ok(wrap_text_pdf(baslik, &lines))
         }
         "zip" => {
+            // KEP eki paketi (.eyp / .eml): içindeki PDF'ler, birden çoksa birleşik (görüntüleyicideki kuralla aynı).
+            // Eskiden paketteki İLK pdf / html alınıyordu: e-posta paketinde bu çoğu kez "ileti ektedir" gövdesiydi.
+            let (paket_turu, paket) = crate::uyap_proxy::_ek_zip_pdf_ac(EVRAK_ICERIK, "application/zip", bayt);
+            if paket_turu == "application/pdf" {
+                return Ok(paket);
+            }
             if let Ok(mut zip) = ZipArchive::new(Cursor::new(bayt)) {
                 for i in 0..zip.len() {
                     if let Ok(mut f) = zip.by_index(i) {
@@ -1374,6 +1459,73 @@ pub async fn handle_http(
 #[cfg(test)]
 mod duzlestir_testleri {
     use super::*;
+
+    /// Ağ hatası yavaşlatır (üst sınıra kadar); ağ düzelince iş kademe kademe taban hıza döner.
+    #[test]
+    fn yavaslama_ve_hizlanma() {
+        let ind = Indirme::new(String::new(), "deneme".into(), String::new(), String::new(), None);
+        {
+            let mut g = ind.inner.lock().unwrap();
+            g.istek_arasi_sn = 3.0;
+            g.yavas_en_cok_sn = 15.0;
+        }
+        assert_eq!(ind.aralik(), 3.0);
+        ind.basarili();
+        assert_eq!(ind.inner.lock().unwrap().basarili_seri, 0, "yavaşlamamış işte seri tutulmaz");
+        ind.yavaslat();
+        ind.yavaslat();
+        assert_eq!(ind.aralik(), 12.0);
+        // Çarpan üst sınırı (15 / 3 = 5) aşmaz: on hata da olsa üç kademede taban hıza dönülür.
+        for _ in 0..10 {
+            ind.yavaslat();
+        }
+        assert_eq!((ind.aralik(), ind.inner.lock().unwrap().yavaslatma), (15.0, 5.0));
+        for _ in 0..HIZLANMA_ESIGI - 1 {
+            ind.basarili();
+        }
+        assert_eq!(ind.aralik(), 15.0, "eşik dolmadan hızlanmaz");
+        ind.basarili();
+        assert_eq!(ind.aralik(), 7.5);
+        // Araya giren ağ hatası seriyi sıfırlar ve yeniden yavaşlatır.
+        for _ in 0..HIZLANMA_ESIGI - 1 {
+            ind.basarili();
+        }
+        ind.yavaslat();
+        assert_eq!((ind.aralik(), ind.inner.lock().unwrap().basarili_seri), (15.0, 0));
+        for _ in 0..3 * HIZLANMA_ESIGI {
+            ind.basarili();
+        }
+        assert_eq!(ind.aralik(), 3.0, "üç kademe: 5 → 2,5 → 1,25 → 1");
+        for _ in 0..3 * HIZLANMA_ESIGI {
+            ind.basarili();
+        }
+        assert_eq!((ind.aralik(), ind.inner.lock().unwrap().yavaslatma), (3.0, 1.0), "taban hızın altına inmez");
+        // Oynama: bekleme aralığın çevresinde rastgeledir (3,5 ± 0,5 → 3–4 sn); oynama yoksa sabittir.
+        assert_eq!(ind.bekleme(), 3.0);
+        {
+            let mut g = ind.inner.lock().unwrap();
+            g.istek_arasi_sn = 3.5;
+            g.oynama_sn = 1.0;
+        }
+        let b: Vec<f64> = (0..200).map(|_| ind.bekleme()).collect();
+        assert!(b.iter().all(|x| (3.0..=4.0).contains(x)), "{b:?}");
+        assert!(b.iter().any(|x| *x < 3.3) && b.iter().any(|x| *x > 3.7), "değerler aralığa yayılır");
+    }
+
+    #[test]
+    fn sayfa_toplami_ve_evraklari() {
+        // Sayfa sayısı ilk sayfanın yanıtında: sayı ya da metin; yoksa None (ayrı istek atılır).
+        assert_eq!(_sayfa_toplami(&json!({"tumEvraklar": {}, "pageTotal": 1})), Some(1));
+        assert_eq!(_sayfa_toplami(&json!({"pageTotal": " 3 "})), Some(3));
+        assert_eq!(_sayfa_toplami(&json!({"tumEvraklar": {}})), None);
+        assert_eq!(_sayfa_toplami(&json!([1, 2])), None);
+        // Gruplar düzleşir; nesne olmayan kayıt atılır.
+        let v = json!({"tumEvraklar": {"A": [{"evrakId": "1"}, 7], "B": [{"evrakId": "2"}]}, "son20Evrak": [{"evrakId": "1"}], "pageTotal": 1});
+        let mut kimlikler: Vec<String> = _sayfa_evraklari(&v).iter().map(|e| e["evrakId"].as_str().unwrap().to_string()).collect();
+        kimlikler.sort();
+        assert_eq!(kimlikler, vec!["1", "2"]);
+        assert!(_sayfa_evraklari(&json!({"pageTotal": 1})).is_empty());
+    }
 
     /// `evrak_toplu.py::_duzlestir`: ekler ayrı kayıt, aynı evrakId bir kez, sıra numarası tam listede.
     #[test]

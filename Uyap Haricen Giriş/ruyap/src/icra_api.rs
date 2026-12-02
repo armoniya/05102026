@@ -69,7 +69,7 @@ pub(crate) fn ad_sql(t: &str) -> String {
 /// UYAP'ın dosya kartını açmak için gereken künye (web arayüzü dosyayı UYAP'ta güncel kimliğiyle yeniden
 /// bulup kartı açar; saklanan oturumluk `dosyaId` kullanılmaz).
 #[allow(clippy::too_many_arguments)]
-fn uyap_karti(birim_id: &str, birim_adi: &str, dosya_no: &str, tur_kod: i32, tur: &str, turu3: &str, durum: &str, durum_kod: i32) -> Value {
+pub(crate) fn uyap_karti(birim_id: &str, birim_adi: &str, dosya_no: &str, tur_kod: i32, tur: &str, turu3: &str, durum: &str, durum_kod: i32) -> Value {
     json!({"birimId": birim_id, "birimAdi": birim_adi, "dosyaNo": dosya_no, "dosyaTurKod": tur_kod,
            "dosyaTurKodAciklama": tur, "birimTuru3": turu3, "dosyaDurum": durum, "dosyaDurumKod": durum_kod})
 }
@@ -669,6 +669,7 @@ pub fn dosya_ayrintisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Option
             "kesinlesme_durumu": kes, "kesinlesme": durum::kesinlesme_metni(&kes, kes_t),
             "tebligat": durum::tebligat_metni(&tebl, tebl_t, &tebl_s), "teblig_kodu": tebl,
             "itiraz": s.get::<_, bool>(15), "itiraz_tarihi": gun(s.get(16)), "kesinlesme_elle_tarihi": gun(s.get(18)),
+            "kesinlesme_tarihi": kes_t.map(|t| t.to_string()), "tebligat_tarihi": tebl_t.map(|t| t.to_string()),
         }));
     }
 
@@ -1604,6 +1605,21 @@ pub fn dosya_listesi(g: &Value) -> Result<Option<Vec<i64>>, String> {
 
 /// Seçili dosyalara işlemde en çok dosya.
 pub const SECIM_EN_COK: usize = 50_000;
+
+/// Gövdedeki `secim` (kimlik dizisi); yoksa / boşsa `None` (süzgeçtekiler).
+fn secim_oku(g: &Value) -> Result<Option<std::collections::HashSet<i64>>, String> {
+    match g.get("secim") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => Ok(None),
+        Some(Value::Array(a)) if a.len() <= SECIM_EN_COK => a
+            .iter()
+            .map(|x| x.as_i64().filter(|d| *d > 0))
+            .collect::<Option<std::collections::HashSet<i64>>>()
+            .map(Some)
+            .ok_or_else(|| "Seçim geçersiz.".to_string()),
+        Some(_) => Err(format!("Seçim geçersiz (en çok {SECIM_EN_COK} kayıt).")),
+    }
+}
 /// Seçim bundan küçükse "Yeniden hesapla" yalnız seçili dosyaları tek tek hesaplar; büyükse hepsini tek geçişte
 /// (yerel iş; seçili dosyalar için sonuç aynı).
 const HESAP_TEK_TEK_EN_COK: usize = 500;
@@ -1626,11 +1642,31 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
         ("GET", "borclular") => borclu_listesi(c, &filtre_oku(q))?,
         ("GET", "dosya_kimlikleri") => json!(suzulen_dosyalar(c, &filtre_oku(q))?),
         ("GET", "dosya") => dosya_ayrintisi(c, sorgu_tam(q, "id")?)?.ok_or("Dosya bulunamadı.")?,
+        // Ana sayfadan veritabanında dosya arama (1.12.2026, `dosya_arama`): numara ve / veya taraf adı, bütün dosyalarda.
+        ("GET", "dosya_ara") => crate::dosya_arama::ara(c, q.get("q").map(String::as_str).unwrap_or(""))?,
         ("GET", "gecmis") => gecmis(c, sorgu_tam(q, "dosya")?)?,
+        // Güncelleme değişiklikleri (1.12.2026, `icra_degisiklik`): son güncellemeler ve bir güncellemenin ayrıntısı.
+        ("GET", "guncellemeler") => {
+            let turler: Vec<String> =
+                q.get("tur").map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+            let adet = q.get("adet").and_then(|x| x.parse().ok()).unwrap_or(10);
+            crate::icra_degisiklik::guncellemeler(c, &turler, adet)?
+        }
+        ("GET", "guncelleme") => crate::icra_degisiklik::ayrinti(c, sorgu_tam(q, "id")?)?.ok_or("Güncelleme kaydı bulunamadı.")?,
         ("GET", "ptt") => ptt_hareketleri(c, sorgu_tam(q, "tebligat")?)?,
         ("GET", "kurallar") => kurallar(c)?,
         ("GET", "tebligatlar") => teb_liste::tebligat_listesi(c, &teb_liste::Filtre::oku(q))?,
         ("GET", "tebligat_dosya_kimlikleri") => json!(teb_liste::tebligat_dosyalari(c, &teb_liste::Filtre::oku(q))?),
+        // "Tebligatları UYAP'tan al" başlamadan önceki tahmin (gövde: {dosyalar: [kimlik]}); yalnız okur.
+        ("POST", "tebligat_istek") => crate::icra_guncelle::tebligat_tahmini(c, &dosya_listesi(g)?.unwrap_or_default())?,
+        // "Haciz durumunu UYAP'tan al" başlamadan önceki tahmin (gövde: {dosyalar: [kimlik], banka_cevabi?, konu?, kesinlesme?: bool}); yalnız okur.
+        ("POST", "haciz_istek") => {
+            let secili = |ad: &str| g.get(ad).and_then(Value::as_bool).unwrap_or(false);
+            // Kesinleşme denetimi varsayılan AÇIK (kullanıcı kararı 29.11.2026); gövdede `kesinlesme: false` ile kapatılır.
+            let kesinlesme = g.get("kesinlesme").and_then(Value::as_bool).unwrap_or(true);
+            let secenek = crate::icra_haciz_indir::Secenek { banka_cevabi: secili("banka_cevabi"), konu: secili("konu"), kesinlesme };
+            crate::icra_haciz_indir::tahmin(c, &dosya_listesi(g)?.unwrap_or_default(), secenek, bugun)?
+        }
         ("GET", "tur_eslestirme") => teb_liste::tur_eslestirme(c)?,
         ("GET", "dosyalar") => dosya_liste::dosya_listesi(c, &dosya_liste::Filtre::oku(q))?,
         ("GET", "dosyalar_kimlikleri") => {
@@ -1639,13 +1675,78 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
         ("GET", "dosyalar_istek") => {
             dosya_liste::istek_tahmini(c, &dosya_liste::Filtre::oku(q), q.get("mod").map(String::as_str).unwrap_or(""))?
         }
+        // Satırlarda işaretli dosyalarla (gövde: {secim: [dosya]}; süzgeç sorgu satırında) — 1.12.2026.
+        ("POST", "dosyalar_kimlikleri") => {
+            let mut f = dosya_liste::Filtre::oku(q);
+            f.secim = secim_oku(g)?;
+            json!(dosya_liste::dosya_kimlikleri(c, &f, q.get("mod").map(String::as_str).unwrap_or(""))?)
+        }
+        ("POST", "dosyalar_istek") => {
+            let mut f = dosya_liste::Filtre::oku(q);
+            f.secim = secim_oku(g)?;
+            dosya_liste::istek_tahmini(c, &f, q.get("mod").map(String::as_str).unwrap_or(""))?
+        }
+        // Seçili borçluların dosyaları (Kesinleştirme / Sorgu satırları borçludur; listeler dosya listesidir).
+        ("POST", "borclu_dosyalari") => {
+            let b: Vec<i64> = secim_oku(g)?.map(|s| s.into_iter().collect()).unwrap_or_default();
+            let mut l: Vec<i64> = c
+                .query("SELECT DISTINCT dosya_id FROM dosya_taraf WHERE id = ANY($1)", &[&b])
+                .map_err(|e| format!("veritabanı: {e}"))?
+                .iter()
+                .map(|s| s.get(0))
+                .collect();
+            l.sort_unstable();
+            json!(l)
+        }
+        // Sorgu sekmesi süzgecindeki dosyalar (listeye ekleme / çıkarma).
+        ("GET", "sorgu_dosya_kimlikleri") => {
+            let (satirlar, _) = crate::icra_sorgu_liste::suzulmus_satirlar(c, &crate::icra_sorgu_liste::Filtre::oku(q), bugun)?;
+            let mut gorulen = std::collections::HashSet::new();
+            json!(satirlar.iter().map(|s| s.dosya).filter(|d| gorulen.insert(*d)).collect::<Vec<i64>>())
+        }
         ("GET", "kesinlestirme") => kesin::kesinlestirme_listesi(c, &kesin::Filtre::oku(q), bugun)?,
+        ("GET", "sorgu_listesi") => crate::icra_sorgu_liste::sorgu_listesi(c, &crate::icra_sorgu_liste::Filtre::oku(q), bugun)?,
+        ("GET", "sorgu_tur_listesi") => crate::icra_sorgu_tur::tur_listesi(c, q, bugun)?,
+        ("GET", "sorgu_ayarlari") => crate::icra_sorgu_liste::ayarlar(c)?,
+        ("POST", "sorgu_ayarlari") => crate::icra_sorgu_liste::ayarlar_yaz(c, g)?,
+        // Toplu sorgu sırası (`icra_sorgu_sira`): tahmin, sıraya alma, özet, boşaltma. Çalıştırma `Mod::Sorgu` taramasıdır.
+        ("GET", "sorgu_plani") => crate::icra_sorgu_sira::plan_json(c, q, bugun)?,
+        ("POST", "sorgu_plani") => crate::icra_sorgu_sira::plan_govdeden(c, g, bugun)?,
+        ("POST", "sorgu_sirala") => crate::icra_sorgu_sira::siraya_al(c, g, bugun)?,
+        ("GET", "sorgu_sirasi") => crate::icra_sorgu_sira::sira_ozeti(c, bugun)?,
+        ("POST", "sorgu_sira_bosalt") => json!({"cikarilan": crate::icra_sorgu_sira::sirayi_bosalt(c)?}),
+        // Haciz zinciri (`icra_haciz_kayit`): kayıtlı evrak listesi ve tebligatlardan hesaplanır; UYAP'a gitmez.
+        ("GET", "haciz_zincirleri") => crate::icra_haciz_kayit::dosya_zincirleri(c, sorgu_tam(q, "dosya")?, bugun)?,
+        ("GET", "haciz_ozeti") => crate::icra_haciz_kayit::ozet(c, bugun)?,
+        // Haciz sekmesi (`icra_haciz_liste`): zincirlerin listesi (Tümü / Bekleyen süreler) ve süzgeçteki dosyalar.
+        ("GET", "haciz_listesi") => crate::icra_haciz_liste::haciz_listesi(c, q, bugun)?,
+        ("GET", "haciz_dosya_kimlikleri") => json!(crate::icra_haciz_liste::dosya_kimlikleri(c, q, bugun)?),
+        ("GET", "haciz_dosya") => crate::icra_haciz_liste::dosya_ayrintisi(c, sorgu_tam(q, "dosya")?, bugun)?,
+        ("GET", "maas_haczi") => crate::maas_haczi::dosya_maas(c, sorgu_tam(q, "dosya")?, bugun)?,
+        // Dosya penceresi: kayıtlı dosya hesabı ve tahsilat / reddiyat (`icra_mali`); UYAP'a gitmez.
+        ("GET", "dosya_mali") => crate::icra_mali::oku(c, sorgu_tam(q, "dosya")?)?,
+        ("POST", "haciz_zincir_hesapla") => {
+            let s = crate::icra_haciz_kayit::zincirleri_guncelle(c, teb::tam(g, "dosya"), bugun)?;
+            json!({"dosya": s.dosya, "zincir": s.zincir, "degisen": s.degisen, "silinen": s.silinen})
+        }
         ("GET", "kesinlestirme_kimlikleri") => {
             let (dosyalar, borclular) = kesin::kimlikler(c, &kesin::Filtre::oku(q), q.get("is").map(String::as_str).unwrap_or(""), bugun)?;
             json!({"dosyalar": dosyalar, "borclular": borclular})
         }
         ("GET", "kesinlestirme_istek") => {
             kesin::istek_tahmini(c, &kesin::Filtre::oku(q), q.get("is").map(String::as_str).unwrap_or(""), bugun)?
+        }
+        // Satırlarda işaretli borçlularla (gövde: {secim: [dosya_taraf]}) — 1.12.2026.
+        ("POST", "kesinlestirme_kimlikleri") => {
+            let mut f = kesin::Filtre::oku(q);
+            f.secim = secim_oku(g)?;
+            let (dosyalar, borclular) = kesin::kimlikler(c, &f, q.get("is").map(String::as_str).unwrap_or(""), bugun)?;
+            json!({"dosyalar": dosyalar, "borclular": borclular})
+        }
+        ("POST", "kesinlestirme_istek") => {
+            let mut f = kesin::Filtre::oku(q);
+            f.secim = secim_oku(g)?;
+            kesin::istek_tahmini(c, &f, q.get("is").map(String::as_str).unwrap_or(""), bugun)?
         }
         ("POST", "tur_eslestir") => {
             let liste: Vec<(String, String)> = g
@@ -1661,6 +1762,50 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
             json!({"eslesme": eslesme, "degisen": degisen, "guncellenen": s.guncellenen})
         }
         ("GET", "tatiller") => tatiller(c)?,
+        // Dosya bağları (`icra_bag`, 28.11.2026): liste ve kullanıcı onayı / reddi.
+        ("GET", "baglar") => crate::icra_bag::bag_listesi(
+            c,
+            q.get("durum").map(String::as_str).unwrap_or("bekliyor"),
+            q.get("dosya").and_then(|v| v.trim().parse().ok()),
+        )?,
+        ("POST", "bag_karari") => {
+            crate::icra_bag::bag_karari(c, tam(g, "id")?, evet("onay"), &metin("kim"))?;
+            Value::Null
+        }
+        // Borçlu sorguları (`borclu_sorgu`, 28.11.2026). Sorgunun kendisi tek dosya işiyle başlar
+        // (POST /__icra_guncelle__/dosya {dosya, taraf: false, tebligat: false, sorgu: {borclular, turler}}).
+        ("GET", "borclu_sorgulari") => crate::borclu_sorgu::dosya_sorgulari(c, sorgu_tam(q, "dosya")?)?,
+        // İşe bağlı belge (`evrak_belge`, 02.12.2026): yalnız kayıtlı veri; belge kayıtlı değilse arayüz tek dosya işini
+        // `"belge": {…}` ile başlatır.
+        ("GET", "is_belgesi") => {
+            let n = |a: &str| q.get(a).and_then(|x| x.parse::<i64>().ok()).filter(|x| *x > 0);
+            let ist = json!({"evrak_no": n("evrak"), "talep_no": n("talep"), "kalem": q.get("kalem"), "tensip": q.get("tensip").is_some_and(|x| x == "1")});
+            let ist = crate::evrak_belge::istek_coz(&ist)?.ok_or("Belge isteği yok.")?;
+            crate::evrak_belge::cozumle(c, sorgu_tam(q, "dosya")?, &ist)?
+        }
+        ("GET", "evrak_listesi") => crate::evrak_belge::dosya_evraklari(c, sorgu_tam(q, "dosya")?)?,
+        ("GET", "evrak_belge") => crate::evrak_belge::oku(c, sorgu_tam(q, "dosya")?, i32::try_from(sorgu_tam(q, "no")?).map_err(|_| "Evrak numarası geçersiz.")?)?,
+        ("GET", "evrak_belge_pdf") => crate::evrak_belge::pdf(c, sorgu_tam(q, "dosya")?, i32::try_from(sorgu_tam(q, "no")?).map_err(|_| "Evrak numarası geçersiz.")?)?,
+        ("POST", "borclu_islem_durumu") => {
+            let d = IslemDurumu::coz(&metin("durum")).ok_or("Geçersiz işlem durumu.")?;
+            crate::borclu_sorgu::borclu_islem_durumu_ata(c, tam(g, "bag")?, d, &metin("notu"), gun_coz(&g["bekleme_bitis"])?)?;
+            Value::Null
+        }
+        ("GET", "haciz_ayarlari") => crate::borclu_sorgu::haciz_ayarlari(c)?,
+        ("POST", "haciz_ayarlari") => crate::borclu_sorgu::haciz_ayarlari_yaz(c, g)?,
+        ("GET", "banka_rehberi") => crate::borclu_sorgu::rehber_listesi(c)?,
+        // Tapuda kamu haczi olabilecek kurumlar ve kullanıcının kurum başına kararı (`sorgu_varlik`).
+        ("GET", "kamu_adaylari") => crate::sorgu_varlik::kamu_adaylari(c)?,
+        ("POST", "kamu_karari") => json!({"guncellenen_hisse": crate::sorgu_varlik::kamu_karari(c, &metin("anahtar"), evet("kamu"))?}),
+        ("POST", "banka_rehberi_karar") => {
+            let eft = i32::try_from(tam(g, "eft")?).map_err(|_| "EFT kodu geçersiz.")?;
+            crate::borclu_sorgu::rehber_karari(c, eft, g.get("uyap_banka_id").and_then(Value::as_i64), evet("listede_yok"))?;
+            Value::Null
+        }
+        ("POST", "satis_karari") => {
+            crate::icra_bag::satis_karari(c, tam(g, "dosya")?, evet("onay"))?;
+            Value::Null
+        }
         ("POST", "kural") => {
             let id = kural_kaydet(c, &KuralGirdisi::oku(g))?;
             let s = durum::durumlari_guncelle(c, None, bugun, &|_| {})?;
@@ -1680,6 +1825,18 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
             tatil_kaydet(c, gun_coz(&g["tarih"])?.ok_or("Tarih eksik.")?, &metin("aciklama"))?;
             let s = durum::durumlari_guncelle(c, None, bugun, &|_| {})?;
             json!({"guncellenen": s.guncellenen})
+        }
+        ("POST", "tatil_toplu") => {
+            // Birden çok tatil tek seferde (ör. bir yılın sabit tarihli resmî tatilleri); yeniden hesap bir kez yapılır.
+            let liste = g.get("tatiller").and_then(Value::as_array).ok_or("Tatil listesi eksik.")?;
+            if liste.is_empty() || liste.len() > 100 {
+                return Err("Tatil listesi boş ya da çok uzun.".into());
+            }
+            for t in liste {
+                tatil_kaydet(c, gun_coz(&t["tarih"])?.ok_or("Tarih eksik.")?, &teb::metin(t, "aciklama"))?;
+            }
+            let s = durum::durumlari_guncelle(c, None, bugun, &|_| {})?;
+            json!({"eklenen": liste.len(), "guncellenen": s.guncellenen})
         }
         ("POST", "tatil_sil") => {
             tatil_sil(c, gun_coz(&g["tarih"])?.ok_or("Tarih eksik.")?)?;
@@ -1787,7 +1944,8 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
 
 /// `/__cu__/veri/…` isteği. `capraz_site`: tarayıcı isteğin başka bir siteden geldiğini bildirdi
 /// (yazma istekleri o zaman reddedilir).
-pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_site: bool) -> Yanit {
+/// `hesap`: isteğin sahibi (kimlik.rs); yalnız iletişim notunu yazanı belirlemek için kullanılır (uçlar büroya açık).
+pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_site: bool, hesap: Option<&str>) -> Yanit {
     let yontem = method.trim().to_uppercase();
     let uc = path.trim_start_matches('/').trim_start_matches(ON_EK).trim_matches('/').to_string();
     if yontem != "GET" && capraz_site {
@@ -1797,6 +1955,26 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
         return yanit(503, json!({"ok": false, "kod": "E-402", "error": "Büro veritabanı hazır değil."}));
     }
     let q: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+    // Dosya penceresinden PDF (dosya_pdf.rs): gövde = belge modeli; yanıt PDF (veritabanı kullanılmaz).
+    if yontem == "POST" && uc == "dosya_pdf" {
+        let model: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return yanit(400, json!({"ok": false, "error": "İstek gövdesi JSON değil."})),
+        };
+        let sonuc = tokio::task::spawn_blocking(move || crate::dosya_pdf::uret(&model).map(|b| (b, crate::dosya_pdf::dosya_adi(&model)))).await;
+        return match sonuc {
+            Ok(Ok((bayt, ad))) => {
+                let mut h = HashMap::new();
+                h.insert("Content-Type".to_string(), "application/pdf".to_string());
+                let kodlu: String = url::form_urlencoded::byte_serialize(ad.as_bytes()).collect::<String>().replace('+', "%20");
+                h.insert("Content-Disposition".to_string(), format!("attachment; filename=\"dosya.pdf\"; filename*=UTF-8''{kodlu}"));
+                h.insert("Cache-Control".to_string(), "no-store".to_string());
+                (200, h, bayt)
+            }
+            Ok(Err(e)) => yanit(400, json!({"ok": false, "error": format!("PDF hazırlanamadı: {e}")})),
+            Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
+        };
+    }
     // Excel: ikili yanıt (JSON zarfı yok); dosya istemcinin tarayıcısında indirilir.
     if yontem == "GET" && uc == "tebligatlar_excel" {
         let sonuc = tokio::task::spawn_blocking(move || {
@@ -1826,8 +2004,15 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
             Err(_) => return yanit(400, json!({"ok": false, "error": "İstek gövdesi JSON değil."})),
         }
     };
+    let hesap = hesap.map(str::to_string);
     let sonuc = tokio::task::spawn_blocking(move || {
         let mut c = crate::veritabani::baglanti()?;
+        // İletişim notları (`icra_iletisim`): notu yazan oturumdan alınır; ekleme ve okuma var, silme / düzeltme yok.
+        match (yontem.as_str(), uc.as_str()) {
+            ("GET", "iletisim_notlari") => return crate::icra_iletisim::oku(&mut *c, sorgu_tam(&q, "dosya")?, hesap.as_deref()).map(Some),
+            ("POST", "iletisim_notu") => return crate::icra_iletisim::ekle(&mut *c, &g, hesap.as_deref()).map(Some),
+            _ => {}
+        }
         dagit(&mut c, &yontem, &uc, &q, &g)
     })
     .await;
@@ -1875,6 +2060,10 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     kayit::dosya_ayrinti_kaydet(c, d1, &json!({"takibinTuru": "0", "takibinYolu": "1", "takibinSekli": "7", "alacakKalemToplamTutar": 3762.9,
         "takibinTuruAciklama": "İlamlı Takip", "takibinYoluAciklama": "İlamların İcrası",
         "takibinSekliAciklama": " ÖRNEK: 4-5 Para Borcuna Dair İcra Emri - Eski No: 53 "})).unwrap();
+    crate::icra_mali::veritabani_senaryosu(c, d1);
+    crate::icra_iletisim::veritabani_senaryosu(c, d1);
+    let m = al(c, "dosya_mali", &[("dosya", &d1.to_string())]);
+    assert!(m["tahsilat"].as_array().unwrap().is_empty() && m["alim"]["tahsilat"].is_string(), "{m}");
     let teb_id: i64 = c
         .query_one(
             "INSERT INTO tebligat_barkod (dosya_id, birim_evrak_no, tebligat_turu, evrak_tarihi, evrak_aciklama, barkod, ptt_durumu,
@@ -1952,6 +2141,18 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     assert_eq!(d["tebligatlar"][0]["muhatap"], "BORÇLU AHMET YILMAZ");
     assert_eq!((&d["tebligatlar"][0]["borclu"], &d["tebligatlar"][0]["hareket_sayisi"]), (&json!("AHMET YILMAZ"), &json!(1)));
     assert_eq!(al(c, "ptt", &[("tebligat", &teb_id.to_string())])[0]["yer"], "İZMİR");
+    // Ana sayfa veritabanı araması (dosya_arama): numara, taraf adı (Türkçe harf duyarsız), mahkeme adı, vekiller.
+    let ara = |c: &mut postgres::Client, q: &str| al(c, "dosya_ara", &[("q", q)])["sonuclar"].as_array().unwrap().clone();
+    let s = ara(c, "2026/5");
+    assert_eq!((s.len(), &s[0]["id"], &s[0]["icra"], &s[0]["mahkeme"]), (1, &json!(d1), &json!(true), &json!("İzmir 1. İcra Dairesi")));
+    assert_eq!((&s[0]["taraflar"][0]["rol"], &s[0]["taraflar"][0]["vekiller"][0]), (&json!("Alacaklı"), &json!("AYŞE KAYA")));
+    assert_eq!(s[0]["uyap"]["dosyaNo"], "2026/5");
+    assert!(ara(c, "yılmaz").iter().any(|x| x["id"] == json!(d1)), "adla, Türkçe harf duyarsız");
+    assert_eq!(ara(c, "İZMİR 1. icra dairesi 2026/5").len(), 1, "yapıştırılan mahkeme + numara");
+    assert!(ara(c, "2026/5 zzzyok").is_empty());
+    assert!(ara(c, "icra dairesi").is_empty(), "numarasız aramada en az bir kelime taraf adında geçmeli");
+    assert_eq!(ara(c, "2026/6").len(), 1, "başka numara yalnız kendisini bulur");
+    assert!(dagit(c, "GET", "dosya_ara", &[("q".to_string(), "ab".to_string())].into_iter().collect(), &json!({})).is_err());
     assert!(dagit(c, "GET", "dosya", &bos, &json!({})).is_err(), "id eksik");
     assert!(dagit(c, "GET", "olmayan", &bos, &json!({})).unwrap().is_none());
 
@@ -1969,6 +2170,30 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     assert_eq!(al(c, "dosya", &[("id", &d1.to_string())])["taraflar"][1]["kesinlesme"], "Kesinleşme Bekliyor (19.10.2026)");
     gonder(c, "tatil_sil", json!({"tarih": "2026-10-16"})).unwrap();
     assert_eq!(al(c, "tatiller", &[]), json!([]));
+    // Toplu tatil (bir yılın sabit tarihli resmî tatilleri): hepsi yazılır, yeniden hesap bir kez; aynı gün yinelenmez.
+    let toplu = gonder(c, "tatil_toplu", json!({"tatiller": [{"tarih": "2026-10-16", "aciklama": "Deneme 1"}, {"tarih": "2026-10-29", "aciklama": "Cumhuriyet Bayramı"}]})).unwrap().unwrap();
+    assert_eq!(toplu["eklenen"], 2);
+    gonder(c, "tatil_toplu", json!({"tatiller": [{"tarih": "2026-10-29", "aciklama": "Cumhuriyet Bayramı"}]})).unwrap();
+    assert_eq!(al(c, "tatiller", &[]).as_array().unwrap().len(), 2);
+    assert_eq!(al(c, "dosya", &[("id", &d1.to_string())])["taraflar"][1]["kesinlesme"], "Kesinleşme Bekliyor (19.10.2026)");
+    assert!(gonder(c, "tatil_toplu", json!({"tatiller": []})).is_err() && gonder(c, "tatil_toplu", json!({"tatiller": [{"tarih": "olmaz"}]})).is_err());
+    gonder(c, "tatil_sil", json!({"tarih": "2026-10-16"})).unwrap();
+    gonder(c, "tatil_sil", json!({"tarih": "2026-10-29"})).unwrap();
+    assert_eq!(al(c, "tatiller", &[]), json!([]));
+    // Tebligat işinin tahmini: yalnız veritabanı. Dosya başına evrak listesi 1 + dosyayı UYAP'ta bulma 1 (az dosyada
+    // tek tek arama); icra dosyası olmayan / bulunmayan kimlik atlanır.
+    let t = gonder(c, "tebligat_istek", json!({"dosyalar": [d1, 999_999_999i64]})).unwrap().unwrap();
+    assert_eq!((&t["dosya"], &t["atlanan"], &t["bulma"], &t["liste_ile"], &t["istek"], &t["sure_sn"]),
+               (&json!(1), &json!(1), &json!(1), &json!(false), &json!(2), &json!(7)), "{t}");   // 2 istek × ortalama 3,5 sn
+    assert_eq!(t["ptt_sure_sn"].as_i64().unwrap(), t["ptt"].as_i64().unwrap() * 10);
+    assert_eq!(gonder(c, "tebligat_istek", json!({})).unwrap().unwrap()["dosya"], 0, "kapsam boşsa istek de yok");
+    // Haciz durumu tahmini: tebligat tahmini + indirilecek belgeler, yalnız KAPSAMDAKİ dosyalar için (kullanıcı kararı
+    // 29.11.2026: takibi itirazlı, durdurulmuş ya da kesinleşmemiş dosyaya istek atılmaz). Bu dosyada rolümüz işaretli
+    // değil, öteki kimlik veritabanında yok: ikisi de kapsam dışı, istek yok. Kapsamdaki dosyanın tahmini
+    // `icra_haciz_indir::veritabani_senaryosu` içinde sınanır.
+    let h = gonder(c, "haciz_istek", json!({"dosyalar": [d1, 999_999_999i64], "banka_cevabi": true})).unwrap().unwrap();
+    assert_eq!((&h["secilen"], &h["dosya"], &h["istek"], &h["belge"], &h["banka_cevabi_secili"]), (&json!(2), &json!(0), &json!(0), &json!(0), &json!(true)), "{h}");
+    assert_eq!(h["kapsam_disi"], json!({"toplam": 2, "kesinlesmemis": 0, "durmus": 0, "diger": 2}), "{h}");
 
     // Özet ve liste
     let o = al(c, "ozet", &[]);
@@ -2247,7 +2472,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     };
     assert_eq!(oku(c, 20), ("Satış İlanı".into(), "TAŞINMAZSATIŞ İLANI".into(), "AHMET YILMAZ".into(), "borclu".into()));
     assert_eq!(oku(c, 21).0, "Ödeme Emri", "ilamlı icra emri ödeme emri grubunda");
-    assert_eq!(oku(c, 22).0, "Vekillikten Çekilme Dilekçesi", "tanınmayan ham tür kalır (Tür eşleştir)");
+    assert_eq!(oku(c, 22).0, "Vekillikten Çekilme Dilekçesi", "tanınmayan ham tür kalır (Tanınmayan türler)");
     assert_eq!((oku(c, 23).2.as_str(), oku(c, 23).3.as_str()), ("SALİH GÜNDÜZ", "ucuncu"));
     assert_eq!(tebligat_gruplarini_uygula(c, chrono::Local::now().date_naive(), &|_| {}).unwrap(), 0, "ikinci kez değişiklik yok");
     // Kullanıcının seçtiği tür (kategori) ham sayılmaz, ezilmez
@@ -2323,5 +2548,107 @@ mod tests {
         assert_eq!(gun_coz(&Value::Null).unwrap(), None);
         assert!(gun_coz(&json!("olmaz")).is_err() && gun_coz(&json!(5)).is_err());
         assert_eq!(gun(NaiveDate::from_ymd_opt(2026, 1, 5)), json!("2026-01-05"));
+    }
+}
+
+/// Arayüz önizlemesi: yerel veri uçlarını (`/__cu__/veri/<uç>`) büro veritabanı yedeğinin GEÇİCİ KOPYASINDAN yanıtlayan
+/// küçük sunucu. Canlı veritabanına ve UYAP'a dokunmaz; arayüz değişikliklerini gerçek veriyle görmek içindir
+/// (tarayıcı tarafı: `araclar/icra_onizleme.py`). Kopyayı açma yolu: docs/claude-notlar/hafiza/buro-db-inceleme.md.
+///   `CU_KOPYA_PG`      = "host=127.0.0.1 port=54555 user=postgres dbname=kopya" (yalnız geçici kopya kabul edilir)
+///   `CU_ONIZLEME_PORT` = dinlenecek kapı (varsayılan 8899)
+///   `CU_ONIZLEME_SN`   = en çok kaç saniye açık kalır (varsayılan 900); `GET /dur` hemen kapatır.
+/// Bekleyen şemalar KOPYAYA uygulanır; yazma uçları da kopyaya yazar.
+/// `cargo test --lib icra_api::onizleme::sunucu -- --ignored --nocapture`
+#[cfg(test)]
+mod onizleme {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    fn yaz(akis: &mut std::net::TcpStream, kod: u16, v: &Value) {
+        let govde = v.to_string();
+        let bas = format!(
+            "HTTP/1.1 {kod} OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            govde.len()
+        );
+        let _ = akis.write_all(bas.as_bytes());
+        let _ = akis.write_all(govde.as_bytes());
+        let _ = akis.flush();
+    }
+
+    #[test]
+    #[ignore]
+    fn sunucu() {
+        let url = std::env::var("CU_KOPYA_PG").expect("CU_KOPYA_PG verilmeli");
+        assert!(url.contains("dbname=kopya"), "yalnız geçici kopyaya bağlanılır");
+        let mut c = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        println!("uygulanan şema sayısı: {}", crate::veritabani::sema_uygula(&mut c).unwrap());
+        // Program açılışındaki yerel hazırlık (`veritabani::baslat`): vekil rolleri ve dosya bağları bir kez hesaplanır.
+        println!("rol / bağ geri doldurma: {}", crate::icra_bag::gerekirse_geri_doldur(&mut c).unwrap().is_some());
+        let kapi: u16 = std::env::var("CU_ONIZLEME_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8899);
+        let sure: u64 = std::env::var("CU_ONIZLEME_SN").ok().and_then(|p| p.parse().ok()).unwrap_or(900);
+        let dinleyici = std::net::TcpListener::bind(("127.0.0.1", kapi)).unwrap();
+        dinleyici.set_nonblocking(true).unwrap();
+        let bitis = Instant::now() + Duration::from_secs(sure);
+        println!("önizleme sunucusu hazır: 127.0.0.1:{kapi}");
+        while Instant::now() < bitis {
+            let mut akis = match dinleyici.accept() {
+                Ok((a, _)) => a,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            };
+            let _ = akis.set_nonblocking(false);
+            let _ = akis.set_read_timeout(Some(Duration::from_secs(5)));
+            let (mut tampon, mut parca) = (Vec::new(), [0u8; 8192]);
+            let bas_sonu = loop {
+                match akis.read(&mut parca) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => {
+                        tampon.extend_from_slice(&parca[..n]);
+                        if let Some(i) = tampon.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(i + 4);
+                        }
+                    }
+                }
+            };
+            let Some(bas_sonu) = bas_sonu else { continue };
+            let bas = String::from_utf8_lossy(&tampon[..bas_sonu]).to_string();
+            let uzunluk = bas
+                .lines()
+                .find_map(|l| {
+                    let k = l.to_ascii_lowercase();
+                    k.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while tampon.len() < bas_sonu + uzunluk {
+                match akis.read(&mut parca) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => tampon.extend_from_slice(&parca[..n]),
+                }
+            }
+            let govde = &tampon[bas_sonu..(bas_sonu + uzunluk).min(tampon.len())];
+            let mut ilk = bas.lines().next().unwrap_or("").split_whitespace();
+            let (yontem, hedef) = (ilk.next().unwrap_or("").to_string(), ilk.next().unwrap_or("").to_string());
+            let (yol, sorgu) = hedef.split_once('?').unwrap_or((hedef.as_str(), ""));
+            if yol == "/dur" {
+                yaz(&mut akis, 200, &json!({"ok": true}));
+                break;
+            }
+            let Some(uc) = yol.strip_prefix("/__cu__/veri/") else {
+                yaz(&mut akis, 404, &json!({"ok": false, "error": "Böyle bir uç yok."}));
+                continue;
+            };
+            let q: HashMap<String, String> = url::form_urlencoded::parse(sorgu.as_bytes()).into_owned().collect();
+            let g: Value = if govde.is_empty() { json!({}) } else { serde_json::from_slice(govde).unwrap_or_else(|_| json!({})) };
+            let (kod, v) = match dagit(&mut c, &yontem, uc, &q, &g) {
+                Ok(Some(veri)) => (200, json!({"ok": true, "veri": veri})),
+                Ok(None) => (404, json!({"ok": false, "error": "Böyle bir uç yok."})),
+                Err(e) => (400, json!({"ok": false, "error": e})),
+            };
+            yaz(&mut akis, kod, &v);
+        }
+        println!("önizleme sunucusu kapandı");
     }
 }

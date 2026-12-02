@@ -144,6 +144,11 @@ pub struct Filtre {
     pub kapanis: (Option<NaiveDate>, Option<NaiveDate>),
     /// Dosya listesi (`icra_listeler`): yalnız bu listedeki dosyalar; None = hepsi.
     pub liste: Option<i64>,
+    /// Güncelleme (`icra_degisiklik`, 1.12.2026): yalnız bu güncellemede değişen dosyalar; None = hepsi.
+    pub guncelleme: Option<i64>,
+    /// Satırlarda işaretli dosyalar (1.12.2026): verilirse toplu işin kimlikleri ve tahmini yalnız bunlardır (liste
+    /// görünümü bundan etkilenmez). İstek gövdesindeki `secim`den (`icra_api`, POST).
+    pub secim: Option<HashSet<i64>>,
     pub sutun: HashMap<&'static str, String>,
     /// Süzgeçlerin sırası ("Süzgeçler" penceresinde sürüklenerek değişir; 21.11.2026). Bir süzgecin seçenekleri yalnız
     /// kendinden ÖNCEKİ süzgeçlere uyan dosyalardan sayılır (iç içe süzgeç: üstteki alttakini kapsar). Sırada olmayan
@@ -176,10 +181,12 @@ impl Filtre {
             }
         }
         Filtre {
+            secim: None,
             acilis: (gun("acilis_bas"), gun("acilis_son")),
             kapanis: (gun("kapanis_bas"), gun("kapanis_son")),
             durum,
             liste: crate::icra_listeler::liste_oku(q),
+            guncelleme: q.get("guncelleme").and_then(|v| v.trim().parse().ok()).filter(|n: &i64| *n > 0),
             sutun,
             sira,
             sirala: q.get("sirala").cloned().unwrap_or_default(),
@@ -280,8 +287,51 @@ pub(crate) fn ad_anahtari(ad: &str) -> String {
         .join(" ")
 }
 
+/// Dosyada vekili olduğumuz taraflar (`dosya_taraf.bizim_vekil`, `icra_bag`): "rol<TAB>taraf adı" dizisi. `d`: dosya
+/// takma adı. Rol bu kalıcı işaretten okunur (kullanıcı kararı 28.11.2026: her açılışta yeniden hesaplanmaz).
+pub fn bizim_taraflar_sql(d: &str) -> String {
+    let ad = crate::icra_api::ad_sql("vt");
+    format!(
+        "ARRAY(SELECT x.rol || chr(9) || {ad} FROM dosya_taraf x JOIN taraf vt ON vt.id = x.taraf_id
+                WHERE x.dosya_id = {d}.id AND x.bizim_vekil AND x.uyapta_gorulmedi IS NULL ORDER BY x.sira, x.id)"
+    )
+}
+
+/// [`bizim_taraflar_sql`] dizisinden rolümüz ve o roldeki taraf adları ([`benim_rolum`] ile aynı öncelik).
+pub fn kayitli_rol(isaretli: &[String]) -> (&'static str, Vec<String>) {
+    let eslesen: Vec<(&'static str, &str)> =
+        isaretli.iter().filter_map(|x| x.split_once('\t')).map(|(rol, ad)| (rol_kodu(rol), ad.trim())).collect();
+    rol_sec(&eslesen)
+}
+
+/// Eşleşen (rol kodu, taraf adı) çiftlerinden öncelikli rol (alacaklı, borçlu, diğer haciz/rehin alacaklısı, 3. kişi,
+/// diğer) ve o roldeki taraf adları (tekrarsız).
+fn rol_sec(eslesen: &[(&'static str, &str)]) -> (&'static str, Vec<String>) {
+    let sira = |r: &str| ["alacakli", "borclu", "diger_alacakli", "ucuncu", "diger"].iter().position(|x| *x == r).unwrap_or(9);
+    let Some(rol) = eslesen.iter().map(|x| x.0).min_by_key(|r| sira(r)) else { return ("", Vec::new()) };
+    let mut adlar: Vec<String> = Vec::new();
+    for (r, ad) in eslesen {
+        if *r == rol && !ad.is_empty() && !adlar.iter().any(|x| x == ad) {
+            adlar.push(ad.to_string());
+        }
+    }
+    (rol, adlar)
+}
+
+/// Avukat adları, vekil metninde tam kelime araması için hazırlanır (" ad soyad "; boş adlar atılır).
+pub fn avukat_anahtarlari(avukatlar: &[String]) -> Vec<String> {
+    avukatlar.iter().map(|a| ad_anahtari(a)).filter(|a| !a.is_empty()).map(|a| format!(" {a} ")).collect()
+}
+
+/// Tarafın vekil metninde (UYAP'ta dosyadaki bütün avukatlar birlikte yazılır) avukatlarımızdan biri tam kelimelerle
+/// ve sırasıyla geçiyor mu? `adlar`: [`avukat_anahtarlari`].
+pub fn vekillerde_avukat_var(vekiller: &str, adlar: &[String]) -> bool {
+    let v = format!(" {} ", ad_anahtari(vekiller));
+    adlar.iter().any(|a| v.contains(a.as_str()))
+}
+
 /// Taraf rolü → avukatın rol kodu.
-fn rol_kodu(rol: &str) -> &'static str {
+pub fn rol_kodu(rol: &str) -> &'static str {
     let r = teb::tr_kucuk(rol);
     if r == "alacakli" {
         "alacakli"
@@ -309,27 +359,16 @@ pub struct VekilliTaraf {
 /// kelimeler hâlinde ve sırasıyla geçmeli ("AYŞE KAYA" "Av. Ayşe Kaya, Mehmet Demir" içinde bulunur, "AYŞE KAYALI"da
 /// bulunmaz). Avukat birden çok tarafın vekiliyse sıra: alacaklı, borçlu, diğer haciz/rehin alacaklısı, 3. kişi.
 pub fn benim_rolum(taraflar: &[VekilliTaraf], avukatlar: &[String]) -> (&'static str, Vec<String>) {
-    let adlar: Vec<String> = avukatlar.iter().map(|a| ad_anahtari(a)).filter(|a| !a.is_empty()).map(|a| format!(" {a} ")).collect();
+    let adlar = avukat_anahtarlari(avukatlar);
     if adlar.is_empty() {
         return ("", Vec::new());
     }
     let eslesen: Vec<(&'static str, &str)> = taraflar
         .iter()
-        .filter(|t| {
-            let v = format!(" {} ", ad_anahtari(&t.vekiller));
-            adlar.iter().any(|a| v.contains(a.as_str()))
-        })
+        .filter(|t| vekillerde_avukat_var(&t.vekiller, &adlar))
         .map(|t| (rol_kodu(&t.rol), t.ad.trim()))
         .collect();
-    let sira = |r: &str| ["alacakli", "borclu", "diger_alacakli", "ucuncu", "diger"].iter().position(|x| *x == r).unwrap_or(9);
-    let Some(rol) = eslesen.iter().map(|x| x.0).min_by_key(|r| sira(r)) else { return ("", Vec::new()) };
-    let mut adlar_: Vec<String> = Vec::new();
-    for (r, ad) in &eslesen {
-        if *r == rol && !ad.is_empty() && !adlar_.iter().any(|x| x == ad) {
-            adlar_.push(ad.to_string());
-        }
-    }
-    (rol, adlar_)
+    rol_sec(&eslesen)
 }
 
 /// Türkçe alfabetik sıralama anahtarı: harfler Türkçe alfabe sırasıyla, rakam dizileri sayı olarak (sayılar
@@ -407,6 +446,9 @@ pub struct Satir {
     pub taraf_kimliksiz: bool,
     /// Taraf bilgileri (bütün vekiller) hiç okunmamış: "Tarafları güncelle" taraf bilgilerini ister (1 istek).
     pub vekil_okunmamis: bool,
+    /// Evrak listesi gerekli (`icra_bag::evrak_gerekli_sql`: talimatın asıl dosyası / bağlı dosyada satış evrakı):
+    /// "Tarafları güncelle" evrak listesini ister (en az 2 istek: sayfa sayısı + liste; 28.11.2026).
+    pub evrak_eksik: bool,
 }
 
 impl Satir {
@@ -483,10 +525,12 @@ pub fn eimza_avukatini_kaydet(subject: &str) {
     if ad.is_empty() || !crate::veritabani::hazir() {
         return;
     }
-    let sonuc = crate::veritabani::baglanti().and_then(|mut b| avukat_ekle(&mut *b, &ad));
-    if let Err(e) = sonuc {
-        println!("[!] E-imza avukatı kaydedilemedi: {e}");
-    }
+    // Yeni ad bütün dosyalarda vekil işaretlerini yeniden hesaplatır: girişi bekletmesin diye arka planda.
+    std::thread::spawn(move || {
+        if let Err(e) = crate::veritabani::baglanti().and_then(|mut b| avukat_ekle(&mut *b, &ad)) {
+            println!("[!] E-imza avukatı kaydedilemedi: {e}");
+        }
+    });
 }
 
 /// Avukat adını büro ayarına ekler (aynı ad varsa eklemez). Döner: eklendi mi.
@@ -502,39 +546,21 @@ pub fn avukat_ekle<C: GenericClient>(c: &mut C, ad: &str) -> Result<bool, String
         &[&AVUKAT_AYARI, &json!({ "adlar": adlar })],
     )
     .map_err(hata)?;
+    // Yeni avukat: vekil işaretleri (rolümüz) ve dosya bağları bütün dosyalarda yeniden (yerel).
+    crate::icra_bag::hepsini_guncelle(c)?;
     Ok(true)
 }
 
-/// Bütün icra dosyalarında avukatın rolü (dosya kimliği → [`benim_rolum`] kodu; bilinmiyorsa ""). Dosya Listesi ile
-/// aynı hesap; Tebligatlar sekmesinin "Rolümüz" süzgeci kullanır (23.11.2026).
+/// Bütün icra dosyalarında avukatın rolü (dosya kimliği → rol kodu; rolü olmayan dosya listede yok), kalıcı vekil
+/// işaretlerinden ([`kayitli_rol`]). Tebligatlar sekmesinin "Rolümüz" süzgeci kullanır (23.11.2026).
 pub fn avukat_rolleri<C: GenericClient>(c: &mut C) -> Result<HashMap<i64, &'static str>, String> {
-    let avukatlar = avukat_adlari(c)?;
-    let taraf_ad = crate::icra_api::ad_sql("vt");
-    let mut taraflar: HashMap<i64, Vec<VekilliTaraf>> = HashMap::new();
-    if avukatlar.is_empty() {
-        return Ok(HashMap::new());
-    }
-    for s in c
-        .query(
-            &format!(
-                "SELECT x.dosya_id, x.rol || chr(9) || {taraf_ad} || chr(9) || string_agg(btrim(v.ad || ' ' || v.soyad), ', ' ORDER BY dv.id)
-                   FROM dosya_taraf x JOIN dosya d ON d.id = x.dosya_id AND d.yargi_turu = 2 JOIN taraf vt ON vt.id = x.taraf_id
-                   JOIN dosya_taraf_vekiller dv ON dv.dosyataraf_id = x.id JOIN vekil v ON v.id = dv.vekil_id
-                  WHERE x.uyapta_gorulmedi IS NULL
-                  GROUP BY x.dosya_id, x.id, x.rol, vt.id, vt.tur, vt.unvan, vt.mersis_no, vt.vergi_no, vt.ad, vt.soyad, vt.tckn"
-            ),
-            &[],
-        )
+    let sql = format!("SELECT d.id, {} FROM dosya d WHERE d.yargi_turu = 2", bizim_taraflar_sql("d"));
+    Ok(c.query(&sql, &[])
         .map_err(hata)?
-    {
-        let ham: String = s.get(1);
-        let mut p = ham.splitn(3, '\t');
-        let (Some(rol), Some(ad), Some(vekiller)) = (p.next(), p.next(), p.next()) else { continue };
-        taraflar.entry(s.get::<_, i64>(0)).or_default().push(VekilliTaraf {
-            rol: rol.to_string(), ad: ad.to_string(), vekiller: vekiller.to_string(),
-        });
-    }
-    Ok(taraflar.into_iter().map(|(d, t)| (d, benim_rolum(&t, &avukatlar).0)).collect())
+        .iter()
+        .map(|s| (s.get::<_, i64>(0), kayitli_rol(&s.get::<_, Vec<String>>(1)).0))
+        .filter(|(_, r)| !r.is_empty())
+        .collect())
 }
 
 /// Takip şekli: "Örnek 7" (örnek no okunduysa), yoksa UYAP'taki adı.
@@ -547,9 +573,8 @@ fn sekil_adi(ornek: &str, aciklama: &str) -> String {
 }
 
 pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> {
-    let avukatlar = avukat_adlari(c)?;
     let alacakli_ad = crate::icra_api::ad_sql("a");
-    let taraf_ad = crate::icra_api::ad_sql("vt");
+    let bizim = bizim_taraflar_sql("d");
     let sql = format!(
         "SELECT d.id, b.ad, d.dosya_no, d.yil, d.sira_no, d.tur, d.durum, d.durum_kod, d.acilis_tarihi::date,
                 ARRAY(SELECT {alacakli_ad} FROM dosya_taraf x JOIN taraf a ON a.id = x.taraf_id
@@ -558,12 +583,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> 
                        WHERE x.dosya_id = d.id AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL ORDER BY x.sira, x.id),
                 COALESCE(i.takibin_turu_aciklama, ''), COALESCE(i.takibin_yolu_aciklama, ''),
                 COALESCE(i.takibin_sekli_aciklama, ''), COALESCE(i.ornek_no, ''),
-                ARRAY(SELECT x.rol || chr(9) || {taraf_ad} || chr(9)
-                             || string_agg(btrim(v.ad || ' ' || v.soyad), ', ' ORDER BY dv.id)
-                        FROM dosya_taraf x JOIN taraf vt ON vt.id = x.taraf_id
-                        JOIN dosya_taraf_vekiller dv ON dv.dosyataraf_id = x.id JOIN vekil v ON v.id = dv.vekil_id
-                       WHERE x.dosya_id = d.id AND x.uyapta_gorulmedi IS NULL
-                       GROUP BY x.id, x.rol, vt.id, vt.tur, vt.unvan, vt.mersis_no, vt.vergi_no, vt.ad, vt.soyad, vt.tckn),
+                {bizim},
                 (i.ayrinti_zamani IS NULL AND d.tur_kod <> 1),
                 NOT EXISTS (SELECT 1 FROM dosya_taraf x WHERE x.dosya_id = d.id AND x.rol = 'alacakli')
                   OR NOT EXISTS (SELECT 1 FROM dosya_taraf x WHERE x.dosya_id = d.id AND x.rol = 'borclu'),
@@ -571,26 +591,20 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> 
                          WHERE x.dosya_id = d.id AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL
                            AND tr.tckn IS NULL AND tr.mersis_no IS NULL AND tr.vergi_no = ''),
                 d.taraf_bilgisi_zamani IS NULL,
-                {mts}
+                {mts},
+                {evrak}
            FROM dosya d JOIN birim b ON b.id = d.birim_id
            LEFT JOIN icra_takip_detay i ON i.dosya_id = d.id
           WHERE d.yargi_turu = 2",
         mts = crate::icra_api::MTS_KAYNAKLI_SQL,
+        evrak = crate::icra_bag::evrak_gerekli_sql("d"),
     );
     let mut out = Vec::new();
     for s in c.query(&sql, &[]).map_err(hata)? {
         let durum: String = s.get(6);
         let acik = s.get::<_, i32>(7) == 0;
         let (kapanis, kapanis_sebebi) = if acik { (None, String::new()) } else { kapanis_coz(&durum) };
-        let vekilli: Vec<VekilliTaraf> = s
-            .get::<_, Vec<String>>(15)
-            .into_iter()
-            .filter_map(|x| {
-                let mut p = x.splitn(3, '\t');
-                Some(VekilliTaraf { rol: p.next()?.to_string(), ad: p.next()?.to_string(), vekiller: p.next()?.to_string() })
-            })
-            .collect();
-        let (rol, rol_taraflar) = benim_rolum(&vekilli, &avukatlar);
+        let (rol, rol_taraflar) = kayitli_rol(&s.get::<_, Vec<String>>(15));
         let (ornek, sekil): (String, String) = (s.get(14), s.get(13));
         out.push(Satir {
             dosya: s.get(0),
@@ -616,6 +630,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> 
             taraf_tum: s.get(17),
             taraf_kimliksiz: s.get(18),
             vekil_okunmamis: s.get(19),
+            evrak_eksik: s.get(21),
         });
     }
     Ok(out)
@@ -710,7 +725,7 @@ fn suz(satirlar: Vec<Satir>, f: &Filtre) -> (Vec<Satir>, HashMap<&'static str, H
 
 pub fn dosya_listesi<C: GenericClient>(c: &mut C, f: &Filtre) -> Result<Value, String> {
     let avukat_bilinmiyor = avukat_adlari(c)?.is_empty();
-    let hepsi = crate::icra_listeler::suz(satirlari_oku(c)?, c, f.liste, |s| s.dosya)?;
+    let hepsi = crate::icra_degisiklik::suz(crate::icra_listeler::suz(satirlari_oku(c)?, c, f.liste, |s| s.dosya)?, c, f.guncelleme, |s| s.dosya)?;
     let genel_toplam = hepsi.len();
     let (satirlar, mut sayim) = suz(hepsi, f);
     let toplam = satirlar.len();
@@ -733,8 +748,8 @@ pub fn dosya_listesi<C: GenericClient>(c: &mut C, f: &Filtre) -> Result<Value, S
 fn ihtiyac(s: &Satir, mod_: &str) -> bool {
     match mod_ {
         "takip" => s.takip_eksik,
-        "taraf" => s.taraf_tum || s.taraf_kimliksiz || s.vekil_okunmamis,
-        "hepsi" | "eksik" => s.acik && (s.takip_eksik || s.taraf_tum || s.taraf_kimliksiz || s.vekil_okunmamis),
+        "taraf" => s.taraf_tum || s.taraf_kimliksiz || s.vekil_okunmamis || s.evrak_eksik,
+        "hepsi" | "eksik" => s.acik && (s.takip_eksik || s.taraf_tum || s.taraf_kimliksiz || s.vekil_okunmamis || s.evrak_eksik),
         _ => true,
     }
 }
@@ -775,7 +790,10 @@ pub fn liste_zamani<C: GenericClient>(c: &mut C) -> Result<Value, String> {
 
 /// Süzgeçteki dosyaların kimlikleri (listedeki sırayla); `mod` verilirse yalnız o güncellemenin istek atacakları.
 pub fn dosya_kimlikleri<C: GenericClient>(c: &mut C, f: &Filtre, mod_: &str) -> Result<Vec<i64>, String> {
-    let (satirlar, _) = suz(crate::icra_listeler::suz(satirlari_oku(c)?, c, f.liste, |s| s.dosya)?, f);
+    let (mut satirlar, _) = suz(crate::icra_degisiklik::suz(crate::icra_listeler::suz(satirlari_oku(c)?, c, f.liste, |s| s.dosya)?, c, f.guncelleme, |s| s.dosya)?, f);
+    if let Some(sec) = &f.secim {
+        satirlar.retain(|s| sec.contains(&s.dosya));
+    }
     Ok(satirlar.into_iter().filter(|s| ihtiyac(s, mod_)).map(|s| s.dosya).collect())
 }
 
@@ -813,7 +831,10 @@ pub fn tahmin_et(satirlar: &[Satir], mod_: &str, acik_toplam: usize) -> Result<T
     let taraf_istegi: usize = if mod_ == "takip" {
         0
     } else {
-        hedef.iter().map(|s| usize::from(s.taraf_tum || s.taraf_kimliksiz) + usize::from(s.taraf_tum || s.vekil_okunmamis)).sum()
+        hedef
+            .iter()
+            .map(|s| usize::from(s.taraf_tum || s.taraf_kimliksiz) + usize::from(s.taraf_tum || s.vekil_okunmamis) + 2 * usize::from(s.evrak_eksik))
+            .sum()
     };
     let kapali = hedef.iter().filter(|s| !s.acik).count();
     // Seçili dosyaları UYAP'ta bulma: `icra_guncelle::secili_kayitlar` kararı (tek tek arama ya da listeyi bir kez alma).
@@ -830,7 +851,10 @@ pub fn tahmin_et(satirlar: &[Satir], mod_: &str, acik_toplam: usize) -> Result<T
 }
 
 pub fn istek_tahmini<C: GenericClient>(c: &mut C, f: &Filtre, mod_: &str) -> Result<Value, String> {
-    let (satirlar, _) = suz(crate::icra_listeler::suz(satirlari_oku(c)?, c, f.liste, |s| s.dosya)?, f);
+    let (mut satirlar, _) = suz(crate::icra_degisiklik::suz(crate::icra_listeler::suz(satirlari_oku(c)?, c, f.liste, |s| s.dosya)?, c, f.guncelleme, |s| s.dosya)?, f);
+    if let Some(sec) = &f.secim {
+        satirlar.retain(|s| sec.contains(&s.dosya));
+    }
     let acik: i64 = c
         .query_one("SELECT count(*) FROM dosya WHERE yargi_turu = 2 AND durum_kod = 0", &[])
         .map_err(hata)?
@@ -1009,7 +1033,7 @@ mod tests {
             dosya: 1, birim: String::new(), dosya_no: String::new(), yil: 2026, sira_no: 1, dosya_tur: String::new(), mts_kaynakli: false, durum: String::new(),
             acik, acilis: None, kapanis: None, kapanis_sebebi: String::new(), alacaklilar: vec![], borclular: vec![], rol: "",
             rol_taraflar: vec![], takip_turu: String::new(), takip_yolu: String::new(), takip_sekli: String::new(),
-            takip_eksik: takip, taraf_tum: tum, taraf_kimliksiz: kimliksiz, vekil_okunmamis: false,
+            takip_eksik: takip, taraf_tum: tum, taraf_kimliksiz: kimliksiz, vekil_okunmamis: false, evrak_eksik: false,
         }
     }
 

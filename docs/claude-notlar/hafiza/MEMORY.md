@@ -20,4 +20,26 @@
 - [Şifreli günlük + tepsi](sifreli-gunluk-tepsi.md) — GİZLİ ANAHTAR C:\Users\WİN10\CokluUyap-Gizli; tepsi gizleme ekran dışı; canlı sunucu Python
 - [UyapMasa yalnız örnek](uyapmasa-yalniz-ornek.md) — özellikler ikinci program olmadan ruyap'ta çalışmalı; büyük işte önce plan
 - [Büro veritabanı planı](buro-veritabani-plani.md) — ofiste gömülü PostgreSQL, İş Listesi büroya, buluta veri yok; aşama durumu
+- [Seçime işlem](secime-islem.md) — icra listesinde her toplu düğme seçili dosyalara işler; gereksiz UYAP trafiği yok; düğme adları açık
 - [Tepsi sade panel](tepsi-sade-panel.md) — programı şişirme; ayarlar web'e; tepsi: giriş → sade panel, PIN tepside
+- [Üst çubuk + sayfa katmanı](ust-cubuk-ve-sayfa-katmani.md) — başlık kendi tasarımımız, --cu-nav-yuk yalnız CSS; İş Listesi/İcra tek pencere önde
+- [Renk değişikliğinde karşıtlık taraması](renk-degisikligi-karsitlik-taramasi.md) — temalarda canlı tarama yapmadan bitti deme; vurgu zemininde --cu-vurgu-uzeri
+- [İmzalı güncelleme](imzali-guncelleme.md) — test kanalı, onaylı kurulum, zorunlu işareti, OS'tan bağımsız parolalı anahtar; anahtarı kullanıcı üretir
+- [Armonia Yazı ÇokluUYAP'ta](armonia-yazi-cokluuyap.md) — editörü de ben geliştiriyorum (Armonia-64bit/armonia-yazi), doğrudan düzelt; yazi_al.py ile al
+- [Canlı test sekme grubu](canli-test-sekme-grubu.md) — Chrome eklentisi yalnız kendi grubunu görür; giriş benim sekmemde yapılsın, 127.0.0.1 elle açılmaz
+- [Linux tarafı ayrı pencerede](linux-tarafi-ayri-pencere.md) — WSL derleme/ISO/armonia-linux'a bu oturumdan dokunma; gereken değişikliği not olarak ilet
+- [Neon → Supabase geçişi](neon-supabase-gecis.md) — Neon kotası doldu; Render artık Supabase'te (boş); eski 1 ofis+10 kullanıcı taşınmayı bekliyor
+- [Öncelik sırası](oncelik-sirasi.md) — 1) UYAP'ı yormamak, 2) kullanım kolaylığı ve sadelik; planda istek sayısını yaz
+- [Sorgu / Haciz / Satış sekmeleri](sorgu-haciz-satis-sekmeleri.md) — plan notu Desktop\süreçler; Sorgu sekmesi (toplu sıra, alt sekmeler, 29.11 tasarrufu) exe'de; Haciz sekmesinin ilk parçası yazıldı; Satış sekmesi yok
+- [Haciz talebi takibi](haciz-talebi-takibi.md) — talep → tensip → işlem evrak listesinden; kararlar 28–29.11; 1.–3. aşama ve 29.11 kuralları exe'de; 4. aşamanın ilk parçası (Haciz sekmesi: zincir listesi + Bekleyen süreler) ve dosya kartı Haciz sekmesi 29.11 19:43 exe'sinde; "Haciz konabilir" görünümü (sorgu varlıkları × haciz adımları, eski / yeni sorgu) 29.11 20:39 exe'sinde; sonraya: tahsilat makbuzundan tahsilat girişi
+- [Canlı kart denemesi](canli-kart-deneme.md) — araclar/canli_kart.py ile gerçek dosya kartı (≈16 istek); time.sleep / CDN tuzakları; UYAP'ın yeni "Alt Evrak" paneli
+- [Sütun başlığı süzgeci](sutun-basligi-suzgeci.md) — her liste arayüzünde (taslakta bile) sütun başlığında süzgeç ve sıralama
+- [Büro veritabanını inceleme](buro-db-inceleme.md) — canlıya dokunma: yedeği geçici PostgreSQL'e aç (kısa yol şart); Bash 8 KB sınırı
+- [Arayüz sözlüğü](arayuz-sozlugu.md) — "UYAP'tan al / sorgula / gönder"; aynı işe her sekmede aynı ad; UYAP işi önce plan kutusu; Süreçler'e dokunulmadı
+- [Arayüz önizleme](arayuz-onizleme.md) — yedek kopyası + cargo test önizleme sunucusu + araclar/icra_onizleme.py; tarayıcı sınamaları
+- [Dosya kartı veri durumu](dosya-karti-veri-durumu.md) — kart için veritabanında ne var / ne eksik; rapor docs altında, beş soru kullanıcıda
+- [Exe değişim adımları](exe-degisim-adimlari.md) — 8800 ve veritabanı PIN'den sonra açılır; düzgün çıkış yalnız tepsiden; pg_ctl stop + soğuk yedek; explorer ile başlat
+- [Göster ama istek atma](goster-ama-istek-atma.md) — işlem yapılamayan kaydı gizleme: görünsün, nedeni yazsın, istek atılmasın; belirsizse iş kendisi denetlesin (ayrı adım / kapalı seçenek yapma)
+- [Ekran 1366×768](ekran-1366x768.md) — kullanıcının ekranı küçük: yeni listeyi bu boyutta önizle; tablo üstü sıkı, önemli sütunlar solda
+- [İstek aralığı](istek-araligi.md) — UYAP istekleri arası 3–4 sn rastgele; ağ hatasında en çok 7 sn ve geri iner; "12 sn çok fazla"
+- [Dosya penceresi](dosya-penceresi.md) — kendi dosya penceremiz: Nedir / Ne oldu / Ne yapılacak; 1. aşama + 2. aşama (hesap / tahsilat, 3 istek) kaynakta

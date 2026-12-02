@@ -416,7 +416,7 @@ fn mk_kontrol(
         "action": action,
         "kontrol": kontrol,
         "asama": format!("icra-kesinlesme/{}", asama),
-        "etiketler": [],
+        "etiketler": ["is-kesinlestirme"],
         "sonuclar": sonuclar,
         "eski": eski,
         "kesinlesme": kesinlesme,
@@ -672,6 +672,49 @@ pub fn hazir_sablonlar() -> Vec<Value> {
             "id": "h-muvekkil", "title": "Müvekkile bildirim", "due_days": 1, "priority": 1, "taraf": Value::Null,
             "description": "Dosyadaki gelişmeyi müvekkile bildir.", "action": Value::Null,
             "kontrol": Value::Null, "asama": Value::Null, "etiketler": ["e-muvekkil"], "sonuclar": mk_sonuc(SonucSpec::None, SonucSpec::None, SonucSpec::None),
+        }),
+        // ── Dosya penceresi 4. aşama (30.11.2026): haciz talebi adımları ve ödeme sözü. Var olan büroya bir kez eklenir
+        // (`is_veri::hazir_verileri_ilk_kez`, `hazir_surum`). Sıra önemli değil (fix_hazir_sablonlar_nulls ilk 10'a bakar).
+        json!({
+            "id": "h-hz-talep", "title": "Haciz talep et", "due_days": 1, "priority": 1, "taraf": "borclu",
+            "description": "Sorguda bulunan varlık için haciz talebini UYAP'tan gönder.", "action": Value::Null,
+            "kontrol": "Haciz talebi gönderildi mi?", "asama": Value::Null, "etiketler": ["e-haciz"],
+            "sonuclar": mk_sonuc(SonucSpec::Branch("Tensip kontrol", 3, Some("Gönderildi")), SonucSpec::None, SonucSpec::SameDays(1)),
+        }),
+        json!({
+            "id": "h-hz-tensip", "title": "Tensip kontrol", "due_days": 3, "priority": 1, "taraf": "borclu",
+            "description": "Haciz talebinin icra dairesince karara bağlandığını (tensip zaptı) evrak listesinden kontrol et.", "action": "ekran:evrak",
+            "kontrol": "Haciz talebi kabul edildi mi?", "asama": Value::Null, "etiketler": ["e-haciz"],
+            "sonuclar": mk_sonuc(SonucSpec::Branch("Haciz tebligatı oluşturuldu kontrol", 2, Some("Kabul edildi")),
+                                 SonucSpec::Branch("Haciz talep et", 1, Some("Reddedildi")), SonucSpec::Branch("", 2, Some("Karar yok"))),
+        }),
+        json!({
+            "id": "h-hz-teb-olustu", "title": "Haciz tebligatı oluşturuldu kontrol", "due_days": 3, "priority": 1, "taraf": "borclu",
+            "description": "Banka, maaş (özel işveren), araç ve taşınmaz (103 davetiyesi) haczinde tebligatın oluşturulduğunu evrak listesinden kontrol et.",
+            "action": "ekran:evrak", "kontrol": "Haciz tebligatı oluşturuldu mu?", "asama": Value::Null, "etiketler": ["e-haciz"],
+            "sonuclar": mk_sonuc(SonucSpec::Branch("Haciz tebligatı PTT'ye verildi kontrol", 2, Some("Oluşturuldu")),
+                                 SonucSpec::Branch("", 2, Some("Oluşturulmadı")), SonucSpec::None),
+        }),
+        json!({
+            "id": "h-hz-ptt", "title": "Haciz tebligatı PTT'ye verildi kontrol", "due_days": 2, "priority": 1, "taraf": "borclu",
+            "description": "Haciz tebligatının PTT'ye verildiğini (e-tebligatta gönderildiğini) kontrol et.", "action": "ptt:barkod",
+            "kontrol": "Tebligat PTT'ye verildi mi?", "asama": Value::Null, "etiketler": ["e-haciz"],
+            "sonuclar": mk_sonuc(SonucSpec::Branch("Haciz tebliğ kontrol", 3, Some("PTT'ye verildi")),
+                                 SonucSpec::Branch("", 2, Some("Kayıt yok")), SonucSpec::None),
+        }),
+        json!({
+            "id": "h-hz-teblig", "title": "Haciz tebliğ kontrol", "due_days": 3, "priority": 1, "taraf": "borclu",
+            "description": "Haciz tebligatının tebliğ edildiğini ya da iade döndüğünü kontrol et.", "action": "ptt:barkod",
+            "kontrol": "Haciz tebligatı tebliğ edildi mi?", "asama": Value::Null, "etiketler": ["e-haciz"],
+            "sonuclar": mk_sonuc(SonucSpec::Branch("Tahsilat kontrol", 7, Some("Tebliğ edildi")),
+                                 SonucSpec::Branch("Adres araştırması", 1, Some("İade")), SonucSpec::Branch("", 3, Some("Henüz sonuç yok"))),
+        }),
+        json!({
+            "id": "h-odeme-sozu", "title": "Ödeme sözü takibi", "due_days": 0, "priority": 1, "taraf": "borclu",
+            "description": "Borçlunun söz verdiği ödemenin yapılıp yapılmadığını kontrol et.", "action": Value::Null,
+            "kontrol": "Söz verilen ödeme yapıldı mı?", "asama": Value::Null, "etiketler": ["is-odeme-sozu"],
+            "sonuclar": mk_sonuc(SonucSpec::Branch("Tahsilat kontrol", 1, Some("Ödedi")),
+                                 SonucSpec::Branch("Borçlu aranacak", 0, Some("Ödemedi")), SonucSpec::Branch("", 2, Some("Henüz bakılmadı"))),
         }),
     ]
 }

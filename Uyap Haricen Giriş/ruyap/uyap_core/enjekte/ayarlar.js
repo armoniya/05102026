@@ -9,6 +9,9 @@
 //     "Parayı iste → Kayıtlı IBAN'ıma" bu listeyi kullanır (uyap_proxy.rs).
 //   • Alacaklı IBAN'ları: dosya başına kayıtlar (sağ tık penceresinde girilir); burada görülür, silinir.
 //   • Antetlerim: büro antetleri (src/antet.rs); Yazı editörünün "Antet" menüsü kullanır, varsayılan yeni belgeye konur.
+//   • Haciz talepleri (28.11.2026; src/borclu_sorgu.rs): banka haczinde 89/1 ihbarnamesi mi haciz müzekkeresi mi,
+//     takibi kesinleşmiş diğer borçlular talebe eklensin mi; banka sorgusundaki bankaların UYAP haciz listesindeki
+//     karşılıkları (EFT kodu → UYAP bankası; otomatik öneri onaylanır ya da başka banka seçilir).
 // Veri ofis bilgisayarındaki büro veritabanında (/__cu__/veri/ibanlar…; src/iban.rs). UYAP'a istek atılmaz.
 // UYAP'ın kendi "IBAN Bilgilerim" listesi IBAN'ı yıldızlı döndürdüğü için oradan içe aktarma yok.
 (function() {
@@ -42,7 +45,7 @@
         return x;
     }
     function bos(x) { while (x && x.firstChild) x.removeChild(x.firstChild); return x; }
-    function bildir(m) { if (window.__uyapBildirim) window.__uyapBildirim(m); }
+    function bildir(m, tur) { if (window.__uyapBildirim) window.__uyapBildirim(m, tur); }
     const dar = function() { return !!(window.__cuDar && window.__cuDar()); };
     function oku(k, v) { try { const x = sessionStorage.getItem(k); return x === null ? v : x; } catch (y) { return v; } }
     function yaz(k, v) { try { if (v === null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v); } catch (y) {} }
@@ -160,6 +163,8 @@
         { kimlik: 'iban', ad: 'IBAN\'larım', ikon: '🏦', ciz: ibanCiz },
         { kimlik: 'alacakli', ad: 'Alacaklı IBAN\'ları', ikon: '📄', ciz: alacakliCiz },
         { kimlik: 'antet', ad: 'Antetlerim', ikon: '🖼️', ciz: antetCiz },
+        { kimlik: 'haciz', ad: 'Haciz talepleri', ikon: '⚖️', ciz: hacizCiz },
+        { kimlik: 'sorgu', ad: 'Sorgu', ikon: '🔎', ciz: sorguCiz },
     ];
     let kok = null, navEl = null, anaEl = null, gorunum = 'kapali';
     let bolum = oku(BOLUM_ANAHTAR, 'iban');
@@ -402,6 +407,162 @@
         }
         yukle();
         setTimeout(function() { ibanG.focus(); }, 0);
+    }
+
+    // ── Bölüm: Sorgu (28.11.2026; src/icra_sorgu_liste.rs) ──
+    // İcra Takip Süreçleri → Sorgu sekmesinin ayarları: tazelik süresi (bundan eski sonuç "sorgu eskidi" sayılır;
+    // varsayılan 30 gün, kullanıcı kararı) ve standart sorgu kümesi ("eksik sorgu" buna göre hesaplanır).
+    function sorguCiz(kap) {
+        kap.appendChild(e('h2', { metin: 'Sorgu' }));
+        kap.appendChild(e('p', { sinif: 'a-not', metin: 'İcra Takip Süreçleri → Sorgu sekmesinin ayarları. Ofis bilgisayarındaki büro veritabanında tutulur; bütün kullanıcılar için ortaktır.' }));
+        const hata = e('div', { sinif: 'a-hata', role: 'alert' });
+        const kart = e('div', { sinif: 'a-kart' }, [e('div', { sinif: 'a-bilgi', metin: 'Yükleniyor…' })]);
+        kap.appendChild(kart);
+        kap.appendChild(hata);
+        async function ayarYukle() {
+            let a;
+            try { a = await istek('sorgu_ayarlari'); } catch (x) { bos(kart).appendChild(e('div', { sinif: 'a-hata', metin: x.message })); return; }
+            bos(kart);
+            const gun = e('input', { type: 'number', min: '1', max: '3650', step: '1', value: String(a.tazelik_gun), stil: 'width:90px', 'aria-label': 'Tazelik süresi (gün)' });
+            const kutular = (a.turler || []).map(function(t) {
+                const k = e('input', { type: 'checkbox', value: t.kod });
+                k.checked = (a.standart || []).indexOf(t.kod) >= 0;
+                return e('label', { stil: 'display:flex;gap:8px;align-items:center;margin:3px 0' }, [k, e('span', { metin: t.ad })]);
+            });
+            const kaydet = async function() {
+                hata.textContent = '';
+                const n = parseInt(gun.value, 10);
+                const secili = kutular.map(function(l) { return l.querySelector('input'); }).filter(function(k) { return k.checked; }).map(function(k) { return k.value; });
+                if (!(n >= 1 && n <= 3650)) { hata.textContent = 'Tazelik süresi 1 ile 3650 gün arasında olmalı.'; return; }
+                if (!secili.length) { hata.textContent = 'Standart sorgu kümesinde en az bir tür olmalı.'; ayarYukle(); return; }
+                try { await istek('sorgu_ayarlari', { tazelik_gun: n, standart: secili }); bildir('Sorgu ayarları kaydedildi.'); ayarYukle(); }
+                catch (x) { hata.textContent = x.message; }
+            };
+            gun.addEventListener('change', kaydet);
+            kutular.forEach(function(l) { l.querySelector('input').addEventListener('change', kaydet); });
+            kart.appendChild(e('h3', { metin: 'Tazelik süresi' }));
+            kart.appendChild(e('label', { stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [gun,
+                e('span', { metin: 'günden eski sonuç “sorgu eskidi” sayılır (varsayılan ' + a.tazelik_varsayilan + ' gün).' })]));
+            kart.appendChild(e('h3', { metin: 'Standart sorgu kümesi', stil: 'margin-top:14px' }));
+            kart.appendChild(e('div', { sinif: 'a-not', metin: 'Her borçluda bulunması beklenen sorgular. Biri sorgulanmamışsa borçlu “Eksik sorgu” grubunda görünür.' }));
+            kart.appendChild(e('div', null, kutular));
+        }
+        ayarYukle();
+    }
+
+    // ── Bölüm: Haciz talepleri (28.11.2026) ──
+    function hacizCiz(kap) {
+        kap.appendChild(e('h2', { metin: 'Haciz talepleri' }));
+        kap.appendChild(e('p', { sinif: 'a-not', metin: 'Borçlu sorgularından sonra gönderilecek haciz taleplerinin ayarları. Talepler ofis bilgisayarındaki büro veritabanındaki bu ayarlarla hazırlanır.' }));
+        const hata = e('div', { sinif: 'a-hata', role: 'alert' });
+        const ayarKart = e('div', { sinif: 'a-kart' }, [e('div', { sinif: 'a-bilgi', metin: 'Yükleniyor…' })]);
+        const rehberKart = e('div', { sinif: 'a-kart' }, [e('div', { sinif: 'a-bilgi', metin: 'Yükleniyor…' })]);
+        const kamuKart = e('div', { sinif: 'a-kart' }, [e('div', { sinif: 'a-bilgi', metin: 'Yükleniyor…' })]);
+        kap.appendChild(ayarKart);
+        kap.appendChild(rehberKart);
+        kap.appendChild(kamuKart);
+        kap.appendChild(hata);
+
+        async function ayarYukle() {
+            let a;
+            try { a = await istek('haciz_ayarlari'); } catch (x) { bos(ayarKart).appendChild(e('div', { sinif: 'a-hata', metin: x.message })); return; }
+            bos(ayarKart);
+            const secenek = function(deger, metin, aciklama) {
+                const r = e('input', { type: 'radio', name: 'cu-banka-evrak', value: deger });
+                r.checked = a.banka_evrak === deger;
+                return e('label', { stil: 'display:flex;gap:8px;align-items:flex-start;margin:4px 0' }, [r, e('span', null, [e('b', { metin: metin }), e('div', { sinif: 'a-not', metin: aciklama })])]);
+            };
+            const ihb = secenek('IHB', '89/1 haciz ihbarnamesi', 'Bankaya İİK 89/1 haciz ihbarnamesi gönderilmesi istenir.');
+            const mzk = secenek('MZK', 'Haciz müzekkeresi', 'Bankaya haciz müzekkeresi yazılması istenir.');
+            const diger = e('input', { type: 'checkbox' });
+            diger.checked = !!a.diger_borclular;
+            const kaydet = async function() {
+                hata.textContent = '';
+                const sec = ayarKart.querySelector('input[name="cu-banka-evrak"]:checked');
+                try { await istek('haciz_ayarlari', { banka_evrak: sec ? sec.value : 'IHB', diger_borclular: diger.checked }); bildir('Haciz talebi ayarları kaydedildi.'); ayarYukle(); }
+                catch (x) { hata.textContent = x.message; }
+            };
+            [ihb, mzk].forEach(function(l) { l.querySelector('input').addEventListener('change', kaydet); });
+            diger.addEventListener('change', kaydet);
+            ayarKart.appendChild(e('h3', { metin: 'Banka haczi' }));
+            ayarKart.appendChild(e('div', null, [e('div', { sinif: 'a-not', metin: 'Gönderilecek evrak' }), ihb, mzk]));
+            ayarKart.appendChild(e('label', { stil: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, [diger,
+                e('span', { metin: 'Dosyada takibi kesinleşmiş diğer borçlular da talebe eklensin' })]));
+            ayarKart.appendChild(e('div', { sinif: 'a-not', stil: 'margin-top:10px' }, ['Her talepte: '].concat((a.sabit || []).join(' '))));
+        }
+
+        const REHBER_DURUM = { bekliyor: 'Onay bekliyor', onaylandi: 'Onaylandı', listede_yok: 'UYAP listesinde yok' };
+        async function rehberYukle() {
+            let r;
+            try { r = await istek('banka_rehberi'); } catch (x) { bos(rehberKart).appendChild(e('div', { sinif: 'a-hata', metin: x.message })); return; }
+            const satirlar = r.rehber || [], uyap = r.uyap_bankalari || [];
+            sayiYaz('haciz', satirlar.filter(function(x) { return x.durum !== 'onaylandi'; }).length);
+            bos(rehberKart);
+            rehberKart.appendChild(e('h3', { metin: 'Bankaların UYAP haciz listesindeki karşılıkları' }));
+            rehberKart.appendChild(e('p', { sinif: 'a-not', metin: 'Banka sorgusu bankayı kendi adıyla (ör. "T.C. ZİRAAT BANKASI A.Ş."), haciz talebi ise UYAP\'ın listesindeki adıyla ister. '
+                + 'Program bir öneri yapar; onayladığınız eşleşme bütün dosyalarda kullanılır. UYAP listesinde karşılığı olmayan bankaya UYAP üzerinden haciz gönderilemez.' }));
+            if (!satirlar.length) { rehberKart.appendChild(e('div', { sinif: 'a-bilgi', metin: 'Henüz banka sorgusu yapılmadı. Dosya panelinde borçlu için "Banka sorgula" deyince bankalar burada görünür.' })); return; }
+            const karar = async function(govde, mesaj) {
+                hata.textContent = '';
+                try { await istek('banka_rehberi_karar', govde); bildir(mesaj); rehberYukle(); } catch (x) { hata.textContent = x.message; }
+            };
+            const tb = e('tbody');
+            satirlar.forEach(function(x) {
+                const sec = e('select', { 'aria-label': x.sorgu_adi + ' için UYAP bankası' }, [e('option', { value: '', metin: uyap.length ? '— Banka seçin —' : 'UYAP listesi henüz alınmadı' })].concat(
+                    uyap.map(function(u) { const o = e('option', { value: String(u.id), metin: u.ad }); if (u.id === x.uyap_banka_id) o.selected = true; return o; })));
+                const onayla = e('button', { sinif: 'a-d kucuk ana', type: 'button', metin: x.durum === 'onaylandi' ? 'Değiştir' : 'Onayla',
+                    onclick: function() {
+                        if (!sec.value) { hata.textContent = 'Önce UYAP listesinden bankayı seçin.'; return; }
+                        karar({ eft: x.eft, uyap_banka_id: parseInt(sec.value, 10) }, 'Eşleşme kaydedildi.');
+                    } });
+                const yok = e('button', { sinif: 'a-d kucuk', type: 'button', metin: 'Listede yok', title: 'Bu bankanın UYAP haciz listesinde karşılığı yok',
+                    onclick: function() { karar({ eft: x.eft, listede_yok: true }, 'Banka "UYAP listesinde yok" olarak işaretlendi.'); } });
+                tb.appendChild(e('tr', null, [
+                    e('td', { sinif: 'mono', metin: x.eft != null ? String(x.eft) : '' }),
+                    e('td', { metin: x.sorgu_adi }),
+                    e('td', null, [sec]),
+                    e('td', null, [e('span', { sinif: 'a-rozet', metin: REHBER_DURUM[x.durum] || x.durum })]),
+                    e('td', null, [e('div', { sinif: 'a-eylem' }, [onayla, x.durum === 'listede_yok' ? null : yok])])
+                ]));
+            });
+            rehberKart.appendChild(e('table', null, [
+                e('thead', null, [e('tr', null, ['EFT', 'Sorgudaki ad', 'UYAP haciz listesindeki banka', 'Durum', ''].map(function(t) { return e('th', { metin: t }); }))]),
+                tb
+            ]));
+        }
+        // Tapuda kurum alanı olmadığı için vergi dairesi / SGK / belediye geçen hacizler "kamu haczi olabilir" sayılır;
+        // kurum başına bir kez karar verilir, bütün dosyalarda ve sonraki sorgularda uygulanır.
+        async function kamuYukle() {
+            let l;
+            try { l = await istek('kamu_adaylari'); } catch (x) { bos(kamuKart).appendChild(e('div', { sinif: 'a-hata', metin: x.message })); return; }
+            l = Array.isArray(l) ? l : [];
+            bos(kamuKart);
+            kamuKart.appendChild(e('h3', { metin: 'Kamu kurumu kararları (tapu)' }));
+            kamuKart.appendChild(e('p', { sinif: 'a-not', metin: 'Tapu takyidatında kurum ayrı yazılmadığı için vergi dairesi, SGK, belediye gibi kurumların hacizleri "kamu haczi olabilir" diye işaretlenir. '
+                + 'Kamu haczi düşmez ve sırada öndedir. Karar verilene kadar icra haczi gibi hesaplanır. Verdiğiniz karar bütün dosyalarda uygulanır.' }));
+            if (!l.length) { kamuKart.appendChild(e('div', { sinif: 'a-bilgi', metin: 'Henüz kamu haczi adayı yok (tapu sorgusu yapılınca çıkar).' })); return; }
+            const karar = async function(anahtar, kamu) {
+                hata.textContent = '';
+                try { await istek('kamu_karari', { anahtar: anahtar, kamu: kamu }); bildir('Kurum kararı kaydedildi; sıralar yeniden hesaplandı.'); kamuYukle(); }
+                catch (x) { hata.textContent = x.message; }
+            };
+            const tb = e('tbody');
+            l.forEach(function(x) {
+                tb.appendChild(e('tr', null, [
+                    e('td', { metin: x.ad }),
+                    e('td', { metin: String(x.adet) }),
+                    e('td', null, [e('span', { sinif: 'a-rozet', metin: x.karar === 'kamu' ? 'Kamu kurumu' : x.karar === 'degil' ? 'Kamu kurumu değil' : 'Karar bekliyor' })]),
+                    e('td', null, [e('div', { sinif: 'a-eylem' }, [
+                        x.karar === 'kamu' ? null : e('button', { sinif: 'a-d kucuk ana', type: 'button', metin: 'Kamu kurumu', onclick: function() { karar(x.anahtar, true); } }),
+                        x.karar === 'degil' ? null : e('button', { sinif: 'a-d kucuk', type: 'button', metin: 'Değil', onclick: function() { karar(x.anahtar, false); } })])])
+                ]));
+            });
+            kamuKart.appendChild(e('table', null, [
+                e('thead', null, [e('tr', null, ['Kurum', 'Şerh', 'Durum', ''].map(function(t) { return e('th', { metin: t }); }))]), tb]));
+        }
+        ayarYukle();
+        rehberYukle();
+        kamuYukle();
     }
 
     // ── Bölüm: Alacaklı IBAN'ları (dosya başına) ──
