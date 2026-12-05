@@ -653,7 +653,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> 
                 d.islem_durumu, d.islem_durumu_notu,
                 ARRAY(SELECT DISTINCT x.kesinlesme_durumu FROM dosya_taraf x
                        WHERE x.dosya_id = d.id AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL AND x.kesinlesme_durumu <> ''),
-                EXISTS (SELECT 1 FROM dosya_taraf x WHERE x.dosya_id = d.id AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL AND x.itiraz)
+                EXISTS (SELECT 1 FROM dosya_taraf x WHERE x.dosya_id = d.id AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL AND x.itiraz_edildi_mi)
            FROM dosya d JOIN birim b ON b.id = d.birim_id
            LEFT JOIN icra_takip_detay i ON i.dosya_id = d.id
           WHERE d.yargi_turu = 2",
