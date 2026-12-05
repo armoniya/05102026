@@ -3459,7 +3459,19 @@
             if (!govde.isConnected) return;
             govde.textContent = '';
         }
-        if (s.pdf.url) govde.appendChild(e('iframe', { src: s.pdf.url + '#view=FitH', title: (s.belge.tur || 'Belge') + ' · evrak ' + s.belge.no }));
+        // Telefon tarayıcıları (Android Chrome: navigator.pdfViewerEnabled === false) sayfa içinde PDF göstermez; çerçevede
+        // dosya adıyla "Aç" kutusu çıkar ve blob adresini açamaz (05.12.2026, kullanıcı: "mobilde … belgeyi açamıyorum").
+        // Orada PDF dosya adıyla indirilir (telefonun PDF görüntüleyicisinde açılır) ve okunan metin sayfada gösterilir.
+        if (s.pdf.url && navigator.pdfViewerEnabled === false) {
+            const ad = ((s.belge.tur || 'Belge') + ' evrak ' + s.belge.no + (s.belge.ek ? ' ek ' + s.belge.ek : '')).replace(/[\\/:*?"<>|]+/g, '-').trim() + '.pdf';
+            govde.appendChild(e('div', { sinif: 'bp-not' }, [
+                e('div', { metin: 'Telefon tarayıcısı belgeyi sayfanın içinde gösteremiyor. Düğmeye basınca belge indirilir ve telefonun PDF görüntüleyicisinde açılır.' }),
+                e('a', { sinif: 'i-d ana', href: s.pdf.url, download: ad, 'data-uyap-internal': '1', stil: 'display:inline-block;margin-top:8px;text-decoration:none', metin: 'PDF olarak indir ve aç' })]));
+            if (s.belge.metin) {
+                govde.appendChild(e('div', { sinif: 'bp-not', metin: 'Belgenin okunan metni:' }));
+                govde.appendChild(e('div', { sinif: 'bp-metin', tabindex: '0', metin: s.belge.metin }));
+            }
+        } else if (s.pdf.url) govde.appendChild(e('iframe', { src: s.pdf.url + '#view=FitH', title: (s.belge.tur || 'Belge') + ' · evrak ' + s.belge.no }));
         else if (s.belge.metin) {
             govde.appendChild(e('div', { sinif: 'bp-not', metin: 'Belge PDF olarak gösterilemedi (' + s.pdf.neden + '); okunan metni:' }));
             govde.appendChild(e('div', { sinif: 'bp-metin', tabindex: '0', metin: s.belge.metin }));
