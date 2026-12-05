@@ -91,6 +91,21 @@ impl Kalem {
     }
 }
 
+/// Bu dosyada programdan gönderilen alacak / araç / taşınmaz / SGK haciz talepleri, yeniden eskiye:
+/// (kalem, borçlu bağı, konu anahtarları, gün YYYY-AA-GG, sonuç). Sorgu sonuçlarında kalem başına gösterilir.
+pub fn program_gonderimleri<C: postgres::GenericClient>(c: &mut C, dosya: i64) -> Result<Vec<(String, i64, Vec<String>, String, String)>, String> {
+    Ok(c
+        .query(
+            "SELECT kalem, coalesce(dosyataraf_id, 0), konu_anahtari, to_char(zaman AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD'), sonuc
+               FROM haciz_talebi_gonderim WHERE dosya_id = $1 AND kalem IN ('alacak', 'arac', 'tasinmaz', 'sgk') ORDER BY zaman DESC",
+            &[&dosya],
+        )
+        .map_err(hata)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get::<_, String>(2).split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(), r.get(3), r.get(4)))
+        .collect())
+}
+
 /// talepKodu sayı ya da metin gelebilir (portal `"2"==e.talepKodu` ile karşılaştırır).
 fn kod(x: &Value) -> Option<i64> {
     x["talepKodu"].as_i64().or_else(|| teb::metin(x, "talepKodu").trim().parse().ok())

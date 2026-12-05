@@ -3828,6 +3828,23 @@
         if (z && (!sorguIso || z.talep_iso >= sorguIso)) return { gonderildi: true, z: z, metin: 'Gönderildi ' + z.talep_gunu + (z.grup_etiket ? ' · ' + z.grup_etiket : '') };
         return { gonderildi: false, z: z, metin: z ? 'Gönderilmedi (son talep ' + z.talep_gunu + ', sorgudan önce)' : 'Gönderilmedi' };
     }
+    // Programdan gönderilen talepler (sunucu: sorgu sonucunun "program" alanı; yeniden eskiye). Kalem başına son kayıt.
+    function dpProgramKaydi(son, anahtar) {
+        return ((son && son.program) || []).find(function(g) { return (g.anahtarlar || []).indexOf(anahtar) >= 0; }) || null;
+    }
+    // Gitti sayılır: gönderildi ya da ulaştığı bilinmiyor (yeniden göndermek çift talep olabilir).
+    function dpProgramGitti(g) { return !!g && (g.sonuc === 'gonderildi' || g.sonuc === 'belirsiz'); }
+    function dpProgramHap(g) {
+        if (!g) return null;
+        if (g.sonuc === 'gonderildi') return dpHap('Programdan gönderildi ' + gunMetni(g.gun), 'iyi');
+        return dpHap('Son deneme ' + gunMetni(g.gun) + ': ' + ({ red: 'UYAP reddetti', engel: 'gönderilmedi', belirsiz: 'ulaştı mı bilinmiyor' }[g.sonuc] || g.sonuc), 'uyari');
+    }
+    // Kalemin seçilebilir kayıtlarının anahtarları (alacak: dosyalar; araç / taşınmaz / SGK: DP_VARLIK).
+    function dpKalemAnahtarlari(kalem, son) {
+        if (kalem === 'alacak') return (son.dosyalar || []).map(function(f) { return f.anahtar; }).filter(Boolean);
+        const c = DP_VARLIK[kalem];
+        return c ? c.liste(son).map(c.anahtar) : [];
+    }
     // Haciz adımı önerisi: talep → tensip → (banka, özel işveren maaşı, araç, taşınmaz) tebligat oluşturuldu / PTT / tebliğ.
     function dpHacizAdimlari(kalem, ht, kamu) {
         if (!ht.gonderildi) return [{ anahtar: 'h-hz-talep' }];
@@ -4097,12 +4114,16 @@
                 dpHap(k.acik ? 'UYAP: Açık' : 'UYAP: ' + (k.durum || 'Kapalı'), k.acik ? 'iyi' : 'notr'),
                 dpHap('Büro: ' + k.islem_durumu_etiket, k.islem_durumu === 'aktif' ? 'iyi' : 'uyari')]),
             e('div', { sinif: 'dp-dugmeler' }, [
+                e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Dosyayı UYAP\'tan al', disabled: dosyaIsSuruyor(k.id),
+                    title: 'Yalnız bu dosya: durumu, tarafları, tebligatları ve evrak listesi UYAP\'tan alınır (dosya panelindeki düğmenin aynısı); bitince pencere yenilenir. Kesinleştirme talebi için ayrıca onayınız istenir.',
+                    onclick: async function() { await dosyaGuncelle(k.id, { taraf: true, tebligat: true, kesinlesme: true }); if (d.dp && d.dp.id === k.id) { d.dp.isKarti = 'genel'; aktifCiz(); } } }),
                 e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'UYAP\'ta aç', title: 'Dosyayı UYAP\'ta bulup kartını açar', onclick: function() { uyaptaAc(k.uyap); } }),
                 e('button', { sinif: 'i-d kucuk dp-kucult', type: 'button', metin: '–', title: 'Görev çubuğuna küçült (kaldığınız yer korunur)', 'aria-label': 'Küçült',
                     stil: 'min-width:32px;font-weight:700', onclick: dpKucult }),
                 e('button', { sinif: 'i-d kucuk dp-kapat', type: 'button', metin: 'Kapat', title: 'Pencereyi kapat (Esc)', onclick: dpKapat })])
         ]));
         kok.appendChild(dpIsSeridi());
+        if (dp.isKarti === 'genel' && d.dosyaIs && d.dosyaIs.dosya === k.id) kok.appendChild(e('div', { stil: 'padding:0 14px' }, [dosyaIsKutusu(k.id)]));
         kok.appendChild(e('div', { sinif: 'i-sekmeler dp-sekmeler', role: 'tablist' }, [['nedir', 'Nedir'], ['oldu', 'Ne oldu'], ['yapilacak', 'Ne yapılacak']].map(function(x) {
             return e('button', { sinif: dp.sekme === x[0] ? 'on' : '', type: 'button', role: 'tab', 'aria-selected': dp.sekme === x[0] ? 'true' : 'false', 'data-dp': x[0], metin: x[1],
                 onclick: function() { dp.sekme = x[0]; dp.kaydir = 0; aktifCiz(); } });
@@ -4321,6 +4342,16 @@
                     satir.kalem = kalem;
                     satir.talep = dpHacizTalebi(kalem, dpIsoYap(son.zaman), hz);
                     satir.adimlar = dpHacizAdimlari(kalem, satir.talep, kamu);
+                    // Alacak / araç / taşınmaz / SGK programdan gönderildiyse (evrak listesi henüz alınmamış olabilir).
+                    if (!satir.talep.gonderildi && (kalem === 'alacak' || DP_VARLIK[kalem])) {
+                        const anah = dpKalemAnahtarlari(kalem, son);
+                        const giden = anah.map(function(a) { return dpProgramKaydi(son, a); }).filter(dpProgramGitti);
+                        if (anah.length && giden.length === anah.length) {
+                            const gun = giden.map(function(g) { return g.gun; }).sort().pop();
+                            satir.talep = { gonderildi: true, z: null, program: true, metin: 'Programdan gönderildi ' + gunMetni(gun) };
+                            satir.adimlar = [{ anahtar: 'h-hz-tensip' }];
+                        } else if (giden.length) satir.talep.metin = giden.length + ' / ' + anah.length + ' kayda programdan gönderildi';
+                    }
                     if (kalem === 'maas') {
                         // İşveren başına: güncel işverenler (yoksa hepsi); talep "gönderildi" ancak hepsine gittiyse.
                         const isv = maasIsverenleri(s.maas).filter(function(x) { return x.bag === b.bag; });
@@ -4738,7 +4769,10 @@
         const st = (dp.varlik || (dp.varlik = {}));
         const p = st[kalem + ':' + bag] || (st[kalem + ':' + bag] = { secim: null, onay: false });
         const l = c.liste(son);
-        if (!p.secim) { p.secim = {}; l.forEach(function(x) { if (c.secili(x)) p.secim[c.anahtar(x)] = true; }); }
+        // Sorgu ya da gönderim kaydı değişince seçim yeniden kurulur (gönderilen kayıt işaretli kalmasın).
+        const imza = (son.zaman || '') + '|' + (son.program || []).length;
+        if (p.imza !== imza) { p.secim = null; p.imza = imza; p.onay = false; }
+        if (!p.secim) { p.secim = {}; l.forEach(function(x) { if (c.secili(x) && !dpProgramGitti(dpProgramKaydi(son, c.anahtar(x)))) p.secim[c.anahtar(x)] = true; }); }
         const secili = l.filter(function(x) { return p.secim[c.anahtar(x)]; });
         const calisiyor = dosyaIsSuruyor(k.id);
         const kap = e('div', { sinif: 'sg-kutu dp-varlik-plan', role: 'group', 'aria-label': c.ad + ' haczi talebi', stil: 'margin:6px 0' });
@@ -4747,7 +4781,7 @@
             const kutu = e('input', { type: 'checkbox', disabled: calisiyor });
             kutu.checked = !!p.secim[c.anahtar(x)];
             kutu.addEventListener('change', function() { p.secim[c.anahtar(x)] = kutu.checked; p.onay = false; aktifCiz(); });
-            kap.appendChild(e('label', { sinif: 'dp-banka-satir' }, [kutu, e('span', { metin: c.metin(x) }), c.hap(x)]));
+            kap.appendChild(e('label', { sinif: 'dp-banka-satir' }, [kutu, e('span', { metin: c.metin(x) }), c.hap(x), dpProgramHap(dpProgramKaydi(son, c.anahtar(x)))]));
         });
         kap.appendChild(e('div', { sinif: 'dp-not', metin: c.not + ' Hepsi tek talepte, tek e-imzayla.' + (kalem === 'arac' ? ' Sorgu bu program açıkken son 60 dakikada yapılmadıysa araç sorgusu yenilenir (1 sorgu hakkı; hak yoksa gönderilmez, ücretli sorguya girilmez).' : '') + ' Gönderim geri alınamaz; önce "Önizle" ile UYAP\'ın hazırladığı metni görün.' }));
         const govde = function(onizleme) { return { taraf: false, tebligat: false, varlik_haczi: { kalem: kalem, bag: bag, secim: secili.map(c.anahtar), onizleme: onizleme } }; };
@@ -4772,10 +4806,21 @@
     }
     function dpAlacakPlani(v, b, son) {
         const dp = d.dp, k = v.kunye;
-        const anahtar = function(f) { return dpTrKucuk(f.birim).replace(/s+/g, ' ').trim() + '|' + dpTrKucuk(f.dosya_no).replace(/s+/g, '').trim(); };
+        const anahtar = function(f) { return f.anahtar || (dpTrKucuk(f.birim).replace(/\s+/g, ' ').trim() + '|' + dpTrKucuk(f.dosya_no).replace(/\s+/g, ' ').trim()); };
         const st = (dp.alacak || (dp.alacak = {}));
         const p = st[b.bag] || (st[b.bag] = { secim: null });
-        if (!p.secim) { p.secim = {}; son.dosyalar.forEach(function(f) { if (dpTrKucuk(f.durum).indexOf('açık') >= 0 || dpTrKucuk(f.durum).indexOf('acik') >= 0) p.secim[anahtar(f)] = true; }); }
+        const imza = (son.zaman || '') + '|' + (son.program || []).length;
+        if (p.imza !== imza) { p.secim = null; p.imza = imza; p.onay = false; }
+        const gitti = function(f) { return dpProgramGitti(dpProgramKaydi(son, anahtar(f))); };
+        // Talep UYAP'ın evrak listesinde sorgudan sonra görülüyorsa ya da her dosyaya programdan gittiyse plan gösterilmez.
+        const hz = d.secili && d.secili.haciz;
+        const uyapta = dpHacizTalebi('alacak', dpIsoYap(son.zaman), hz);
+        if (uyapta.gonderildi || (son.dosyalar.length && son.dosyalar.every(gitti))) {
+            const g = son.dosyalar.map(function(f) { return dpProgramKaydi(son, anahtar(f)); }).filter(dpProgramGitti).map(function(x) { return x.gun; }).sort().pop();
+            return e('div', { sinif: 'sg-kutu dp-alacak-plan', stil: 'margin:6px 0' }, [e('div', { stil: 'font-weight:600', metin: 'Alacaklı olduğu dosyalar (' + son.dosyalar.length + ') · haciz talebi ' + (uyapta.gonderildi ? uyapta.metin.toLocaleLowerCase('tr-TR') : 'programdan gönderildi ' + gunMetni(g)) })]
+                .concat(son.dosyalar.map(function(f) { return e('div', { sinif: 'alt', metin: f.birim + ' ' + f.dosya_no + (f.durum ? ' · ' + f.durum : '') }); })));
+        }
+        if (!p.secim) { p.secim = {}; son.dosyalar.forEach(function(f) { if ((dpTrKucuk(f.durum).indexOf('açık') >= 0 || dpTrKucuk(f.durum).indexOf('acik') >= 0) && !gitti(f)) p.secim[anahtar(f)] = true; }); }
         const secili = son.dosyalar.filter(function(f) { return p.secim[anahtar(f)]; });
         const calisiyor = dosyaIsSuruyor(k.id);
         const mts = /mts|merkezi takip/i.test(String(k.tur || k.dosya_tur || ''));
@@ -4786,7 +4831,7 @@
             kutu.checked = !!p.secim[anahtar(f)];
             kutu.addEventListener('change', function() { p.secim[anahtar(f)] = kutu.checked; aktifCiz(); });
             kap.appendChild(e('label', { sinif: 'dp-banka-satir' }, [kutu, e('span', { metin: [f.birim + ' ' + f.dosya_no, f.tur, f.durum, f.acilis ? 'açılış ' + f.acilis : '', f.takip_yolu].filter(Boolean).join(' · ') }),
-                f.dayanak_belge ? dpHap('Dayanak belge gerekir', 'uyari') : null]));
+                f.dayanak_belge ? dpHap('Dayanak belge gerekir', 'uyari') : null, dpProgramHap(dpProgramKaydi(son, anahtar(f)))]));
         });
         if (mts) { kap.appendChild(e('div', { sinif: 'dp-not', metin: 'MTS dosyasında UYAP bu talebi göstermez.' })); return kap; }
         kap.appendChild(e('div', { sinif: 'dp-not', metin: 'Seçilen dosyalardaki alacağa haciz: hepsi tek talepte, tek e-imzayla; masraf dosya başına UYAP\'ın o günkü tutarı (e-Barobirlik kartından). Sorgu bu program açıkken son 60 dakikada yapılmadıysa İcra Dosyası sorgusu yenilenir (1 sorgu hakkı; hak yoksa gönderilmez, ücretli sorguya girilmez). Gönderim geri alınamaz; önce "Önizle" ile UYAP\'ın hazırladığı metni görün.' }));

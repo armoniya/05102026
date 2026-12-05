@@ -999,6 +999,8 @@ pub fn dosya_sorgulari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Value,
     let mut out = Vec::new();
     // Programdan bankalara gönderilen haciz talepleri (banka_haczi_gonder; 01.12.2026): banka satırında gösterilir.
     let banka_gonderimleri = crate::banka_haczi_gonder::son_gonderimler(c, dosya)?;
+    // Alacak / araç / taşınmaz / SGK haczi gönderimleri (05.12.2026): ilgili sorgunun "program" alanında.
+    let varlik_gonderimleri = crate::varlik_haczi_gonder::program_gonderimleri(c, dosya)?;
     for b in &borclular {
         let bag: i64 = b.get(0);
         let mut son = serde_json::Map::new();
@@ -1058,6 +1060,24 @@ pub fn dosya_sorgulari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Value,
             }
             if *tur == "icra_dosyasi" {
                 kayit["dosyalar"] = icra_dosyasi_sonuclari(c, id)?;
+                if let Some(l) = kayit["dosyalar"].as_array_mut() {
+                    for f in l {
+                        let a = crate::alacak_haczi_gonder::dosya_anahtari(f["birim"].as_str().unwrap_or(""), f["dosya_no"].as_str().unwrap_or(""));
+                        f["anahtar"] = json!(a);
+                    }
+                }
+            }
+            let program_kalemi = match *tur {
+                "icra_dosyasi" => Some("alacak"),
+                "arac" => Some("arac"),
+                "tapu" => Some("tasinmaz"),
+                "sgk_haciz" => Some("sgk"),
+                _ => None,
+            };
+            if let Some(pk) = program_kalemi {
+                kayit["program"] = Value::Array(
+                    varlik_gonderimleri.iter().filter(|g| g.0 == pk && g.1 == bag).map(|g| json!({"anahtarlar": g.2, "gun": g.3, "sonuc": g.4})).collect(),
+                );
             }
             if *tur == "mernis" {
                 kayit["adres"] = c
