@@ -609,7 +609,9 @@ pub fn _wire_datachannel(channel: Arc<RTCDataChannel>, cid: String) {
 /// Geçiş dönemi (20.11.2026): cokluuyap.com'daki tarayıcı kodu güncellenene kadar ŞİFRESİZ aktarma (eski istemcinin
 /// `pub`suz relay_hello'su) da kabul edilir, günlüğe uyarı yazılır. Site güncellenince `false` yapılır: o zaman yalnız
 /// uçtan uca şifreli aktarma (`relay_sifre`) çalışır.
-pub const SIFRESIZ_AKTARMA_KABUL: bool = true;
+/// 05.12.2026: sitenin yayındaki __app__/tunnel.js ve wire.js şifreli relay_hello (pub) gönderiyor; geçiş bitti, şifresiz
+/// aktarma artık reddedilir (eski sekmeyi açık tutan kullanıcı sayfayı yenileyince şifreli bağlanır).
+pub const SIFRESIZ_AKTARMA_KABUL: bool = false;
 
 pub struct WSRelaySender {
     pub cid: Option<String>,

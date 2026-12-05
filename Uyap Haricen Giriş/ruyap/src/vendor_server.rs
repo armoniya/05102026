@@ -518,20 +518,12 @@ async fn handle_ws(state: Arc<AppState>, socket: WebSocket) {
                     }
                 }
             } else {
-                role = r_role.to_string();
-                room = r_room;
-                let mut rooms_g = state.rooms.lock().unwrap();
-                let rs = rooms_g.entry(room.clone()).or_insert_with(RoomState::new);
-                if role == "office" {
-                    rs.office = Some(tx.clone());
-                    let _ = tx.send(json!({"type": "welcome", "role": "office", "room": room}).to_string());
-                } else {
-                    let mut rnd = [0u8; 8];
-                    rand::thread_rng().fill_bytes(&mut rnd);
-                    peer_id = hex::encode(rnd);
-                    rs.homes.insert(peer_id.clone(), tx.clone());
-                    let _ = tx.send(json!({"type": "welcome", "role": "home", "peer_id": peer_id, "room": room, "office_online": rs.office.is_some()}).to_string());
-                }
+                // GÜVENLİK (05.12.2026 inceleme): kullanıcı adısız katılım KALDIRILDI. Eskiden adı boş bırakan herkes
+                // istediği odaya "office" olarak girip gerçek ofisin yerine geçebiliyor (rs.office üzerine yazılıyordu),
+                // istemcilerin SDP tekliflerini kendine çekebiliyordu.
+                let _ = (r_role, r_room);
+                let _ = tx.send(json!({"type": "error", "code": "auth_required", "message": "Kullanıcı adı ve parola gerekli."}).to_string());
+                break;
             }
             continue;
         }
@@ -1215,20 +1207,27 @@ async fn odeme_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // GÜVENLİK (05.12.2026 inceleme): anahtar tanımlı değilse imza denetimi ATLANMAZ, istek reddedilir. Eskiden
+    // anahtarsız sunucuda herkes {"order_id":X,"status":"paid"} yollayıp siparişi ödenmiş işaretleyebiliyordu.
+    // Karşılaştırma sabit süreli (zamanlama sızıntısı yok); Telegram kancası (zs.rs) da böyle.
     let secret = env_str("PAYTR_MERCHANT_KEY");
-    let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-    if !secret.is_empty() {
-        let sig = headers
-            .get("x-webhook-signature")
-            .and_then(|x| x.to_str().ok())
-            .unwrap_or("");
-        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(&body);
-        let expected = hex::encode(mac.finalize().into_bytes());
-        if sig != expected {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    if secret.is_empty() {
+        eprintln!("[!] /odeme/webhook reddedildi: PAYTR_MERCHANT_KEY tanımlı değil.");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    let sig = headers
+        .get("x-webhook-signature")
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(&body);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(sig.as_bytes(), expected.as_bytes())) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
     let oid = v["order_id"].as_str().unwrap_or("");
     let status = v["status"].as_str().unwrap_or("");
     if !oid.is_empty() && status == "paid" {

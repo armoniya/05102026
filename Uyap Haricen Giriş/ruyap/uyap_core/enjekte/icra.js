@@ -1868,7 +1868,7 @@
         durumSec.addEventListener('change', function() { d.filtre.durum = durumSec.value; d.filtre.sayfa = 1; yukle(); });
         const tarihKutusu = function(k, ad) {
             const t = e('input', { type: 'date', value: d.filtre[k], title: ad, 'aria-label': ad });
-            t.addEventListener('change', function() { d.filtre[k] = t.value; d.filtre.sayfa = 1; yukle(); });
+            t.addEventListener('change', function() { if (!tarihTamMi(t.value)) return; d.filtre[k] = t.value; d.filtre.sayfa = 1; yukle(); });
             return t;
         };
         const hesapla = e('button', { sinif: 'i-d i-hesapla', metin: 'Yeniden hesapla' + (d.secim.size ? ' (' + d.secim.size + ' seçili)' : ''),
@@ -2396,6 +2396,7 @@
         catch (x) { if (!ilk && gtSuruyor()) gtZaman = setTimeout(gtYokla, 10000); return; }
         const onceSuruyordu = gtSuruyor();
         d.gt = t;
+        if (t && t.mod === 'ara' && GT_SON.indexOf(t.durum) >= 0 && d.dl && d.dl.ara && !d.dl.ara.sonuc) { araSonucuAl(t); araCiz(); }
         if (gtSuruyor()) gtZaman = setTimeout(gtYokla, 2000);
         if (onceSuruyordu && !gtSuruyor()) { d.gtAcik = true; canliIz = ''; yukle(); if (d.secili) dosyaAc(d.secili.id); return; }
         gtCiz();
@@ -2787,11 +2788,11 @@
         // (ör. "Banka sorgula" sürerken "Araç sorgula": araç sorgusu hiç yapılmazdı).
         if (dosyaIsSuruyor(id)) { bildir('Bu dosyada süren bir işlem var; bitince yeniden deneyin.'); return; }
         // İşin ilerleme / sonuç kutusu yalnız işi başlatan kartta görünür (dosya penceresi; 01.12.2026).
-        if (d.dp && d.dp.id === id) d.dp.isKarti = govde.talep || govde.talep_turleri ? 'talep' : govde.odeme || govde.odeme_listesi ? 'odeme' : govde.banka_haczi ? 'banka' : null;
+        if (d.dp && d.dp.id === id) d.dp.isKarti = govde.talep || govde.talep_turleri ? 'talep' : govde.odeme || govde.odeme_listesi ? 'odeme' : govde.banka_haczi ? 'banka' : govde.alacak_haczi ? 'alacak' : null;
         try {
             const t = await gtIstek('/dosya', Object.assign({ dosya: id }, govde));
             d.dosyaIs = { dosya: id, t: t,
-                baslik: govde.maas_haczi ? 'Maaş haczi talebi gönderiliyor…' : govde.sorgu ? 'Borçlu sorgusu yapılıyor…' : govde.mali ? 'Dosya hesabı ve tahsilatlar UYAP\'tan alınıyor…' : govde.taraf ? 'Dosya UYAP\'tan alınıyor…' : 'Tebligatlar UYAP\'tan alınıyor…' };
+                baslik: govde.maas_haczi ? 'Maaş haczi talebi gönderiliyor…' : govde.alacak_haczi ? (govde.alacak_haczi.onizleme ? 'Alacak haczi talebi hazırlanıyor (göndermeden)…' : 'Alacak haczi talebi gönderiliyor…') : govde.sorgu ? 'Borçlu sorgusu yapılıyor…' : govde.mali ? 'Dosya hesabı ve tahsilatlar UYAP\'tan alınıyor…' : govde.taraf ? 'Dosya UYAP\'tan alınıyor…' : 'Tebligatlar UYAP\'tan alınıyor…' };
             dosyaIsCizYerinde();
             dosyaIsYokla();
         } catch (x) { bildir(x.message, 'hata'); }
@@ -2912,7 +2913,7 @@
     // ── Dosya penceresi (30.11.2026; 1. aşama; plan notu docs/claude-notlar/hafiza/dosya-penceresi.md) ──
     // Tam ekran, üç sekme. Nedir: UYAP'ın Dosya Bilgileri, Dosya Tarafları ve Dosya Hesabı sekmelerinin karşılığı +
     // büronun dosya / borçlu durumu. Ne oldu: programın topladığı sonuçlar, alt alta açılır bölümler (kapalıyken tek satır
-    // özet; dikkat isteyen açık gelir). Ne yapılacak: işler (iş listesi 4. aşamada). Açılınca UYAP'a istek atmaz: panelin
+    // özet; dikkat isteyen açık gelir). Ne yapılacak: işler (iş listesi 4. aşamada). Açılınca UYAP'a istek atmaz (tek istisna: evrak listesi DP_LISTE_TAZE_DK'dan eskiyse 2 istekle tazelenir, dpEvraklarAl): panelin
     // zaten okuduğu veri (dosya, gecmis, borclu_sorgulari, haciz_dosya) ve kayıtlı dosya bağları.
     function dpAc(id) {
         const no = d.secili && d.secili.id === id ? d.secili.veri.kunye.dosya_no : '';
@@ -3205,9 +3206,16 @@
     // listesi 1 + hazırlık 1 + belge 1; sunucu dosyanın listesini 10 dk akılda tuttuğundan aynı dosyada sonraki belge 1 istek.
     // Durum anahtar başına tutulur: pencere yeniden çizilse de kaldığı yerden devam eder.
     const BELGE = {};
+    // Tarih süzgeci yalnız tam yazılmış günle (ya da boşaltılınca) uygulanır (05.12.2026, kullanıcı bulgusu: "01.09.2"
+    // yazarken Chrome yılı 0002 sayıp change olayı veriyor, liste anında yeniden çizilince kutu yazılamıyordu).
+    function tarihTamMi(v) {
+        if (!v) return true;
+        const m = /^(\d{4})-\d{2}-\d{2}$/.exec(v);
+        return !!m && Number(m[1]) >= 1900 && Number(m[1]) <= 2200;
+    }
     const BELGE_KARAR = { kabul: 'Kabul', ret: 'Ret', kismen: 'Kısmen kabul', resen: 'Re\'sen', belirsiz: 'Karar okunamadı' };
     let BP = null;   // açık belge penceresi: { dosya, sekmeler: [{ ad, istek }], aktif, buyuk, sec }
-    function belgeAnahtar(dosya, ist) { return [dosya, ist.evrak_no || '', ist.talep_no || '', ist.kalem || '', ist.tensip ? 1 : 0, ist.liste ? 1 : 0].join('|'); }
+    function belgeAnahtar(dosya, ist) { return [dosya, ist.evrak_no || '', ist.talep_no || '', ist.kalem || '', ist.tensip ? 1 : 0, ist.liste ? 1 : 0, ist.tumu ? 1 : 0, ist.ek || ''].join('|'); }
     // İşin bağlı belgesi ve tensip isteği. UYAP kartından açılan işte bağlı evrak `uyap_karti._evrak`
     // ("evrak no|tür|tarih"); dosya penceresinden açılan haciz işinde konu "haciz:<kalem>[:…]". "Tensip kontrol"
     // şablonlu işte tensip sekmesi önde açılır.
@@ -3237,6 +3245,7 @@
         if (ist.talep_no) q.set('talep', String(ist.talep_no));
         if (ist.kalem) q.set('kalem', ist.kalem);
         if (ist.tensip) q.set('tensip', '1');
+        if (ist.ek) q.set('ek', String(ist.ek));
         return 'is_belgesi?' + q.toString();
     }
     function belgeDurumu(dosya, ist) {
@@ -3261,7 +3270,7 @@
     async function belgeIsBaslat(k) {
         const s = BELGE[k];
         if (dosyaIsSuruyor(s.dosya)) { s.asama = 'hata'; s.mesaj = 'Bu dosyada süren bir UYAP işi var; bitince yeniden deneyin.'; belgeCiz(k); return; }
-        s.asama = 'is'; s.mesaj = s.istek.liste ? 'Evrak listesi UYAP\'tan alınıyor…' : 'UYAP\'tan alınıyor…'; s.captcha = null; belgeCiz(k);
+        s.asama = 'is'; s.mesaj = s.istek.tumu ? 'Belgeler UYAP\'tan indiriliyor…' : s.istek.liste ? 'Evrak listesi UYAP\'tan alınıyor…' : 'UYAP\'tan alınıyor…'; s.captcha = null; belgeCiz(k);
         try {
             const t = await gtIstek('/dosya', { dosya: s.dosya, taraf: false, tebligat: false, belge: s.istek });
             if (!t || !t.id) throw new Error('İş başlatılamadı.');
@@ -3288,7 +3297,7 @@
                 s.asama = 'hata';
                 s.mesaj = t.durum === 'bitti' ? 'Bu dosyada o sırada başka bir UYAP işi sürüyordu; bitti. Yeniden deneyin.' : (t.mesaj || 'İş tamamlanamadı.');
             } else if (r.durum === 'var' && r.no) {
-                s.belge = await istek('evrak_belge?dosya=' + s.dosya + '&no=' + r.no);
+                s.belge = await istek('evrak_belge?dosya=' + s.dosya + '&no=' + r.no + (r.ek ? '&ek=' + r.ek : ''));
                 s.asama = 'goster';
             } else { s.asama = r.durum === 'hata' ? 'hata' : 'mesaj'; s.mesaj = r.mesaj || t.mesaj || ''; s.sonuc = r.durum; }
         } catch (x) { s.asama = 'hata'; s.mesaj = x.message; }
@@ -3357,7 +3366,8 @@
         ust.appendChild(bas);
         const b = s.belge || {}, ev = b.evrak || {};
         if (s.asama === 'goster') {
-            ust.appendChild(e('div', { sinif: 'bp-bilgi', metin: [ev.tur || b.tur || 'Evrak', 'evrak ' + b.no, ev.tarih].filter(Boolean).join(' · ') +
+            ust.appendChild(e('div', { sinif: 'bp-bilgi', metin: (b.ek ? [b.tur || 'Ek', 'evrak ' + b.no + ' (' + (ev.tur || 'evrak') + ') eki ' + b.ek, ev.tarih]
+                : [ev.tur || b.tur || 'Evrak', 'evrak ' + b.no, ev.tarih]).filter(Boolean).join(' · ') +
                 (b.alim ? ' — UYAP\'tan alındı ' + b.alim : '') }));
             const ok = b.okunan;
             if (ok && ok.tur === 'tensip') {
@@ -3394,12 +3404,18 @@
     async function bpBelgeGovdesi(govde, s, k) {
         if (!s.pdf) {
             govde.appendChild(e('div', { sinif: 'bp-not', metin: 'Belge hazırlanıyor…' }));
+            // İkili uç (05.12.2026): PDF base64/JSON olmadan gelir, tarayıcı önbelleğe alır (v = alım zamanı; belge
+            // yenilenince adres değişir). Blob tarayıcının tuttuğu ikili veridir (JS dizgisi değil); tek aktarım.
+            const adres = UC + 'evrak_pdf?dosya=' + encodeURIComponent(s.dosya) + '&no=' + encodeURIComponent(s.belge.no) +
+                          (s.belge.ek ? '&ek=' + encodeURIComponent(s.belge.ek) : '') + '&v=' + encodeURIComponent(s.belge.alim || '');
             try {
-                const r = await istek('evrak_belge_pdf?dosya=' + s.dosya + '&no=' + s.belge.no);
-                if (r.pdf) {
-                    const bayt = Uint8Array.from(atob(r.pdf), function(c) { return c.charCodeAt(0); });
-                    s.pdf = { url: URL.createObjectURL(new Blob([bayt], { type: 'application/pdf' })) };
-                } else s.pdf = { neden: r.neden || 'bilinmeyen biçim' };
+                const r = await fetch(adres, { credentials: 'same-origin' });
+                if (r.ok) s.pdf = { url: URL.createObjectURL(await r.blob()) };
+                else {
+                    let neden = 'HTTP ' + r.status;
+                    try { const j = await r.json(); neden = j.neden || j.error || neden; } catch (x) {}
+                    s.pdf = { neden: neden };
+                }
             } catch (x) { s.pdf = { neden: x.message }; }
             if (!govde.isConnected) return;
             govde.textContent = '';
@@ -3425,10 +3441,22 @@
         return kap;
     };
     // ── Ne oldu → Belgeler: dosyanın kayıtlı evrak listesi (UYAP'a gitmez); satıra tıklayınca belge penceresi.
+    // Kendiliğinden tazeleme (05.12.2026, kullanıcı isteği: "sayfa güncellenirken yeni belgeler gelmiyor"): kayıtlı liste
+    // hemen gösterilir; liste DP_LISTE_TAZE_DK dakikadan eskiyse ya da hiç alınmadıysa arka planda UYAP'tan tazelenir
+    // (dosyayı bulma 1 + liste 1 istek, belge indirilmez) ve iş bitince liste kendiliğinden yeniden çizilir (belgeYokla).
+    // Aynı dosya bir sayfa ömründe en fazla bir kez kendiliğinden tazelenir: UYAP hata verirse döngüye girmez.
+    const DP_LISTE_TAZE_DK = 30;
+    const dpKendiligindenTazelenen = new Set();
     async function dpEvraklarAl(id) {
         let v;
         try { v = await istek('evrak_listesi?dosya=' + id); } catch (x) { v = { hata: x.message, evraklar: [] }; }
         if (d.dp && d.dp.id === id) { d.dp.evraklar = v; aktifCiz(); }
+        const eski = !v.hata && (v.yas_dk === null || v.yas_dk === undefined || v.yas_dk >= DP_LISTE_TAZE_DK);
+        if (eski && !dpKendiligindenTazelenen.has(id) && !dosyaIsSuruyor(id) && d.dp && d.dp.id === id) {
+            dpKendiligindenTazelenen.add(id);
+            const lk = belgeDurumu(id, { liste: true });
+            if (BELGE[lk].asama !== 'is') belgeIsBaslat(lk);
+        }
     }
     function dpBelgelerBolumu(ic, k) {
         const v = d.dp.evraklar;
@@ -3446,18 +3474,53 @@
         };
         durum._ciz();
         ic.appendChild(durum);
+        // Bütün belgeleri bu bilgisayara indir (05.12.2026, kullanıcı isteği): büroda kayıtlı olmayan asıl evraklar sırayla
+        // indirilip kaydedilir (evrak_belge.rs tumunu_indir); sonra her belge UYAP'a gitmeden açılır.
+        const tk = belgeDurumu(k.id, { tumu: true }), ts = BELGE[tk];
+        const tum = e('div', { sinif: 'dp-mali-not', 'data-belge': tk });
+        tum._ciz = function() {
+            tum.textContent = '';
+            const l0 = dpBelgeSatirlari(v.evraklar || []), eksik = l0.filter(function(x) { return !x.kayitli; }).length;
+            const calisiyor = ts.asama === 'is' || ls.asama === 'is' || dosyaIsSuruyor(k.id);
+            const yazi = ts.asama === 'is' ? (ts.mesaj || 'Belgeler UYAP\'tan indiriliyor…')
+                : (ts.asama === 'hata' || ts.asama === 'mesaj') && ts.mesaj ? ts.mesaj
+                : l0.length ? (l0.length - eksik) + ' / ' + l0.length + ' belge bu bilgisayarda kayıtlı.' : '';
+            if (yazi) tum.appendChild(e('span', { sinif: 'dp-not', stil: 'margin:0', metin: yazi }));
+            tum.appendChild(e('button', { sinif: 'i-d kucuk' + (eksik ? ' ana' : ''), type: 'button', metin: eksik ? 'Kalan ' + eksik + ' belgeyi indir' : 'Tüm belgeleri indir', disabled: calisiyor,
+                title: calisiyor ? 'Süren bir UYAP işi var' : 'Evrak listesi yeniden alınır; büroda kayıtlı olmayan her belge ve ek UYAP\'tan indirilip bu bilgisayara kaydedilir (belge başına 1 istek).',
+                onclick: function() { belgeIsBaslat(tk); } }));
+        };
+        tum._ciz();
+        ic.appendChild(tum);
         if (v.hata) { ic.appendChild(e('div', { sinif: 'dp-nf-hata', metin: 'Kayıtlı liste okunamadı: ' + v.hata })); return; }
-        const l = v.evraklar || [];
+        const l = dpBelgeSatirlari(v.evraklar || []);
         if (!l.length) { ic.appendChild(e('div', { sinif: 'dp-not', metin: 'Kayıtlı evrak yok.' })); return; }
         ic.appendChild(dpTablo('belgeler', [
             { ad: 'Tarih', m: function(x) { return x.tarih || ''; }, s: function(x) { return x.sira || ''; } },
             { ad: 'Tür', m: function(x) { return x.tur || ''; } },
             { ad: 'Açıklama', m: function(x) { return x.aciklama || ''; } },
             { ad: 'Gönderen', m: function(x) { return x.gonderen || ''; } },
-            { ad: 'Ek', m: function(x) { return x.ek ? String(x.ek) : ''; }, s: function(x) { return x.ek || 0; } },
+            { ad: 'Ek', m: function(x) { return x.ekSira ? '' : x.ek ? String(x.ek) : ''; }, s: function(x) { return x.ekSira ? 0 : x.ek || 0; } },
             { ad: 'Büroda', m: function(x) { return x.kayitli ? 'Kayıtlı' : ''; } }], l,
-            { tikla: function(x) { belgePencereAc(k.id, [{ ad: x.tur || 'Belge', istek: { evrak_no: x.no } }], 0, {}); },
+            { tikla: function(x) {
+                const ist = x.ekSira ? { evrak_no: x.no, ek: x.ekSira } : { evrak_no: x.no };
+                belgePencereAc(k.id, [{ ad: x.ekSira ? (x.ekAd || 'Ek') : (x.tur || 'Belge'), istek: ist }], 0, {});
+              },
               ipucu: 'Belgeyi aç (büroda kayıtlı değilse UYAP\'tan alınır)' }));
+    }
+    // Belge listesinin satırları: her asıl evrakın altında ekleri (05.12.2026, kullanıcı bulgusu: avukatın talebi -ör. takibin
+    // kesinleştirilmesi talebi- UYAP'ta tensip zaptının eki olarak gelir ve listede hiç görünmüyordu). Ek satırı asıl evrakın
+    // tarih ve sırasını taşır: tarihe göre sıralamada evrakının hemen altında kalır.
+    function dpBelgeSatirlari(evraklar) {
+        const l = [];
+        evraklar.forEach(function(x) {
+            l.push(x);
+            (x.ekler || []).forEach(function(ek) {
+                l.push({ no: x.no, ekSira: ek.sira, ekAd: ek.ad || '', tarih: x.tarih, sira: x.sira, gonderen: x.gonderen,
+                    tur: '↳ Ek ' + ek.sira + ': ' + (ek.ad || '(adsız)'), aciklama: (x.tur || 'Evrak') + ' ' + x.no + ' eki', kayitli: !!ek.kayitli });
+            });
+        });
+        return l;
     }
     // "İş ata" kutusu. on: { anahtar (şablon), baslik, konu, taraf_id, taraf_adi, son_tarih, aciklama }.
     function dpIsAta(on) {
@@ -3741,7 +3804,7 @@
         const calisiyor = dosyaIsSuruyor(k.id);
         return e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Kontrol et', disabled: calisiyor,
             title: calisiyor ? 'Bu dosyada süren bir işlem var' : kesinlesme
-                ? 'UYAP\'tan alır: taraflar, tebligatlar (evrak listesi 1 istek + yeni tebligat belgesi başına 1 + PTT sorgusu) ve süresi dolmuş borçlularda kesinleşme durumu. Sorgu hakkı harcamaz.'
+                ? 'UYAP\'tan alır: taraflar, tebligatlar (evrak listesi 1 istek + yeni tebligat belgesi başına 1 + PTT sorgusu) ve UYAP\'ta kesinleşmesi henüz görülmemiş borçluların kesinleşme durumu. Sorgu hakkı harcamaz.'
                 : 'Tebligatları UYAP\'tan alır: evrak listesi 1 istek + yeni tebligat belgesi başına 1 + PTT sorgusu. Haciz adımları da aynı listeden güncellenir. Sorgu hakkı harcamaz.',
             onclick: function() { dosyaGuncelle(k.id, kesinlesme ? { taraf: true, tebligat: true, kesinlesme: true } : { taraf: false, tebligat: true }); } });
     }
@@ -4625,6 +4688,42 @@
         if (dp.isKarti === 'banka') kap.appendChild(dosyaIsKutusu(k.id));
         return kap;
     }
+    // ── Alacaklı olduğu dosyaya haciz (05.12.2026; alacak_haczi_gonder.rs) ──
+    // Dosya penceresi → Sorgu sonuçları → İcra Dosyası: bulunan dosyalar işaretlenir; hepsi tek talepte, tek e-imzayla
+    // (UYAP talep kodu 7, portalın "Haciz Talebine Ekle"si). Bulunan dosyanın UYAP kimliği oturuma bağlı: sorgu bu
+    // program açıkken son 60 dakikada yapılmadıysa sunucu sorguyu yeniler (1 sorgu hakkı; hak yoksa göndermez).
+    function dpAlacakPlani(v, b, son) {
+        const dp = d.dp, k = v.kunye;
+        const anahtar = function(f) { return dpTrKucuk(f.birim).replace(/s+/g, ' ').trim() + '|' + dpTrKucuk(f.dosya_no).replace(/s+/g, '').trim(); };
+        const st = (dp.alacak || (dp.alacak = {}));
+        const p = st[b.bag] || (st[b.bag] = { secim: null });
+        if (!p.secim) { p.secim = {}; son.dosyalar.forEach(function(f) { if (dpTrKucuk(f.durum).indexOf('açık') >= 0 || dpTrKucuk(f.durum).indexOf('acik') >= 0) p.secim[anahtar(f)] = true; }); }
+        const secili = son.dosyalar.filter(function(f) { return p.secim[anahtar(f)]; });
+        const calisiyor = dosyaIsSuruyor(k.id);
+        const mts = /mts|merkezi takip/i.test(String(k.tur || k.dosya_tur || ''));
+        const kap = e('div', { sinif: 'sg-kutu', role: 'group', 'aria-label': 'Alacaklı olduğu dosyalar ve haciz talebi', stil: 'margin:6px 0' });
+        kap.appendChild(e('div', { stil: 'font-weight:600', metin: 'Alacaklı olduğu dosyalar (' + son.dosyalar.length + ') · haciz talebi' }));
+        son.dosyalar.forEach(function(f) {
+            const kutu = e('input', { type: 'checkbox', disabled: calisiyor || mts });
+            kutu.checked = !!p.secim[anahtar(f)];
+            kutu.addEventListener('change', function() { p.secim[anahtar(f)] = kutu.checked; aktifCiz(); });
+            kap.appendChild(e('label', { sinif: 'dp-banka-satir' }, [kutu, e('span', { metin: [f.birim + ' ' + f.dosya_no, f.tur, f.durum, f.acilis ? 'açılış ' + f.acilis : '', f.takip_yolu].filter(Boolean).join(' · ') }),
+                f.dayanak_belge ? dpHap('Dayanak belge gerekir', 'uyari') : null]));
+        });
+        if (mts) { kap.appendChild(e('div', { sinif: 'dp-not', metin: 'MTS dosyasında UYAP bu talebi göstermez.' })); return kap; }
+        kap.appendChild(e('div', { sinif: 'dp-not', metin: 'Seçilen dosyalardaki alacağa haciz: hepsi tek talepte, tek e-imzayla; masraf dosya başına UYAP'+K+'ın o günkü tutarı (e-Barobirlik kartından). Sorgu bu program açıkken son 60 dakikada yapılmadıysa İcra Dosyası sorgusu yenilenir (1 sorgu hakkı; hak yoksa gönderilmez, ücretli sorguya girilmez). Gönderim geri alınamaz; önce "Önizle" ile UYAP'+K+'ın hazırladığı metni görün.' }));
+        const govde = function(onizleme) { return { taraf: false, tebligat: false, alacak_haczi: { bag: b.bag, dosyalar: secili.map(function(f) { return { birim: f.birim, dosya_no: f.dosya_no }; }), onizleme: onizleme } }; };
+        kap.appendChild(e('div', { sinif: 'i-eylem' }, [
+            e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Önizle (göndermeden)', disabled: calisiyor || !secili.length,
+                onclick: async function() { await dosyaGuncelle(k.id, govde(true)); aktifCiz(); } }),
+            e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'E-imzala ve gönder (' + secili.length + ' dosya)', disabled: calisiyor || !secili.length,
+                onclick: async function() {
+                    if (!p.onay) { p.onay = true; aktifCiz(); return; }
+                    p.onay = false; await dosyaGuncelle(k.id, govde(false)); aktifCiz(); } })]));
+        if (p.onay) kap.appendChild(e('div', { sinif: 'dp-nf-hata', role: 'alert', metin: secili.length + ' dosyaya alacak haczi talebi e-imzayla UYAP'+K+'a gönderilecek: ' + secili.map(function(f) { return f.birim + ' ' + f.dosya_no; }).join(', ') + '. Onaylıyorsanız "E-imzala ve gönder"e yeniden basın.' }));
+        if (dp.isKarti === 'alacak') kap.appendChild(dosyaIsKutusu(k.id));
+        return kap;
+    }
     // ── Ne yapılacak → Talep gönder (01.12.2026; talep_gonder.rs) ──
     // Talep türleri UYAP'tan okunur (3–6 istek, pencere açıkken tutulur). Formu basit türler (sunucunun DESTEKLENEN
     // listesi) sepete eklenir; aynı gruptaki talepler tek evrakta, tek e-imzayla gider. Öbürleri UYAP'ın kendi ekranında.
@@ -4923,7 +5022,7 @@
                     e('button', { sinif: 'i-d kucuk i-dp-ac', metin: 'Dosya penceresi', title: 'Dosyanın tam ekran penceresi: Nedir, Ne oldu, Ne yapılacak. UYAP\'a istek atmaz.',
                         onclick: function() { dpAc(k.id); } }),
                     e('button', { sinif: 'i-d kucuk ana i-dosya-guncelle', metin: 'Dosyayı UYAP\'tan al', disabled: dosyaIsSuruyor(k.id),
-                        title: 'Yalnız bu dosya: durumu, takip türü, tarafları ve tebligatları UYAP\'tan alınır, barkodlar PTT\'de sorgulanır. Kesinleşme süresi dolmuş ve mazbatası dönmüş borçlu varsa kesinleşme durumu da alınır; kesinleştirme talebi için ayrıca onayınız istenir. Toplu işlemi beklemez.',
+                        title: 'Yalnız bu dosya: durumu, takip türü, tarafları ve tebligatları UYAP\'tan alınır, barkodlar PTT\'de sorgulanır. UYAP\'ta kesinleşmesi henüz görülmemiş borçluların kesinleşme durumu da alınır; kesinleştirme talebi için ayrıca onayınız istenir. Toplu işlemi beklemez.',
                         onclick: function() { dosyaGuncelle(k.id, { taraf: true, tebligat: true, kesinlesme: true }); } }),
                     e('button', { sinif: 'i-d kucuk i-dosya-teb', metin: 'Yalnız tebligatları al', disabled: dosyaIsSuruyor(k.id),
                         title: 'Yalnız bu dosyanın tebligatları UYAP\'tan alınır: evrak listesi, yeni tebligat belgeleri ve PTT durumu. Taraflar ve kesinleşme durumu alınmaz.',
@@ -5239,7 +5338,8 @@
                         : e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Haciz sekmesi', onclick: function() { d.panelSekme = 'haciz'; aktifCiz(); } })]));
             }
             if (tur === 'sgk') bolum.appendChild(sgkSonucu(son));
-            if (tur === 'icra_dosyasi' && (son.dosyalar || []).length) bolum.appendChild(e('details', {}, [e('summary', { metin: 'Alacaklı olduğu dosyalar (' + son.dosyalar.length + ')' })]
+            if (tur === 'icra_dosyasi' && (son.dosyalar || []).length && yalnizSonuc && d.dp && v.kunye) bolum.appendChild(dpAlacakPlani(v, b, son));
+            else if (tur === 'icra_dosyasi' && (son.dosyalar || []).length) bolum.appendChild(e('details', {}, [e('summary', { metin: 'Alacaklı olduğu dosyalar (' + son.dosyalar.length + ')' })]
                 .concat(son.dosyalar.map(function(f) {
                     return e('div', { sinif: 'alt', metin: [f.birim + ' ' + f.dosya_no, f.tur, f.durum, f.acilis ? 'açılış ' + f.acilis : '', f.takip_yolu,
                         f.dayanak_belge ? 'talepte dayanak belge gerekir' : ''].filter(Boolean).join(' · ') });
@@ -6523,6 +6623,243 @@
         } catch (x) { bildir(x.message, 'hata'); }
         if (d.sekme === 'dosyalar') dlCiz();
     }
+    // ── Dosya ara ve ekle (05.12.2026, kullanıcı isteği: "açılış tarihine, icra dairesine göre dosya listelemesi yapıp
+    // çıkanları büroya eklemek istiyorum; tek seferde tüm listeyi alması çok uzun sürüyor"). Listeleme UYAP'ta
+    // `mod: "ara"` toplu işiyle yapılır (500 dosyada 1 istek) ve hiçbir şey kaydedilmez; seçilen dosyalar sırayla
+    // "Büroya ekle" tek dosya işiyle eklenir (buroya_ekle.js seçenekleri; son seçim ortak). Hariç tutma kuralı
+    // (icra dairesi adı, MTS; `icra_haric`) listede işaretlenir, bu dosyalar kendiliğinden seçilmez.
+    // İcra daireleri: giriş yapmış kullanıcının UYAP hesabından (portalın Dosya Sorgulama ekranındaki liste:
+    // avukat_mahkemeleri_sorgula, avukatın dosyası olan bütün daireler; 05.12.2026 kullanıcı isteği: "başka kullanıcılar
+    // da dosyalarının olduğu daireleri çekebilsin"). Her kullanıcı kendi listesini alır; sayfa açık kaldıkça bellekte durur.
+    let araDaireBellek = null;
+    async function araUyapDaireleri(yenile) {
+        if (araDaireBellek && !yenile) return araDaireBellek;
+        const r = await window.fetch('/avukat_mahkemeleri_sorgula.ajx', { method: 'POST', cache: 'no-store', credentials: 'include',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*' },
+            body: JSON.stringify({ yargiTuru: '2', yargiBirimi: '1101', dosyaKapaliMi: false }) });
+        const j = await r.json().catch(function() { return null; });
+        const l = (Array.isArray(j) ? j : []).filter(function(m) { return m && m.birimId && m.birimAdi; })
+            .map(function(m) { return { birim_id: String(m.birimId), ad: String(m.birimAdi) }; });
+        if (!l.length) throw new Error('UYAP icra dairesi listesini vermedi' + (j && j.message ? ': ' + j.message : ' (oturum kapanmış olabilir)') + '.');
+        l.sort(function(x, y) { return x.ad.localeCompare(y.ad, 'tr'); });
+        araDaireBellek = l;
+        return l;
+    }
+    async function araDaireleriAl(a, yenile) {
+        a.daireYukleniyor = true; a.daireHata = ''; araCiz();
+        try { a.birimler = await araUyapDaireleri(yenile); a.daireKaynak = 'uyap'; }
+        catch (x) { a.daireHata = x.message; if (!a.birimler || a.daireKaynak !== 'uyap') { a.birimler = a.buroBirimleri || []; a.daireKaynak = 'buro'; } }
+        a.daireYukleniyor = false;
+        if (d.dl.ara === a) araCiz();
+    }
+    function araTarihIso(gunOnce) { const t = new Date(Date.now() - gunOnce * 86400000); return t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0') + '-' + String(t.getDate()).padStart(2, '0'); }
+    async function araAc() {
+        if (d.dl.ara) { d.dl.ara = null; dlCiz(); return; }
+        d.dl.onay = null; d.tebPlan = null;
+        const a = d.dl.ara = { birim: '', bas: araTarihIso(30), son: araTarihIso(0), birimler: null, kural: null, kuralAcik: false,
+            isId: null, sonuc: null, hata: '', secim: new Set(), ekleme: null, secenekAcik: false,
+            buroBirimleri: [], daireKaynak: '', daireHata: '', daireYukleniyor: false,
+            taraf: { kurum: false, adi: '', soyadi: '', tckn: '', kurum_adi: '', vergi_no: '', mersis_no: '' } };
+        dlCiz();
+        const daireler = araDaireleriAl(a, false);
+        try {
+            const r = await Promise.all([d.ozet ? Promise.resolve(d.ozet) : istek('ozet'), istek('dosya_haric')]);
+            if (d.dl.ara !== a) return;
+            a.buroBirimleri = (r[0] && r[0].birimler) || [];
+            if (a.daireKaynak === 'buro' || (!a.birimler && !a.daireYukleniyor)) a.birimler = a.buroBirimleri;
+            a.kural = r[1];
+        } catch (x) { a.hata = x.message; }
+        await daireler;
+        araCiz();
+    }
+    function araCiz() {
+        const eski = govde && govde.querySelector('.i-ara');
+        if (!d.dl || !d.dl.ara) { if (eski) eski.remove(); return; }
+        const yeni = araKutusu();
+        if (eski) eski.replaceWith(yeni); else dlCiz();
+    }
+    // Toplu iş bitince (gtYokla) sonuç alınır.
+    function araSonucuAl(t) {
+        const a = d.dl && d.dl.ara;
+        if (!a || !t || t.mod !== 'ara' || t.id !== a.isId || GT_SON.indexOf(t.durum) < 0 || a.sonuc) return;
+        a.sonuc = Array.isArray(t.ara_sonuc) ? t.ara_sonuc : [];
+        if (t.durum !== 'bitti' && !a.sonuc.length) a.hata = t.mesaj || 'Listeleme tamamlanamadı.';
+        a.secim = new Set();
+        a.sonuc.forEach(function(x, i) { if (x.buro == null && !x.haric) a.secim.add(i); });
+    }
+    async function araListele() {
+        const a = d.dl.ara;
+        if (gtSuruyor()) { bildir(SUREN_IS_IPUCU); return; }
+        const tf = a.taraf, tarafVar = tf.kurum ? !!(tf.kurum_adi.trim() || tf.vergi_no.trim() || tf.mersis_no.trim()) : !!(tf.adi.trim() || tf.soyadi.trim() || tf.tckn.trim());
+        if (!a.birim && !a.bas && !a.son && !tarafVar) { bildir('İcra dairesi, açılış tarihi ya da taraf bilgisi girin.', 'hata'); return; }
+        const b = (a.birimler || []).find(function(x) { return x.birim_id === a.birim; });
+        a.sonuc = null; a.hata = ''; a.secim = new Set(); a.ekleme = null; a.secenekAcik = false;
+        try {
+            const t = await gtIstek('', { mod: 'ara', birim_id: a.birim, birim_adi: b ? b.ad : '', acilis_bas: a.bas, acilis_son: a.son, taraf: tarafVar ? tf : null });
+            if (!t || t.mod !== 'ara') { a.hata = 'Süren başka bir toplu işlem var; bitince yeniden listeleyin.'; d.gt = t; d.gtAcik = true; gtYokla(); araCiz(); return; }
+            a.isId = t.id;
+            d.gt = t; d.gtAcik = true;
+            gtYokla();
+        } catch (x) { a.hata = x.message; }
+        araCiz();
+    }
+    async function araKuralKaydet(metin, mts) {
+        const a = d.dl.ara;
+        try {
+            a.kural = await istek('dosya_haric', { daireler: metin.split('\n').map(function(s) { return s.trim(); }).filter(Boolean), mts: mts });
+            a.kuralAcik = false;
+            bildir('Hariç tutma kuralı kaydedildi; bir sonraki listelemede ve toplu dosya listesinde uygulanır.', 'tamam');
+        } catch (x) { bildir(x.message, 'hata'); }
+        araCiz();
+    }
+    // Seçilenler sırayla eklenir; her dosya ayrı tek dosya işi (biri bitmeden öteki başlamaz). "Durdur" süren dosyayı bitirir.
+    async function araEkle(sec) {
+        const a = d.dl.ara;
+        const sira = Array.from(a.secim).sort(function(x, y) { return x - y; }).filter(function(i) { return a.sonuc[i] && a.sonuc[i].buro == null; });
+        if (!sira.length) { bildir('Eklenecek dosya seçilmedi.', 'hata'); return; }
+        const ek = a.ekleme = { sira: sira, durum: {}, mesaj: {}, i: 0, dur: false, bitti: false, captcha: null, isId: null };
+        sira.forEach(function(i) { ek.durum[i] = 'sirada'; });
+        a.secenekAcik = false;
+        araCiz();
+        for (let n = 0; n < sira.length; n++) {
+            if (ek.dur || d.dl.ara !== a) break;
+            const i = sira[n], x = a.sonuc[i];
+            ek.i = n; ek.durum[i] = 'calisiyor'; ek.mesaj[i] = 'Başlıyor…'; araCiz();
+            try {
+                let t = await gtIstek('/dosya', window.__cuBuroyaEkle.istekGovdesi(x, sec));
+                ek.isId = t.id;
+                while (GT_SON.indexOf(t.durum) < 0) {
+                    await new Promise(function(r) { setTimeout(r, 1500); });
+                    t = await gtIstek('/dosya/' + t.id);
+                    const yeniCaptcha = t.captcha && (!ek.captcha || ek.captcha.n !== t.captcha.n);
+                    ek.captcha = t.captcha || null;
+                    if (yeniCaptcha || ek.mesaj[i] !== (t.mesaj || '')) { ek.mesaj[i] = t.mesaj || ''; araCiz(); }
+                }
+                ek.captcha = null;
+                ek.durum[i] = t.durum === 'bitti' ? 'eklendi' : 'hata';
+                ek.mesaj[i] = t.mesaj || '';
+                if (t.dosya) x.buro = t.dosya;
+            } catch (h) { ek.durum[i] = 'hata'; ek.mesaj[i] = h.message; ek.captcha = null; }
+            a.secim.delete(i);
+            araCiz();
+        }
+        ek.bitti = true; ek.isId = null;
+        araCiz();
+        yukle();
+    }
+    function araKutusu() {
+        const a = d.dl.ara;
+        const kutu = e('div', { sinif: 'i-gt i-ara', role: 'region', 'aria-label': 'Dosya ara ve ekle' });
+        const ekleniyor = !!(a.ekleme && !a.ekleme.bitti);
+        const listeleniyor = !!(a.isId && !a.sonuc);
+        kutu.appendChild(e('div', { sinif: 'i-gt-ust' }, [e('b', { metin: 'Dosya ara ve ekle' }), e('div', { sinif: 'i-bosluk' }),
+            e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Kapat', disabled: ekleniyor, onclick: function() { d.dl.ara = null; dlCiz(); } })]));
+        kutu.appendChild(e('div', { sinif: 'i-gt-not', metin: 'UYAP\'taki açık icra dosyalarınız icra dairesine, açılış tarihine ya da tarafa göre listelenir (UYAP\'ın Dosya Sorgulama → Detaylı arama ekranı gibi; 500 dosyada 1 istek). Hiçbir şey kaydedilmez; yalnız seçtikleriniz büroya eklenir.' }));
+        if (a.hata) kutu.appendChild(e('div', { sinif: 'dp-nf-hata', role: 'alert', metin: a.hata }));
+        // Kapsam
+        const daire = e('select', { 'aria-label': 'İcra dairesi', disabled: listeleniyor || ekleniyor, onchange: function(ev) { a.birim = ev.target.value; } },
+            [e('option', { value: '', metin: 'Bütün icra daireleri' })].concat((a.birimler || []).map(function(b) {
+                return e('option', { value: b.birim_id, metin: b.ad, selected: b.birim_id === a.birim });
+            })));
+        const tarih = function(k, ad) {
+            return e('input', { type: 'date', value: a[k], title: ad, 'aria-label': ad, disabled: listeleniyor || ekleniyor,
+                onchange: function(ev) { if (tarihTamMi(ev.target.value)) a[k] = ev.target.value; } });
+        };
+        kutu.appendChild(e('div', { sinif: 'i-eylem', stil: 'flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-start' }, [
+            daire, e('span', { metin: 'Açılış:' }), tarih('bas', 'Açılış tarihi: başlangıç'), '–', tarih('son', 'Açılış tarihi: bitiş'),
+            e('button', { sinif: 'i-d ana', type: 'button', metin: listeleniyor ? 'Listeleniyor…' : 'Listele', disabled: listeleniyor || ekleniyor || gtSuruyor(),
+                title: gtSuruyor() && !listeleniyor ? SUREN_IS_IPUCU : 'UYAP\'ta listeler; kaydetmez', onclick: araListele })]));
+        // Taraf
+        const tf = a.taraf, kapali = listeleniyor || ekleniyor;
+        const alan = function(k, ad, ek) {
+            return e('input', Object.assign({ type: 'text', value: tf[k], placeholder: ad, 'aria-label': ad, title: ad, disabled: kapali, stil: 'width:150px',
+                oninput: function(ev) { tf[k] = ev.target.value; } }, ek || {}));
+        };
+        const turSec = e('select', { 'aria-label': 'Taraf türü', disabled: kapali, onchange: function(ev) { tf.kurum = ev.target.value === 'kurum'; araCiz(); } }, [
+            e('option', { value: 'kisi', metin: 'Gerçek kişi', selected: !tf.kurum }), e('option', { value: 'kurum', metin: 'Kurum / şirket', selected: tf.kurum })]);
+        kutu.appendChild(e('div', { sinif: 'i-eylem', stil: 'flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-start' }, [e('span', { metin: 'Taraf (isteğe bağlı):' }), turSec].concat(tf.kurum
+            ? [alan('kurum_adi', 'Kurum adı', { stil: 'width:220px' }), alan('vergi_no', 'Vergi no (10 hane)', { inputmode: 'numeric', maxlength: 10 }), alan('mersis_no', 'MERSİS no (16 hane)', { inputmode: 'numeric', maxlength: 16 })]
+            : [alan('adi', 'Ad'), alan('soyadi', 'Soyad'), alan('tckn', 'TC kimlik no (11 hane)', { inputmode: 'numeric', maxlength: 11 })])));
+        const kaynak = a.daireYukleniyor ? 'İcra daireleri UYAP hesabınızdan alınıyor…'
+            : a.daireKaynak === 'uyap' ? 'İcra dairesi listesi UYAP hesabınızdan: dosyanızın olduğu ' + sayi((a.birimler || []).length) + ' daire (büroda olmasa da).'
+            : 'İcra dairesi listesi UYAP'+BS+Q+'tan alınamadı' + (a.daireHata ? ' (' + a.daireHata + ')' : '') + '; şimdilik yalnız büroda dosyası olan daireler gösteriliyor.';
+        kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [e('span', { metin: kaynak + ' Daire, tarih ve tarafı birlikte de kullanabilirsiniz; hiçbirini seçmezseniz listelenmez ("Bütün icra daireleri" için tarih ya da taraf girin).' }),
+            e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Daireleri yenile', disabled: a.daireYukleniyor || kapali, title: 'UYAP'+BS+Q+'tan yeniden al (1 istek)', onclick: function() { araDaireleriAl(a, true); } })]));
+        // Hariç tutma kuralı
+        const k = a.kural;
+        if (k) {
+            const ozet = (k.daireler.length ? 'adında "' + k.daireler.join('", "') + '" geçen icra daireleri' : '') + (k.mts ? (k.daireler.length ? ' ve ' : '') + 'MTS dosyaları' : '');
+            kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [
+                e('span', { metin: 'Büroya alınmayacaklar: ' + (ozet || 'kural yok') + '.' }),
+                e('button', { sinif: 'i-d kucuk', type: 'button', metin: a.kuralAcik ? 'Vazgeç' : 'Kuralları düzenle', disabled: ekleniyor, onclick: function() { a.kuralAcik = !a.kuralAcik; araCiz(); } })]));
+            if (a.kuralAcik) {
+                const alan = e('textarea', { rows: '4', stil: 'width:100%;max-width:520px', 'aria-label': 'Hariç tutulacak icra dairesi ifadeleri, her satıra bir tane' });
+                alan.value = k.daireler.join('\n');
+                const mts = e('input', { type: 'checkbox' }); mts.checked = !!k.mts;
+                kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'color:var(--i-yazi)' }, [
+                    e('div', { metin: 'İcra dairesinin adında geçen ifade (her satıra bir tane; büyük / küçük harf ve Türkçe harf farkı gözetilmez):' }), alan,
+                    e('label', { stil: 'display:flex;gap:6px;align-items:center;margin-top:4px' }, [mts, e('span', { metin: 'MTS (Merkezi Takip Sistemi) dosyalarını alma' })]),
+                    e('div', { metin: 'Kural yalnız yeni eklemeyi engeller; büroda kayıtlı dosyalara dokunulmaz. Toplu "Yeni ve kapanan dosyalar" taramasında kurala uyan yeni dosya yazılmaz.' }),
+                    e('div', { sinif: 'i-eylem' }, [e('button', { sinif: 'i-d ana kucuk', type: 'button', metin: 'Kuralı kaydet', onclick: function() { araKuralKaydet(alan.value, mts.checked); } })])]));
+            }
+        }
+        if (listeleniyor) { kutu.appendChild(e('div', { sinif: 'i-gt-not', metin: 'UYAP\'ta listeleniyor; ilerleme aşağıdaki toplu işlem kutusunda.' })); return kutu; }
+        if (!a.sonuc) return kutu;
+        // Sonuç tablosu
+        const l = a.sonuc, ek = a.ekleme;
+        const yeniler = l.filter(function(x) { return x.buro == null; }).length, haric = l.filter(function(x) { return x.haric; }).length;
+        kutu.appendChild(e('div', { stil: 'font-weight:600;margin:8px 0 4px', metin: sayi(l.length) + ' dosya bulundu: ' + sayi(l.length - yeniler) + ' büroda kayıtlı, ' + sayi(yeniler) + ' yeni'
+            + (haric ? ' (' + sayi(haric) + ' tanesi hariç tutma kuralına uyuyor)' : '') + '.' }));
+        if (!l.length) return kutu;
+        const tumu = e('input', { type: 'checkbox', 'aria-label': 'Büroda olmayanların tümünü seç', disabled: ekleniyor });
+        const secilebilir = l.map(function(x, i) { return i; }).filter(function(i) { return l[i].buro == null; });
+        tumu.checked = secilebilir.length > 0 && secilebilir.every(function(i) { return a.secim.has(i); });
+        tumu.addEventListener('change', function() { secilebilir.forEach(function(i) { if (tumu.checked) a.secim.add(i); else a.secim.delete(i); }); araCiz(); });
+        const DURUM = { sirada: 'Sırada', calisiyor: 'Ekleniyor…', eklendi: '✔ Eklendi', hata: '✖ Eklenemedi' };
+        const satirlar = l.map(function(x, i) {
+            const kutucuk = e('input', { type: 'checkbox', 'aria-label': x.birimAdi + ' ' + x.dosyaNo, disabled: ekleniyor || x.buro != null });
+            kutucuk.checked = a.secim.has(i);
+            kutucuk.addEventListener('change', function() { if (kutucuk.checked) a.secim.add(i); else a.secim.delete(i); araCiz(); });
+            const ed = ek && ek.durum[i];
+            const durum = ed ? DURUM[ed] + (ed === 'calisiyor' || ed === 'hata' ? (ek.mesaj[i] ? ': ' + ek.mesaj[i] : '') : '')
+                : x.buro != null ? 'Büroda kayıtlı' : x.haric ? 'Hariç: ' + x.haric : 'Yeni';
+            const ac = x.buro != null && window.__cuDosyaPenceresi
+                ? e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Aç', title: 'Büro penceresini aç', onclick: function() { window.__cuDosyaPenceresi(x.buro); } }) : null;
+            return e('tr', {}, [e('td', {}, [kutucuk]), e('td', { metin: x.birimAdi }), e('td', { metin: x.dosyaNo }), e('td', { metin: x.dosyaTur || '' }),
+                e('td', { metin: x.acilis || '' }), e('td', { stil: x.haric && !ed && x.buro == null ? 'opacity:.7' : '' }, [durum, ac ? ' ' : null, ac])]);
+        });
+        kutu.appendChild(e('div', { stil: 'max-height:340px;overflow:auto;border:1px solid var(--i-cizgi,#ddd);border-radius:6px' }, [
+            e('table', { sinif: 'dp-tablo' }, [e('thead', {}, [e('tr', {}, [e('th', {}, [tumu]), e('th', { metin: 'İcra dairesi' }), e('th', { metin: 'Dosya no' }),
+                e('th', { metin: 'Tür' }), e('th', { metin: 'Açılış' }), e('th', { metin: 'Durum' })])]), e('tbody', {}, satirlar)])]));
+        // Ekleme
+        if (ekleniyor) {
+            kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'color:var(--i-yazi);margin-top:6px', role: 'status',
+                metin: 'Ekleniyor: ' + (ek.i + 1) + ' / ' + ek.sira.length + ' dosya' + (ek.dur ? ' — süren dosya bitince durulacak.' : '. Sayfadan ayrılırsanız kalanlar eklenmez.') }));
+            if (ek.captcha && ek.isId && typeof gtCaptchaCiz === 'function') { const ck = e('div', { sinif: 'i-gt-not' }); kutu.appendChild(ck); gtCaptchaCiz(ck, { id: ek.isId, captcha: ek.captcha }, '/dosya', function() {}); }
+            kutu.appendChild(e('div', { sinif: 'i-eylem' }, [e('button', { sinif: 'i-d', type: 'button', metin: 'Durdur', disabled: ek.dur, onclick: function() { ek.dur = true; araCiz(); } })]));
+            return kutu;
+        }
+        if (ek && ek.bitti) {
+            const say = function(s) { return ek.sira.filter(function(i) { return ek.durum[i] === s; }).length; };
+            kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'color:var(--i-yazi);margin-top:6px', metin: 'Bitti: ' + say('eklendi') + ' dosya eklendi' + (say('hata') ? ', ' + say('hata') + ' dosya eklenemedi' : '') + (say('sirada') ? ', ' + say('sirada') + ' dosyaya geçilmedi' : '') + '.' }));
+        }
+        const secili = Array.from(a.secim).filter(function(i) { return l[i] && l[i].buro == null; }).length;
+        if (!a.secenekAcik) {
+            kutu.appendChild(e('div', { sinif: 'i-eylem' }, [e('button', { sinif: 'i-d ana', type: 'button', metin: 'Seçilen ' + secili + ' dosyayı büroya ekle…', disabled: !secili || !window.__cuBuroyaEkle,
+                onclick: function() { a.secenekAcik = true; araCiz(); } })]));
+            return kutu;
+        }
+        const sk = e('div', { stil: 'margin-top:8px' });
+        kutu.appendChild(e('div', { stil: 'font-weight:600;margin-top:8px', metin: 'Her dosya için UYAP\'tan alınacaklar' }));
+        kutu.appendChild(sk);
+        const kutular = window.__cuBuroyaEkle.secimKutulari(sk);
+        kutu.appendChild(e('div', { sinif: 'i-gt-not', metin: 'Dosyalar tek tek eklenir; her dosya seçilen bilgiler kadar istek ister (belgeler seçiliyse belge sayısı kadar). Çok dosyada uzun sürer.' }));
+        if (mesaiMi()) kutu.appendChild(e('div', { sinif: 'i-gt-uyari', role: 'note', metin: MESAI_UYARISI }));
+        kutu.appendChild(e('div', { sinif: 'i-eylem' }, [
+            e('button', { sinif: 'i-d ana', type: 'button', metin: 'Başlat (' + secili + ' dosya)', onclick: function() { araEkle(kutular.oku()); } }),
+            e('button', { sinif: 'i-d', type: 'button', metin: 'Vazgeç', onclick: function() { a.secenekAcik = false; araCiz(); } })]));
+        return kutu;
+    }
     // Dosya listesinin en son alındığı zaman: (metin, kaç saat önce | null).
     function listeZamaniBilgisi(z) {
         if (!z || !z.zaman) return { metin: 'Açık dosyalarınız UYAP\'tan henüz hiç alınmadı.', saat: null };
@@ -6640,6 +6977,9 @@
             e('div', { sinif: 'i-bosluk' }), mAracDugmesi(ana),
             e('div', { sinif: 'i-is-grubu m-ek', role: 'group', 'aria-label': 'UYAP\'tan al' }, [
                 e('span', { sinif: 'i-is-etiket', metin: 'UYAP\'tan al:' }),
+                e('button', { sinif: 'i-d m-ek', type: 'button', metin: 'Dosya ara ve ekle…', 'aria-pressed': d.dl.ara ? 'true' : null,
+                    title: 'İcra dairesine ve açılış tarihine göre UYAP\'ta listeler (kaydetmeden); seçtiklerinizi büroya ekler. Hariç tutma kuralı (banka alacakları, MTS…) buradan düzenlenir.',
+                    onclick: araAc }),
                 dugme('liste', 'Bütün açık icra dosyalarınız UYAP\'tan listelenir: yeni açılanlar eklenir, kapananlar işaretlenir. Süzgeç uygulanmaz (500 dosyada 1 istek).'),
                 dugme('taraf', kapsamSoz(true) + ' dosyalardan tarafı, borçlu kimliği (TCKN / vergi no) ya da vekili eksik olanların alacaklı, borçlu ve vekil bilgileri alınır (dosya başına 1–2 istek). Bilgisi tam olan dosyaya istek gitmez.'),
                 dugme('takip', kapsamSoz(true) + ' dosyalardan takip türü, yolu ve şekli henüz alınmamış olanlar (dosya başına 1 istek; bir kez alınır). Kesinleşme süresi buna göre seçilir.'),
@@ -6654,6 +6994,7 @@
                     onclick: hacizPlanAc })
             ])
         ]));
+        if (d.dl.ara) ana.appendChild(araKutusu());
         if (d.dl.onay) ana.appendChild(dlOnayKutusu(d.dl.onay));
         if (planAcik) ana.appendChild(tebPlanKutusu(d.tebPlan));
         if (gtGorunsun()) ana.appendChild(gtPaneli());
@@ -6661,7 +7002,7 @@
         // Durum ve tarih aralıkları
         const tarih = function(k, ad) {
             const t = e('input', { type: 'date', value: f[k], title: ad, 'aria-label': ad });
-            t.addEventListener('change', function() { f[k] = t.value; yenile(); });
+            t.addEventListener('change', function() { if (!tarihTamMi(t.value)) return; f[k] = t.value; yenile(); });
             return t;
         };
         const alan = function(ad, cocuklar) { return e('div', { sinif: 'i-dl-alan' }, [e('span', { metin: ad })].concat(cocuklar)); };
@@ -7006,7 +7347,7 @@
         // Açılış tarihi, Süzgeçler penceresi
         const tarih = function(k, ad) {
             const t = e('input', { type: 'date', value: f[k], title: ad, 'aria-label': ad });
-            t.addEventListener('change', function() { f[k] = t.value; f.sayfa = 1; yukle(); });
+            t.addEventListener('change', function() { if (!tarihTamMi(t.value)) return; f[k] = t.value; f.sayfa = 1; yukle(); });
             return t;
         };
         const sira = dlSiraEsitle();
@@ -7518,7 +7859,7 @@
         const st = D(), f = st.filtre;
         const tarih = function(k, ad) {
             const t = e('input', { type: 'date', value: f[k], title: ad, 'aria-label': ad });
-            t.addEventListener('change', function() { f[k] = t.value; f.sayfa = 1; yukle(); });
+            t.addEventListener('change', function() { if (!tarihTamMi(t.value)) return; f[k] = t.value; f.sayfa = 1; yukle(); });
             return t;
         };
         const sira = dlSiraEsitle();
@@ -8273,7 +8614,7 @@
         const aralik = function(k, ad) {
             const kutu = function(uc, b) {
                 const t = e('input', { type: 'date', value: f[k + uc], title: ad + ': ' + b, 'aria-label': ad + ': ' + b });
-                t.addEventListener('change', function() { f[k + uc] = t.value; yenile(); });
+                t.addEventListener('change', function() { if (!tarihTamMi(t.value)) return; f[k + uc] = t.value; yenile(); });
                 return t;
             };
             return e('label', { sinif: 'i-onay', title: ad + ' aralığı (iki gün dahil)' }, [ad, kutu('_bas', 'başlangıç'), '–', kutu('_son', 'bitiş')]);

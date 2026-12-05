@@ -101,7 +101,27 @@ pub fn kok_dogrula(der: &[u8]) -> Result<(), String> {
     if !has_nc {
         return Err("Sertifikada kritik NameConstraints uzantısı yok.".to_string());
     }
+    // GÜVENLİK (05.12.2026 inceleme): uzantının VARLIĞI yetmez, İÇERİĞİ denetlenir. Eskiden yalnız "dışlanan" alt ağaç
+    // taşıyan ya da geniş izin veren bir CA da geçiyordu; makinenin kök deposuna her adı imzalayabilen bir CA girebilirdi.
+    // Ofisin ürettiği CA (sira_kapisi.rs build_name_constraints_der): tek izinli ad UYAP_HOST, dışlanan yok.
+    let nc = cert
+        .name_constraints()
+        .map_err(|e| format!("NameConstraints okunamadı: {:?}", e))?
+        .ok_or_else(|| "NameConstraints okunamadı.".to_string())?;
+    let izinli = nc.value.permitted_subtrees.as_deref().unwrap_or(&[]);
+    let yalniz_uyap = izinli.len() == 1
+        && matches!(&izinli[0].base, GeneralName::DNSName(ad) if ad.eq_ignore_ascii_case(UYAP_HOST));
+    if !yalniz_uyap || nc.value.excluded_subtrees.as_ref().is_some_and(|x| !x.is_empty()) {
+        return Err(format!("Sertifika yalnız {UYAP_HOST} adıyla sınırlı değil; reddedildi."));
+    }
     Ok(())
+}
+
+/// Bot tarafı doğrulama kodu (05.12.2026): ofisin yanıtındaki koda GÜVENİLMEZ; kod, alınan sertifikadan ve botun
+/// ofise göründüğü adresten (bağlantının yerel adresi) burada yeniden hesaplanır. Araya giren biri sertifikayı
+/// değiştirirse ekrandaki iki kod tutmaz. Ofis aynı kodu `dogrulama_kodu(der, peer_ip)` ile üretir.
+pub fn bot_dogrulama_kodu(der: &[u8], yerel_ip: &str) -> String {
+    dogrulama_kodu(der, yerel_ip.as_bytes())
 }
 
 pub fn hosts_yolu() -> PathBuf {
@@ -781,10 +801,17 @@ impl EslestirmeIstemcisi {
                 "Eşleştirme ofis tarafından reddedildi.".to_string(),
             ));
         }
-        let kod = resp
+        // Yanıttaki "kod" ekrana BASILMAZ (araya giren biri onu ofisin gerçek koduyla doldurabilir); aşağıda sertifikadan
+        // yeniden hesaplanır. Yalnız ayrışırsa (ör. arada adres çeviren bir aygıt) kullanıcıya açıkça söylenir.
+        let ofisin_kodu = resp
             .get("kod")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .to_string();
+        let yerel_ip = stream
+            .local_addr()
+            .map_err(|e| EslestirmeHatasi::Mesaj(format!("Yerel adres okunamadı: {}", e)))?
+            .ip()
             .to_string();
         let b64 = resp
             .get("kok_b64")
@@ -794,6 +821,14 @@ impl EslestirmeIstemcisi {
             .decode(b64.as_bytes())
             .map_err(|e| EslestirmeHatasi::Mesaj(format!("Sertifika çözümleme hatası: {}", e)))?;
         kok_dogrula(&der).map_err(EslestirmeHatasi::Mesaj)?;
+        let kod = bot_dogrulama_kodu(&der, &yerel_ip);
+        if kod != ofisin_kodu {
+            return Err(EslestirmeHatasi::Mesaj(
+                "Doğrulama kodu bu bilgisayarda hesaplanan kodla uyuşmuyor; eşleştirme durduruldu. Ofis ile bu bilgisayar \
+                 arasında adres çeviren bir aygıt ya da araya giren biri olabilir."
+                    .to_string(),
+            ));
+        }
         self.cer = Some(der);
         self.stream = Some(stream);
         Ok(kod)
@@ -809,5 +844,45 @@ impl EslestirmeIstemcisi {
 
     pub fn kapat(&mut self) {
         self.stream.take();
+    }
+}
+
+#[cfg(test)]
+mod testler {
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, CustomExtension, IsCa, KeyPair};
+
+    fn ca(nc: Option<Vec<u8>>) -> Vec<u8> {
+        let mut p = CertificateParams::default();
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        if let Some(der) = nc {
+            let mut e = CustomExtension::from_oid_content(&[2, 5, 29, 30], der);
+            e.set_criticality(true);
+            p.custom_extensions = vec![e];
+        }
+        p.self_signed(&KeyPair::generate().unwrap()).unwrap().der().to_vec()
+    }
+
+    #[test]
+    fn ofisin_kok_sertifikasi_kabul_edilir() {
+        let der = ca(Some(crate::sira_kapisi::build_name_constraints_der(UYAP_HOST)));
+        assert_eq!(kok_dogrula(&der), Ok(()));
+    }
+
+    #[test]
+    fn baska_ada_izin_veren_ya_da_kisitsiz_ca_reddedilir() {
+        assert!(kok_dogrula(&ca(Some(crate::sira_kapisi::build_name_constraints_der("google.com")))).is_err());
+        assert!(kok_dogrula(&ca(Some(crate::sira_kapisi::build_name_constraints_der("uyap.gov.tr")))).is_err());
+        assert!(kok_dogrula(&ca(None)).is_err());
+        // Yalnız "dışlanan" alt ağaç: SEQUENCE { [1] { SEQUENCE { [2] "x.com" } } } — eski denetim bunu da geçiriyordu.
+        let dislanan = vec![0x30, 0x0B, 0xA1, 0x09, 0x30, 0x07, 0x82, 0x05, b'x', b'.', b'c', b'o', b'm'];
+        assert!(kok_dogrula(&ca(Some(dislanan))).is_err());
+    }
+
+    #[test]
+    fn bot_kodu_ofis_koduyla_ayni_yontem() {
+        let der = ca(Some(crate::sira_kapisi::build_name_constraints_der(UYAP_HOST)));
+        assert_eq!(bot_dogrulama_kodu(&der, "192.168.1.20"), dogrulama_kodu(&der, b"192.168.1.20"));
+        assert_ne!(bot_dogrulama_kodu(&der, "192.168.1.20"), bot_dogrulama_kodu(&der, "192.168.1.21"));
     }
 }

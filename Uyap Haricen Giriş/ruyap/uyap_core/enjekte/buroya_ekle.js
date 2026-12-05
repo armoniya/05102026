@@ -1,0 +1,343 @@
+// ═══════════════════════════════════════════════════════════════════════════════════════
+// ÇOKLU UYAP — UYAP DOSYA KARTINDAN BÜROYA EKLE / BÜRO PENCERESİ (05.12.2026)
+// ═══════════════════════════════════════════════════════════════════════════════════════
+// Kullanıcı isteği: "Bir dosyaya girdiğimde o dosya veritabanına işli değilse veritabanına işleyecek bir buton olsun;
+// çekilecek verileri kullanıcıya soralım." UYAP kartının başlığına tek düğme:
+//   - Dosya büro veritabanında varsa "Büro penceresi": kart görev çubuğuna küçülür, aynı dosya büronun dosya
+//     penceresinde açılır (icra.js, __cuDosyaPenceresi).
+//   - Yoksa "Büroya ekle": hangi verilerin UYAP'tan çekileceği sorulur. Künye kartın kendi verisinden yazılır (istek
+//     yok); seçilen parçalar tek dosya işiyle çekilir (POST /__uyap_agent__/icra_guncelle/dosya {ekle, kart, …};
+//     icra_guncelle.rs karttan_kunye + tek_dosya). İş bitince düğme "Büro penceresi" olur.
+// Şimdilik yalnız icra dairesi dosyaları (tek dosya işi icra dosyası ister); öbür kartlarda düğme çıkmaz.
+// Durum her dosya için sayfa ömründe bir kez sorulur (kart_dosya: yalnız birim no + dosya no gider).
+(function() {
+    'use strict';
+    if (window.__cuBuroyaEkle) return;
+    window.__cuBuroyaEkle = true;
+
+    const VERI = '/__cu__/veri/is/';
+    const GT = '/__uyap_agent__/icra_guncelle/dosya';
+    const SON = ['bitti', 'hata', 'iptal'];
+    const durum = {};          // anahtar → { dosya: id|null, sorgu: Promise|null, is: {id, t}|null }
+
+    function bildir(m, tur) { if (window.__uyapBildirim) window.__uyapBildirim(m, tur); }
+    function b64url(m) {
+        const b = new TextEncoder().encode(String(m || ''));
+        let s = '';
+        b.forEach(function(x) { s += String.fromCharCode(x); });
+        return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    function icraDairesiMi(v) {
+        const ad = String(v.birimAdi || '').replace(/İ/g, 'i').replace(/I/g, 'i').toLowerCase();
+        return ad.indexOf('icra') >= 0 && ad.indexOf('mahkeme') < 0;
+    }
+    function anahtar(v) { return String(v.birimId) + '|' + String(v.dosyaNo); }
+    function kartAlanlari(v) {
+        const a = window.__uyapKartAlanlari ? window.__uyapKartAlanlari(v) : v;
+        const k = {};
+        ['dosyaId', 'dosyaNo', 'birimId', 'birimAdi', 'dosyaTurKod', 'dosyaTurKodAciklama', 'dosyaTur', 'dosyaDurum', 'dosyaDurumKod',
+         'birimTuru1', 'birimTuru2', 'birimTuru3'].forEach(function(x) { if (a[x] != null) k[x] = a[x]; });
+        if (!k.dosyaTurKodAciklama && v.dosyaTur) k.dosyaTurKodAciklama = v.dosyaTur;
+        return k;
+    }
+
+    async function veriYanit(r) {
+        let j = null;
+        try { j = await r.json(); } catch (x) {}
+        if (!j) throw new Error('Ofis bilgisayarından beklenmeyen yanıt (' + r.status + ').');
+        if (j.error || j.ok === false) throw new Error(j.error || j.hata || 'İşlem yapılamadı.');
+        return j.veri !== undefined ? j.veri : j;
+    }
+    function buroDosyasi(v, tazele) {
+        const a = anahtar(v);
+        const s = durum[a] || (durum[a] = { dosya: undefined, sorgu: null, is: null });
+        if (tazele) { s.dosya = undefined; s.sorgu = null; }
+        if (s.dosya !== undefined) return Promise.resolve(s.dosya);
+        if (!s.sorgu) {
+            const kart64 = b64url(JSON.stringify({ birimId: String(v.birimId), dosyaNo: String(v.dosyaNo) }));
+            s.sorgu = fetch(VERI + 'kart_dosya?kart64=' + kart64, { credentials: 'include', cache: 'no-store' })
+                .then(veriYanit)
+                .then(function(j) { s.dosya = j && j.dosya_id ? Number(j.dosya_id) : null; return s.dosya; })
+                .catch(function() { s.sorgu = null; return undefined; });
+        }
+        return s.sorgu;
+    }
+
+    // ── Kart başlığındaki düğme ──
+    function dugmeYaz(b, ikon, metin, ipucu) {
+        const m = b.querySelector('[data-metin]');
+        if (m && m.textContent === metin && b.title === ipucu) return;
+        b.innerHTML = '<div class="dx-button-content"><span class="dx-icon fe ' + ikon + '"></span> <span data-metin>' + metin + '</span></div>';
+        b.title = ipucu;
+    }
+    // İki düğme (kullanıcı bulgusu 05.12.2026: dosya büroda yokken "Büro penceresi" hiç görünmüyordu):
+    //   [Büro penceresi]  her zaman; dosya büroda yoksa önce ekleme penceresi açılır, iş bitince büro penceresi açılır.
+    //   [Büroya ekle]     dosya büroda yoksa; varsa [Büroda güncelle] (aynı pencere, künye ve seçilen parçalar yeniden).
+    function isSuruyor(s) { return !!(s && s.is && SON.indexOf(s.is.t && s.is.t.durum) < 0); }
+    function dugmeGuncelle(b, v) {
+        const s = durum[anahtar(v)];
+        const ac = b.hasAttribute('data-cu-buro-ac');
+        if (isSuruyor(s)) {
+            if (ac) dugmeYaz(b, 'icon-folder', 'Büro penceresi', 'Dosya büroya ekleniyor; bitince açabilirsiniz');
+            else dugmeYaz(b, 'icon-loader', 'Büroya ekleniyor…', (s.is.t && s.is.t.mesaj) || 'UYAP\'tan alınıyor');
+            b.setAttribute('data-durum', 'is');
+            return;
+        }
+        if (!s || s.dosya === undefined) {
+            if (ac) dugmeYaz(b, 'icon-folder', 'Büro penceresi', 'Dosyanın büro veritabanında olup olmadığına bakılıyor');
+            else dugmeYaz(b, 'icon-database', 'Büro…', 'Dosyanın büro veritabanında olup olmadığına bakılıyor');
+            b.setAttribute('data-durum', 'bilinmiyor');
+            return;
+        }
+        if (ac) dugmeYaz(b, 'icon-folder', 'Büro penceresi', s.dosya ? 'Bu dosyayı büronun dosya penceresinde aç (kart görev çubuğuna küçülür)'
+            : 'Dosya büroda yok: önce hangi verilerin alınacağını seçip ekleyin; bitince büro penceresi açılır');
+        else if (s.dosya) dugmeYaz(b, 'icon-refresh-cw', 'Büroda güncelle', 'Dosyanın büro kaydını UYAP\'tan yeniden al (seçtiğiniz parçalar)');
+        else dugmeYaz(b, 'icon-plus-circle', 'Büroya ekle', 'Dosya büro veritabanında yok: hangi verilerin UYAP\'tan alınacağını seçip ekleyin');
+        b.setAttribute('data-durum', s.dosya ? 'var' : 'yok');
+    }
+    function tikla(b) {
+        const kart = b.closest('.dosya-sorgula-popup');
+        const v = kart && window.__uyapKartVerisi && window.__uyapKartVerisi(kart);
+        if (!v || !v.birimId || !v.dosyaNo) { bildir('Bu kartın dosya bilgisi okunamadı; kartı kapatıp yeniden açın.'); return; }
+        const s = durum[anahtar(v)];
+        const d = b.getAttribute('data-durum');
+        const ac = b.hasAttribute('data-cu-buro-ac');
+        if (d === 'is') { bildir((s && s.is && s.is.t && s.is.t.mesaj) || 'Dosya büroya ekleniyor…'); return; }
+        if (d === 'bilinmiyor') { buroDosyasi(v, true).then(function() { tara(); }); return; }
+        if (ac && d === 'var' && s && s.dosya) {
+            if (!window.__cuDosyaPenceresi) { bildir('Büro dosya penceresi bu sayfada açılamıyor.'); return; }
+            if (window.__cuGorunurKartiKucult) window.__cuGorunurKartiKucult();
+            window.__cuDosyaPenceresi(s.dosya);
+            return;
+        }
+        secimPenceresi(v, { ac: ac, guncelle: d === 'var' });
+    }
+    function dugmeKur(baslik, ozellik) {
+        let b = baslik.querySelector('[' + ozellik + ']');
+        if (b) return b;
+        const dayanak = window.__uyapBaslikDayanagi(baslik);
+        const yer = dayanak ? dayanak.parentElement : null;
+        if (!yer) return null;
+        b = document.createElement('div');
+        b.setAttribute(ozellik, '1');
+        b.setAttribute('role', 'button');
+        b.setAttribute('tabindex', '0');
+        b.className = 'dx-widget dx-button dx-button-mode-outlined dx-button-normal dx-button-has-text dx-button-has-icon adalet-button';
+        b.style.marginRight = '6px';
+        b.addEventListener('click', function(ev) { ev.stopPropagation(); tikla(b); });
+        b.addEventListener('keydown', function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); tikla(b); } });
+        yer.insertBefore(b, dayanak);
+        return b;
+    }
+    function tara() {
+        if (!window.__uyapKartVerisi || !window.__uyapBaslikDayanagi) return;
+        document.querySelectorAll('.dosya-sorgula-popup .dx-popup-title').forEach(function(baslik) {
+            const kart = baslik.closest('.dosya-sorgula-popup');
+            const v = window.__uyapKartVerisi(kart);
+            if (!v || !v.birimId || !v.dosyaNo || !icraDairesiMi(v)) return;
+            const ekle = dugmeKur(baslik, 'data-cu-buro');
+            const ac = dugmeKur(baslik, 'data-cu-buro-ac');
+            if (!ekle || !ac) return;
+            if (ac.nextElementSibling !== ekle) ekle.parentElement.insertBefore(ac, ekle);   // sıra: [Büro penceresi] [Büroya ekle]
+            // Kart başka dosyaya geçtiyse (UYAP aynı kartı yeniden kullanır) düğmeler o dosyanın durumunu gösterir.
+            const a = anahtar(v);
+            if (ekle.getAttribute('data-anahtar') !== a) {
+                ekle.setAttribute('data-anahtar', a);
+                buroDosyasi(v).then(function() { dugmeGuncelle(ekle, v); dugmeGuncelle(ac, v); });
+            }
+            dugmeGuncelle(ekle, v);
+            dugmeGuncelle(ac, v);
+        });
+    }
+
+    // ── Seçim penceresi ──
+    const SECENEKLER = [
+        { ad: 'taraf', etiket: 'Taraf bilgileri ve borçlu listesi', alt: 'Alacaklı, borçlu, vekiller; adresler ve kimlik bilgileri', acik: true },
+        { ad: 'tebligat', etiket: 'Tebligatlar', alt: 'Evrak listesindeki tebligat belgeleri ve durumları', acik: true },
+        { ad: 'ptt', etiket: 'PTT barkod sorgusu', alt: 'Tebligatların PTT\'deki son durumu (Tebligatlar seçiliyse)', acik: true, bagli: 'tebligat' },
+        { ad: 'mali', etiket: 'Dosya hesabı ve tahsilatlar', alt: 'Alacak kalemleri, tahsilat / reddiyat', acik: true },
+        { ad: 'safahat', etiket: 'Safahat', alt: 'Dosyadaki işlemlerin tarih sırasıyla listesi', acik: false },
+        { ad: 'liste', etiket: 'Evrak listesi', alt: 'Belgelerin listesi', acik: true },
+        { ad: 'belgeler', etiket: 'Belgelerin kendisi', alt: 'Bütün belgeler ve ekleri indirilip bu bilgisayara kaydedilir; sonra UYAP\'a gitmeden açılır (belge sayısı kadar istek)', acik: true, bagli: 'liste' },
+        { ad: 'kesinlesme', etiket: 'Kesinleşme durumu', alt: 'Borçluların takibinin UYAP\'ta kesinleşip kesinleşmediği (Taraf bilgileri seçiliyse; sorgu hakkı harcamaz). Kesinleştirme talebi gönderilmez.', acik: true, bagli: 'taraf' },
+    ];
+    // Son seçim hatırlanır (kullanıcı kararı 05.12.2026); ilk kullanımda SECENEKLER'deki varsayılanlar.
+    const SECIM_DEPO = 'cokluuyapBuroyaEkleSecim';
+    function sonSecim() {
+        try { const v = JSON.parse(localStorage.getItem(SECIM_DEPO) || 'null'); return v && typeof v === 'object' ? v : {}; } catch (x) { return {}; }
+    }
+    function secimKaydet(sec) { try { localStorage.setItem(SECIM_DEPO, JSON.stringify(sec)); } catch (x) {} }
+    function stilKur() {
+        if (document.getElementById('cu-buro-stil')) return;
+        const st = document.createElement('style');
+        st.id = 'cu-buro-stil';
+        st.textContent =
+            '.cu-buro-ort{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:100000;display:flex;align-items:center;justify-content:center}' +
+            '.cu-buro-kutu{background:#fffdf6;color:#2b2b2b;border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.3);width:min(520px,94vw);max-height:90vh;overflow:auto;padding:18px 20px;font-size:14px}' +
+            'html[data-theme="dark"] .cu-buro-kutu{background:#23262b;color:#e6e6e6}' +
+            '.cu-buro-kutu h3{margin:0 0 4px;font-size:17px}.cu-buro-kutu .cu-buro-dosya{opacity:.75;margin-bottom:12px}' +
+            '.cu-buro-sec{display:flex;gap:10px;align-items:flex-start;padding:7px 4px;border-radius:6px;cursor:pointer}' +
+            '.cu-buro-sec:hover{background:rgba(0,0,0,.04)}.cu-buro-sec input{margin-top:3px;width:16px;height:16px;flex:0 0 16px}' +
+            '.cu-buro-sec small{display:block;opacity:.7;font-size:12px}.cu-buro-sec.pasif{opacity:.45}' +
+            '.cu-buro-sabit{padding:7px 4px;opacity:.8}.cu-buro-not{font-size:12px;opacity:.75;margin-top:10px}' +
+            '.cu-buro-dugmeler{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}' +
+            '.cu-buro-dugmeler button{padding:7px 16px;border-radius:6px;border:1px solid #c9b46a;background:transparent;cursor:pointer;font:inherit;color:inherit}' +
+            '.cu-buro-dugmeler button.ana{background:#e9c54a;border-color:#e9c54a;color:#2b2b2b;font-weight:600}' +
+            '.cu-buro-dugmeler button:disabled{opacity:.5;cursor:default}' +
+            '.cu-buro-durum{margin-top:12px;padding:8px 10px;border-radius:6px;background:rgba(233,197,74,.18);white-space:pre-wrap}' +
+            '.cu-buro-durum.hata{background:rgba(200,40,40,.12)}';
+        document.head.appendChild(st);
+    }
+    // Seçim kutuları (Büroya ekle ve İcra Takip Süreçleri → Dosya ara ve ekle ortak; son seçim ortak hatırlanır).
+    // Dönen oku(): seçim (bağlı olduğu seçenek kapalıysa false) ve kaydeder.
+    function secimKutulari(kutu) {
+        stilKur();
+        const kutular = {};
+        const onceki = sonSecim();
+        SECENEKLER.forEach(function(s) {
+            const l = document.createElement('label'); l.className = 'cu-buro-sec';
+            const i = document.createElement('input'); i.type = 'checkbox'; i.checked = typeof onceki[s.ad] === 'boolean' ? onceki[s.ad] : s.acik; kutular[s.ad] = i;
+            const m = document.createElement('div');
+            const b = document.createElement('div'); b.textContent = s.etiket;
+            const k = document.createElement('small'); k.textContent = s.alt;
+            m.appendChild(b); m.appendChild(k); l.appendChild(i); l.appendChild(m); kutu.appendChild(l);
+            if (s.bagli) l.setAttribute('data-bagli', s.bagli);
+        });
+        const bagliGuncelle = function() {
+            kutu.querySelectorAll('[data-bagli]').forEach(function(l) {
+                const ust = kutular[l.getAttribute('data-bagli')];
+                const i = l.querySelector('input');
+                i.disabled = !ust.checked;
+                l.classList.toggle('pasif', !ust.checked);
+            });
+        };
+        Object.keys(kutular).forEach(function(a) { kutular[a].addEventListener('change', bagliGuncelle); });
+        bagliGuncelle();
+        return {
+            kutular: kutular,
+            oku: function() {
+                const sec = {}, isaret = {};
+                Object.keys(kutular).forEach(function(a) { isaret[a] = kutular[a].checked; sec[a] = kutular[a].checked && !kutular[a].disabled; });
+                secimKaydet(isaret);
+                return sec;
+            },
+            kilitle: function(k) { Object.keys(kutular).forEach(function(a) { kutular[a].disabled = k; }); if (!k) bagliGuncelle(); }
+        };
+    }
+    // Tek dosya işinin "Büroya ekle" gövdesi (kart: karttan_kunye alanları).
+    function istekGovdesi(kart, sec) {
+        const govde = { ekle: true, kart: kart, taraf: sec.taraf, tebligat: sec.tebligat, ptt: sec.tebligat && sec.ptt, mali: sec.mali, safahat: sec.safahat,
+            kesinlesme: !!(sec.taraf && sec.kesinlesme) };
+        if (sec.liste) govde.belge = sec.belgeler ? { tumu: true } : { liste: true };
+        return govde;
+    }
+    window.__cuBuroyaEkle = { secimKutulari: secimKutulari, istekGovdesi: istekGovdesi };
+    // sec: { ac: iş bitince büro penceresi kendiliğinden açılır ("Büro penceresi" düğmesinden, dosya büroda yokken) }
+    function secimPenceresi(v, sec) {
+        sec = sec || {};
+        stilKur();
+        const ort = document.createElement('div');
+        ort.className = 'cu-buro-ort';
+        const kutu = document.createElement('div');
+        kutu.className = 'cu-buro-kutu';
+        kutu.setAttribute('role', 'dialog');
+        kutu.setAttribute('aria-modal', 'true');
+        kutu.setAttribute('aria-label', 'Büroya ekle');
+        ort.appendChild(kutu);
+        const h = document.createElement('h3'); h.textContent = sec.ac ? 'Dosya büroda yok: önce büroya ekleyin' : (sec.guncelle ? 'Büroda güncelle' : 'Büroya ekle'); kutu.appendChild(h);
+        const dd = document.createElement('div'); dd.className = 'cu-buro-dosya'; dd.textContent = [v.birimAdi, v.dosyaNo].filter(Boolean).join(' '); kutu.appendChild(dd);
+        const sabit = document.createElement('div'); sabit.className = 'cu-buro-sabit';
+        sabit.textContent = '✔ Dosya künyesi (birim, numara, tür, durum): her zaman; karttan yazılır, UYAP\'a istek atılmaz.';
+        kutu.appendChild(sabit);
+        const sk = secimKutulari(kutu), kutular = sk.kutular;
+        const not = document.createElement('div'); not.className = 'cu-buro-not';
+        not.textContent = 'Seçilenler bu dosya için tek tek UYAP\'tan alınır (her parça birkaç istek). Daha sonra büro penceresinden yeniden güncelleyebilirsiniz.';
+        kutu.appendChild(not);
+        const durumKutu = document.createElement('div'); durumKutu.className = 'cu-buro-durum'; durumKutu.hidden = true; kutu.appendChild(durumKutu);
+        const dug = document.createElement('div'); dug.className = 'cu-buro-dugmeler';
+        const vazgec = document.createElement('button'); vazgec.type = 'button'; vazgec.textContent = 'Vazgeç';
+        const ekle = document.createElement('button'); ekle.type = 'button'; ekle.className = 'ana'; ekle.textContent = sec.ac ? 'Ekle ve büro penceresini aç' : (sec.guncelle ? 'Güncelle' : 'Büroya ekle');
+        dug.appendChild(vazgec); dug.appendChild(ekle); kutu.appendChild(dug);
+        const kapat = function() { ort.remove(); document.removeEventListener('keydown', tus, true); };
+        const tus = function(ev) { if (ev.key === 'Escape' && !ekle.disabled) { ev.stopPropagation(); kapat(); } };
+        document.addEventListener('keydown', tus, true);
+        vazgec.addEventListener('click', kapat);
+        ort.addEventListener('click', function(ev) { if (ev.target === ort && !ekle.disabled) kapat(); });
+        const yaz = function(m, hata) { durumKutu.hidden = false; durumKutu.textContent = m; durumKutu.classList.toggle('hata', !!hata); };
+        let acilacak = null;            // iş bitince düğme "Büro penceresini aç" olur
+        ekle.addEventListener('click', async function() {
+            if (acilacak) { acilacak(); return; }
+            const govde = istekGovdesi(kartAlanlari(v), sk.oku());
+            ekle.disabled = true; vazgec.disabled = true;
+            Object.keys(kutular).forEach(function(a) { kutular[a].disabled = true; });
+            yaz('Dosya büroya yazılıyor…');
+            const s = durum[anahtar(v)] || (durum[anahtar(v)] = { dosya: undefined, sorgu: null, is: null });
+            try {
+                const r = await fetch(GT, { method: 'POST', cache: 'no-store', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(govde) });
+                let j = null;
+                try { j = await r.json(); } catch (x) {}
+                if (!j) throw new Error('Ofis bilgisayarından beklenmeyen yanıt (' + r.status + '). Program güncel olmayabilir.');
+                if (j.error) throw new Error(j.error);
+                const t = j.tarama;
+                s.is = { id: t.id, t: t };
+                tara();
+                yokla(s, v, yaz, function(son) {
+                    vazgec.disabled = false; vazgec.textContent = 'Kapat';
+                    if (son.durum === 'bitti' && sec.ac && s.dosya && window.__cuDosyaPenceresi) {
+                        kapat();
+                        if (window.__cuGorunurKartiKucult) window.__cuGorunurKartiKucult();
+                        window.__cuDosyaPenceresi(s.dosya);
+                        return;
+                    }
+                    if (son.durum === 'bitti') {
+                        ekle.textContent = 'Büro penceresini aç';
+                        ekle.disabled = false;
+                        acilacak = function() {
+                            kapat();
+                            if (s.dosya && window.__cuDosyaPenceresi) {
+                                if (window.__cuGorunurKartiKucult) window.__cuGorunurKartiKucult();
+                                window.__cuDosyaPenceresi(s.dosya);
+                            }
+                        };
+                    }
+                });
+            } catch (x) {
+                yaz('Eklenemedi: ' + (x && x.message || x), true);
+                vazgec.disabled = false; vazgec.textContent = 'Kapat';
+            }
+        });
+        document.body.appendChild(ort);
+        ekle.focus();
+    }
+    function yokla(s, v, yaz, bitince) {
+        const tur = async function() {
+            let t = null;
+            try {
+                const r = await fetch(GT + '/' + encodeURIComponent(s.is.id), { cache: 'no-store', credentials: 'same-origin' });
+                const j = await r.json();
+                t = j && j.tarama;
+                if (!t) throw new Error((j && j.error) || 'İş bulunamadı.');
+            } catch (x) {
+                yaz('İşin durumu okunamadı: ' + (x && x.message || x), true);
+                s.is = null; tara(); bitince({ durum: 'hata' });
+                return;
+            }
+            s.is.t = t;
+            tara();
+            if (t.durum === 'captcha') yaz((t.captcha && t.captcha.mesaj) || 'UYAP güvenlik doğrulaması istiyor; İcra Takip Süreçleri sayfasından çözüp yeniden deneyin.', true);
+            else if (SON.indexOf(t.durum) < 0) yaz(t.mesaj || 'UYAP\'tan alınıyor…');
+            if (SON.indexOf(t.durum) < 0) { setTimeout(tur, 1500); return; }
+            const rapor = Array.isArray(t.rapor) ? t.rapor.slice(-8).join('\n') : '';
+            yaz((t.mesaj || (t.durum === 'bitti' ? 'Tamamlandı.' : 'Durdu.')) + (rapor ? '\n\n' + rapor : ''), t.durum !== 'bitti');
+            s.is = null;
+            await buroDosyasi(v, true);
+            tara();
+            if (t.durum === 'bitti') bildir('Dosya büroya eklendi: ' + [v.birimAdi, v.dosyaNo].filter(Boolean).join(' '), 'tamam');
+            bitince(t);
+        };
+        setTimeout(tur, 800);
+    }
+
+    setInterval(tara, 700);
+})();

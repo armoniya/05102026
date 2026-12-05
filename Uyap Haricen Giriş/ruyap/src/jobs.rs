@@ -623,6 +623,16 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// İşi onaylayabilir / iptal edebilir mi: ofis bilgisayarı ("yerel") ve iç çağrılar (kaynak yok) her işi; uzak ve
+/// ağdaki kullanıcı yalnız kendi başlattığını. Not: ortak ağ biletiyle gelenlerin hepsi aynı "LAN:<kullanıcı>" adını
+/// taşır; kişi başı ayrım için kişisel hesapla girilmesi gerekir.
+fn is_yonetebilir(kaynak: Option<&str>, sahip: &str) -> bool {
+    match kaynak {
+        None | Some("yerel") => true,
+        Some(k) => k == sahip,
+    }
+}
+
 pub async fn handle_control(
     method: &str,
     path: &str,
@@ -659,6 +669,20 @@ pub async fn handle_control(
             .cloned()
             .unwrap_or_else(|| ".udf".to_string());
         let body_vec = body.to_vec();
+        // GÜVENLİK (05.12.2026 inceleme): her imza kaydedilir — kim (kaynak), hangi dosya adı, belgenin SHA-256 özeti.
+        // Ofisin kartıyla atılan imzanın sonradan izlenebilmesi için (ekranda onay ayrıca konuşulacak).
+        {
+            use sha2::Digest as _;
+            let ozet = hex::encode(sha2::Sha256::digest(&body_vec));
+            println!(
+                "[e-imza] {} | kaynak={} | dosya={:?} | {} bayt | sha256={}",
+                chrono::Local::now().format("%d.%m.%Y %H:%M:%S"),
+                kaynak.unwrap_or("-"),
+                filename.chars().take(120).collect::<String>(),
+                body_vec.len(),
+                ozet
+            );
+        }
         let sign_res = tokio::task::spawn_blocking(move || {
             udf_signer::sign_document(&body_vec, &filename, cert_id.as_deref(), &pin)
         })
@@ -770,6 +794,17 @@ pub async fn handle_control(
         }
         if parts.len() == 2 && m == "POST" {
             let action = parts[1];
+            // GÜVENLİK (05.12.2026 inceleme): onay / ret / iptal yalnız işin sahibine ve ofis bilgisayarına açık. Eskiden
+            // oturum açmış her kullanıcı başkasının işini onaylayıp iptal edebiliyordu (onay kapısı anlamsızdı).
+            if matches!(action, "cancel" | "approve" | "reject") {
+                let Some(job) = MANAGER.get(job_id) else {
+                    return json_resp(404, json!({"ok": false, "error": "İş bulunamadı."}));
+                };
+                let sahip = job.inner.lock().unwrap().owner.clone();
+                if !is_yonetebilir(kaynak, &sahip) {
+                    return json_resp(403, json!({"ok": false, "error": "Bu işi yalnız başlatan kişi ya da ofis bilgisayarı yönetebilir."}));
+                }
+            }
             match action {
                 "cancel" => {
                     return match MANAGER.cancel(job_id) {

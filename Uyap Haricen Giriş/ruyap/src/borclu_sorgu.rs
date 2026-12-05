@@ -1943,6 +1943,10 @@ async fn icra_dosyasi_adimi<U: Uyap>(
     let bag = b.bag;
     let hm = hata_metni.clone();
     vt(move |c| sorgu_kaydet(c, dosya, bag, "icra_dosyasi", durum, &hm, (once, sonra), &ham, &Ayrinti::Yok)).await?;
+    if durum == "var" {
+        // Bulunan dosyaların UYAP kimlikleri bu oturumda geçerli: alacak haczi talebi sorguyu yenilemeden kullanır.
+        crate::alacak_haczi_gonder::sorgu_yapildi(dosya, bag);
+    }
     let acik = satirlar.iter().filter(|r| teb::tr_kucuk(&teb::metin(r, "dosyaDurumuAciklama")).contains("acik")).count();
     let hak = match (once, sonra) {
         (Some(o), Some(s)) => format!(" (kalan hak {o}→{s})"),

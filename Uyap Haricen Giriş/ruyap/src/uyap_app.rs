@@ -136,6 +136,13 @@ fn warn_once(key: &str, msg: &str) {
     }
 }
 
+/// System32\rundll32.exe tam yolu (05.12.2026). Yalnız adıyla çağrılınca Windows önce programın kendi klasörüne
+/// bakar; oraya konmuş bir rundll32.exe çalışabilirdi.
+fn rundll32_yolu() -> PathBuf {
+    let kok = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    kok.join("System32").join("rundll32.exe")
+}
+
 pub fn workspace_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .ok()
@@ -1387,7 +1394,7 @@ impl UyapApp {
             // cmd /C start adresteki '&' işaretini komut ayıracı sayıp adresi kesiyordu ('hedef' is not
             // recognized…). Adres cmd'den geçmeden varsayılan tarayıcıyla açılır.
             let res = if cfg!(windows) {
-                Command::new("rundll32")
+                Command::new(rundll32_yolu())
                     .args(["url.dll,FileProtocolHandler", &url])
                     .creation_flags_win()
                     .spawn()
@@ -2463,8 +2470,10 @@ impl UyapApp {
 
     fn web_sitesini_ac(&self) {
         let adres = format!("{}/", self.api_base());
+        // GÜVENLİK (05.12.2026 inceleme): cmd /C start '&' işaretini komut ayıracı sayar; ayardaki server_url'e
+        // "&komut" yazılırsa komut çalışırdı. Adres cmd'den geçmeden açılır (giriş adresiyle aynı yol).
         let _ = if cfg!(windows) {
-            Command::new("cmd").args(["/C", "start", "", &adres]).creation_flags_win().spawn()
+            Command::new(rundll32_yolu()).args(["url.dll,FileProtocolHandler", &adres]).creation_flags_win().spawn()
         } else {
             Command::new("xdg-open").arg(&adres).spawn()
         };
@@ -3153,7 +3162,7 @@ pub(crate) fn uyap_tarayicida_ac(log_tx: Option<Sender<String>>) {
         // cmd /C start adresteki '&' işaretini komut ayıracı sayıp adresi kesiyordu ('hedef' is not recognized…;
         // tarayıcıya eksik adres gidiyordu). Adres cmd'den geçmeden varsayılan tarayıcıyla açılır. 01.12.2026.
         let res = if cfg!(windows) {
-            Command::new("rundll32")
+            Command::new(rundll32_yolu())
                 .args(["url.dll,FileProtocolHandler", &url])
                 .creation_flags_win()
                 .spawn()

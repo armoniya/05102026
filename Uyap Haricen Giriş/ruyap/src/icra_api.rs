@@ -1564,6 +1564,14 @@ fn sorgu_tam(q: &HashMap<String, String>, anahtar: &str) -> Result<i64, String> 
     q.get(anahtar).and_then(|v| v.trim().parse().ok()).ok_or_else(|| format!("'{anahtar}' eksik."))
 }
 
+/// Evrak ekinin sırası (`ek`; yoksa 0 = asıl evrak).
+fn ek_sirasi(q: &HashMap<String, String>) -> Result<i16, String> {
+    match q.get("ek").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        None => Ok(0),
+        Some(v) => v.parse::<i16>().ok().filter(|n| (0..=500).contains(n)).ok_or_else(|| "Ek sırası geçersiz.".to_string()),
+    }
+}
+
 /// Liste süzgeçleri (sorgu dizesinden).
 pub(crate) fn filtre_oku(q: &HashMap<String, String>) -> Filtre {
     Filtre {
@@ -1707,6 +1715,9 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
         ("GET", "kesinlestirme") => kesin::kesinlestirme_listesi(c, &kesin::Filtre::oku(q), bugun)?,
         ("GET", "sorgu_listesi") => crate::icra_sorgu_liste::sorgu_listesi(c, &crate::icra_sorgu_liste::Filtre::oku(q), bugun)?,
         ("GET", "sorgu_tur_listesi") => crate::icra_sorgu_tur::tur_listesi(c, q, bugun)?,
+        // Büroya alınmayacak dosyalar (05.12.2026): icra dairesi adı ve MTS kuralı (`icra_haric`).
+        ("GET", "dosya_haric") => crate::icra_haric::ayar(c)?,
+        ("POST", "dosya_haric") => crate::icra_haric::ayar_yaz(c, g)?,
         ("GET", "sorgu_ayarlari") => crate::icra_sorgu_liste::ayarlar(c)?,
         ("POST", "sorgu_ayarlari") => crate::icra_sorgu_liste::ayarlar_yaz(c, g)?,
         // Toplu sorgu sırası (`icra_sorgu_sira`): tahmin, sıraya alma, özet, boşaltma. Çalıştırma `Mod::Sorgu` taramasıdır.
@@ -1779,12 +1790,12 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
         // `"belge": {…}` ile başlatır.
         ("GET", "is_belgesi") => {
             let n = |a: &str| q.get(a).and_then(|x| x.parse::<i64>().ok()).filter(|x| *x > 0);
-            let ist = json!({"evrak_no": n("evrak"), "talep_no": n("talep"), "kalem": q.get("kalem"), "tensip": q.get("tensip").is_some_and(|x| x == "1")});
+            let ist = json!({"evrak_no": n("evrak"), "talep_no": n("talep"), "kalem": q.get("kalem"), "tensip": q.get("tensip").is_some_and(|x| x == "1"), "ek": n("ek")});
             let ist = crate::evrak_belge::istek_coz(&ist)?.ok_or("Belge isteği yok.")?;
             crate::evrak_belge::cozumle(c, sorgu_tam(q, "dosya")?, &ist)?
         }
         ("GET", "evrak_listesi") => crate::evrak_belge::dosya_evraklari(c, sorgu_tam(q, "dosya")?)?,
-        ("GET", "evrak_belge") => crate::evrak_belge::oku(c, sorgu_tam(q, "dosya")?, i32::try_from(sorgu_tam(q, "no")?).map_err(|_| "Evrak numarası geçersiz.")?)?,
+        ("GET", "evrak_belge") => crate::evrak_belge::oku_ek(c, sorgu_tam(q, "dosya")?, i32::try_from(sorgu_tam(q, "no")?).map_err(|_| "Evrak numarası geçersiz.")?, ek_sirasi(q)?)?,
         ("GET", "evrak_belge_pdf") => crate::evrak_belge::pdf(c, sorgu_tam(q, "dosya")?, i32::try_from(sorgu_tam(q, "no")?).map_err(|_| "Evrak numarası geçersiz.")?)?,
         ("POST", "borclu_islem_durumu") => {
             let d = IslemDurumu::coz(&metin("durum")).ok_or("Geçersiz işlem durumu.")?;
@@ -1972,6 +1983,34 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
                 (200, h, bayt)
             }
             Ok(Err(e)) => yanit(400, json!({"ok": false, "error": format!("PDF hazırlanamadı: {e}")})),
+            Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
+        };
+    }
+    // Kayıtlı evrak belgesinin PDF'i, ikili (05.12.2026; eski `evrak_belge_pdf` base64 JSON'du). Belge değişmedikçe
+    // tarayıcı önbelleğinden açılır: adresteki `v` belgenin alım zamanıdır, belge yenilenince adres de değişir.
+    // Çevrilemeyen belgede 422 + {neden}: arayüz okunan metni gösterir.
+    if yontem == "GET" && uc == "evrak_pdf" {
+        let (dosya, no, ek) = match (sorgu_tam(&q, "dosya"), sorgu_tam(&q, "no").ok().and_then(|n| i32::try_from(n).ok()), ek_sirasi(&q)) {
+            (Ok(d), Some(n), Ok(e)) => (d, n, e),
+            _ => return yanit(400, json!({"ok": false, "error": "Dosya, evrak numarası ya da ek sırası geçersiz."})),
+        };
+        let sonuc = tokio::task::spawn_blocking(move || {
+            let mut c = crate::veritabani::baglanti()?;
+            let c: &mut postgres::Client = &mut c;
+            crate::evrak_belge::pdf_bayt(c, dosya, no, ek)
+        })
+        .await;
+        return match sonuc {
+            Ok(Ok(Ok(bayt))) => {
+                let mut h = HashMap::new();
+                h.insert("Content-Type".to_string(), "application/pdf".to_string());
+                h.insert("Content-Disposition".to_string(), if ek > 0 { format!("inline; filename=\"evrak-{no}-ek{ek}.pdf\"") } else { format!("inline; filename=\"evrak-{no}.pdf\"") });
+                h.insert("Cache-Control".to_string(), "private, max-age=604800".to_string());
+                h.insert("X-Content-Type-Options".to_string(), "nosniff".to_string());
+                (200, h, bayt)
+            }
+            Ok(Ok(Err(neden))) => yanit(422, json!({"ok": false, "pdf": null, "neden": neden})),
+            Ok(Err(e)) => yanit(404, json!({"ok": false, "error": e})),
             Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
         };
     }

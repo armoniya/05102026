@@ -111,6 +111,9 @@ pub struct IndirmeInner {
     /// Bekleme her istekte `aralik() ± oynama_sn / 2` içinde rastgele seçilir (0: sabit aralık). İcra işlerinde 1 sn:
     /// istekler 3–4 sn arayla, düzensiz gider (kullanıcı kararı 29.11.2026).
     pub oynama_sn: f64,
+    /// UYAP kartının {birimId, dosyaNo} bilgisi (05.12.2026). Varsa dosya büro veritabanında aranır: kayıtlı belgeler
+    /// UYAP'a gitmeden alınır, UYAP'tan inenlerin aslı `evrak_belge`ye yazılır (bir daha istek yok).
+    pub kart: Option<Value>,
 }
 
 pub struct Indirme {
@@ -152,6 +155,7 @@ impl Indirme {
                 istek_arasi_sn: ISTEK_ARASI_SN,
                 yavas_en_cok_sn: YAVAS_EN_COK_SN,
                 oynama_sn: 0.0,
+                kart: None,
             }),
             captcha_notify: Notify::new(),
         })
@@ -881,8 +885,24 @@ fn jpeg_dimensions(data: &[u8]) -> (u32, u32) {
 }
 
 pub fn _pdfe_cevir(bayt: &[u8], tur: &str, baslik: &str) -> Result<Vec<u8>, String> {
-    // Önce Python/PyMuPDF (eski sürümün dönüştürücüsü); yoksa ya da başaramazsa aşağıdaki Rust dönüştürücü.
-    if matches!(tur, "tiff" | "jpeg" | "png" | "udf" | "html") {
+    // Hız (05.12.2026 inceleme): Rust'ın tam karşılığını ürettiği türlerde (TIFF, JPEG, PNG, zip UDF) önce Rust denenir;
+    // eskiden her belge için önce bir Python süreci açılıyordu (yorumlayıcı + PyMuPDF yüklemesi belge başına ~0,3–1 sn).
+    // Python yalnız Rust başaramazsa denenir.
+    let rust_tam = matches!(tur, "tiff" | "jpeg" | "png") || (tur == "udf" && crate::udf_pdf::udf_zip_mi(bayt));
+    if rust_tam {
+        match _pdfe_cevir_rust(bayt, tur, baslik) {
+            Ok(p) => return Ok(p),
+            Err(e) => println!("[evrak] Rust çeviremedi ({}): {}; Python deneniyor", baslik, e),
+        }
+        return match crate::py_cevir::cevir(tur, bayt) {
+            Some(Ok(p)) if p.starts_with(b"%PDF") => Ok(p),
+            Some(Ok(_)) => Err("Python çıktısı PDF değil".to_string()),
+            Some(Err(e)) => Err(e),
+            None => Err("çevrilemedi".to_string()),
+        };
+    }
+    // Düz XML UDF ve HTML: Rust yalnız düz metinli PDF üretir; Python/PyMuPDF (eski dönüştürücü) varsa önce o.
+    if matches!(tur, "udf" | "html") {
         match crate::py_cevir::cevir(tur, bayt) {
             Some(Ok(p)) if p.starts_with(b"%PDF") => return Ok(p),
             Some(Ok(_)) => println!("[evrak] Python çıktısı PDF değil ({}); Rust deneniyor", baslik),
@@ -890,6 +910,11 @@ pub fn _pdfe_cevir(bayt: &[u8], tur: &str, baslik: &str) -> Result<Vec<u8>, Stri
             None => {}
         }
     }
+    _pdfe_cevir_rust(bayt, tur, baslik)
+}
+
+/// Yalnız Rust dönüştürücüler (Python denemeden).
+pub fn _pdfe_cevir_rust(bayt: &[u8], tur: &str, baslik: &str) -> Result<Vec<u8>, String> {
     match tur {
         "pdf" => Ok(bayt.to_vec()),
         "jpeg" => {
@@ -1125,6 +1150,22 @@ async fn calistir_ic(ind: &Indirme) -> Result<(), String> {
     let mut pdf_yollari = Vec::new();
     let mut ardisik_hata = 0usize;
 
+    // Büro dosyası (05.12.2026): kart bilgisiyle veritabanında aranır. Bulunursa kayıtlı belgeler UYAP'a gitmeden
+    // alınır, UYAP'tan inenlerin aslı `evrak_belge`ye yazılır. Anahtar birim evrak numarasıdır (evrakId oturumluktur).
+    let kart = ind.inner.lock().unwrap().kart.clone();
+    let buro_dosya: Option<i64> = match kart {
+        Some(k) if crate::veritabani::hazir() => tokio::task::spawn_blocking(move || -> Option<i64> {
+            let mut c = crate::veritabani::baglanti().ok()?;
+            let c: &mut postgres::Client = &mut c;
+            crate::belge_veri::karttan_dosya(c, &k).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten(),
+        _ => None,
+    };
+    let mut burodan = 0usize;
+
     for (idx, evrak) in evraklar.iter().enumerate() {
         ind.iptal_kontrol()?;
         let eid = evrak
@@ -1143,50 +1184,94 @@ async fn calistir_ic(ind: &Indirme) -> Result<(), String> {
             g.mesaj = format!("({}/{}) {} indiriliyor…", idx + 1, evraklar.len(), tur_ad);
         }
 
-        let mut params = HashMap::new();
-        params.insert("dosyaId".to_string(), dosya_id.clone());
-        params.insert("evrakId".to_string(), eid.clone());
+        // Ana evrakın düz birim evrak numarası (eklerinki "123-ek1" biçimindedir: veritabanına bakılmaz).
+        let bno: Option<i32> = evrak
+            .get("birimEvrakNo")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|n| *n > 0);
+        let kayitli: Option<Vec<u8>> = match (buro_dosya, bno) {
+            (Some(d), Some(n)) => tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+                let mut c = crate::veritabani::baglanti().ok()?;
+                let c: &mut postgres::Client = &mut c;
+                crate::evrak_belge::veri_oku(c, d, n).ok().flatten()
+            })
+            .await
+            .ok()
+            .flatten(),
+            _ => None,
+        };
 
-        match _uyap(ind, "GET", EVRAK_ICERIK, None, Some(&params)).await {
-            Ok((st, hdrs, bytes, _)) if st == 200 && !bytes.is_empty() => {
-                ardisik_hata = 0;
-                let ct = hdrs.get("content-type").map(|s| s.as_str()).unwrap_or("");
-                let tur = _tur_bul(&bytes, ct);
-                // UDF: alan adları yerine değerler (udf_alan.rs); PDF'e bu kopya çevrilir
-                let bytes = if tur == "udf" { crate::udf_alan::doldur_ya_da_asil(&bytes).into_owned() } else { bytes.to_vec() };
-                // Çeviri (UDF/TIFF) ağır olabilir: ayrı iş parçacığında; bu sırada ilerleme sorguları yanıtlanır.
-                let baslik2 = baslik.clone();
-                let pdf_bytes = tokio::task::spawn_blocking(move || _pdfe_cevir(&bytes, tur, &baslik2))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("çeviri yarıda kaldı: {}", e)))
-                    .unwrap_or_else(|e| _isaret_sayfasi(&baslik, &format!("Bu belge PDF'e cevrilemedi: {}", e)));
-                let pdf_path = klasor.join(format!("{}.pdf", baslik));
-                if fs::write(&pdf_path, &pdf_bytes).is_ok() {
-                    pdf_yollari.push(pdf_path);
+        let (bytes, ct): (Vec<u8>, String) = if let Some(b) = kayitli {
+            burodan += 1;
+            ind.inner.lock().unwrap().mesaj =
+                format!("({}/{}) {} büro veritabanından alındı…", idx + 1, evraklar.len(), tur_ad);
+            (b, String::new())
+        } else {
+            let mut params = HashMap::new();
+            params.insert("dosyaId".to_string(), dosya_id.clone());
+            params.insert("evrakId".to_string(), eid.clone());
+            match _uyap(ind, "GET", EVRAK_ICERIK, None, Some(&params)).await {
+                Ok((st, hdrs, bytes, _)) if st == 200 && !bytes.is_empty() => {
+                    ardisik_hata = 0;
+                    let ct = hdrs.get("content-type").cloned().unwrap_or_default();
+                    let bytes = bytes.to_vec();
+                    // Aslı büroya kaydedilir (tanınan biçimdeyse: hata sayfası depoya girmez). Kayıt hatası indirmeyi
+                    // durdurmaz.
+                    if let (Some(d), Some(n)) = (buro_dosya, bno) {
+                        if crate::evrak_belge::bicim(&bytes) != "diger" {
+                            let asil = bytes.clone();
+                            let kayit = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                let mut c = crate::veritabani::baglanti()?;
+                                let c: &mut postgres::Client = &mut c;
+                                crate::evrak_belge::kaydet(c, d, n, &asil)
+                            })
+                            .await;
+                            if let Ok(Err(e)) | Err(e) = kayit.map_err(|e| e.to_string()) {
+                                println!("[evrak] {} büroya kaydedilemedi: {}", baslik, e);
+                            }
+                        }
+                    }
+                    (bytes, ct)
                 }
-                let mut g = ind.inner.lock().unwrap();
-                g.inen += 1;
-            }
-            Ok((st, _, _, _)) => {
-                ardisik_hata += 1;
-                let mut g = ind.inner.lock().unwrap();
-                g.atlanan += 1;
-                g.basarisiz.push(json!({"evrakId": eid, "tur": tur_ad, "sebep": format!("HTTP {}", st)}));
-            }
-            Err(e) if e == "__IPTAL__" => return Err(e),
-            Err(e) => {
-                ardisik_hata += 1;
-                let mut g = ind.inner.lock().unwrap();
-                g.atlanan += 1;
-                g.basarisiz.push(json!({"evrakId": eid, "tur": tur_ad, "sebep": e}));
-                if ardisik_hata >= ARDISIK_AG_HATASI_SINIRI {
-                    return Err(format!(
-                        "Art arda {} evrakta ağ hatası oluştu; indirme durduruldu.",
-                        ARDISIK_AG_HATASI_SINIRI
-                    ));
+                Ok((st, _, _, _)) => {
+                    ardisik_hata += 1;
+                    let mut g = ind.inner.lock().unwrap();
+                    g.atlanan += 1;
+                    g.basarisiz.push(json!({"evrakId": eid, "tur": tur_ad, "sebep": format!("HTTP {}", st)}));
+                    continue;
+                }
+                Err(e) if e == "__IPTAL__" => return Err(e),
+                Err(e) => {
+                    ardisik_hata += 1;
+                    let mut g = ind.inner.lock().unwrap();
+                    g.atlanan += 1;
+                    g.basarisiz.push(json!({"evrakId": eid, "tur": tur_ad, "sebep": e}));
+                    if ardisik_hata >= ARDISIK_AG_HATASI_SINIRI {
+                        return Err(format!(
+                            "Art arda {} evrakta ağ hatası oluştu; indirme durduruldu.",
+                            ARDISIK_AG_HATASI_SINIRI
+                        ));
+                    }
+                    continue;
                 }
             }
+        };
+
+        let tur = _tur_bul(&bytes, &ct);
+        // UDF: alan adları yerine değerler (udf_alan.rs); PDF'e bu kopya çevrilir
+        let bytes = if tur == "udf" { crate::udf_alan::doldur_ya_da_asil(&bytes).into_owned() } else { bytes };
+        // Çeviri (UDF/TIFF) ağır olabilir: ayrı iş parçacığında; bu sırada ilerleme sorguları yanıtlanır.
+        let baslik2 = baslik.clone();
+        let pdf_bytes = tokio::task::spawn_blocking(move || _pdfe_cevir(&bytes, tur, &baslik2))
+            .await
+            .unwrap_or_else(|e| Err(format!("çeviri yarıda kaldı: {}", e)))
+            .unwrap_or_else(|e| _isaret_sayfasi(&baslik, &format!("Bu belge PDF'e cevrilemedi: {}", e)));
+        let pdf_path = klasor.join(format!("{}.pdf", baslik));
+        if fs::write(&pdf_path, &pdf_bytes).is_ok() {
+            pdf_yollari.push(pdf_path);
         }
+        ind.inner.lock().unwrap().inen += 1;
     }
 
     let birlesik_yol = klasor.join(format!("{} - Birlesik.pdf", ad));
@@ -1207,7 +1292,11 @@ async fn calistir_ic(ind: &Indirme) -> Result<(), String> {
 
     let mut g = ind.inner.lock().unwrap();
     g.cikti_yol = Some(sonuc_yol.to_string_lossy().to_string());
-    g.mesaj = format!("Tamamlandı ({} evrak).", g.inen);
+    g.mesaj = if burodan > 0 {
+        format!("Tamamlandı ({} evrak; {} tanesi büro veritabanından, UYAP'a gidilmedi).", g.inen, burodan)
+    } else {
+        format!("Tamamlandı ({} evrak).", g.inen)
+    };
     Ok(())
 }
 
@@ -1403,7 +1492,14 @@ pub async fn handle_http(
             .unwrap_or(KAPSAM_TUM);
         let evraklar = v.get("evraklar");
         return match baslat(did, ad, cikti, kapsam, evraklar) {
-            Ok(ind) => json_resp(200, json!({"ok": true, "indirme": ind.sozluk()})),
+            Ok(ind) => {
+                // Yalnız iki alan alınır (kart verisinin kalanı gerekmez). İş zaten çalışmaya başlamış olabilir:
+                // döngü kartı ilk evrakta okur, o zamana kadar yazılmış olur (ağ isteği önce gelir).
+                if let Some(k) = v.get("kart").filter(|k| k.is_object()) {
+                    ind.inner.lock().unwrap().kart = Some(json!({"birimId": k["birimId"].clone(), "dosyaNo": k["dosyaNo"].clone()}));
+                }
+                json_resp(200, json!({"ok": true, "indirme": ind.sozluk()}))
+            }
             Err(e) => json_resp(400, json!({"ok": false, "error": e})),
         };
     }

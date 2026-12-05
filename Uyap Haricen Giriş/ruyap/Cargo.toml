@@ -140,3 +140,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
 ] }
+
+# Sürüm derlemesi (05.12.2026, hız incelemesi). panic = "abort" BİLEREK YOK: bozuk UDF/TIFF çevirisindeki panik
+# spawn_blocking'in JoinError'ı ile yakalanıp "çeviri yarıda kaldı" diye işleniyor (evrak_toplu.rs, gerekceli_karar.rs);
+# abort olsaydı tek bozuk belge bütün programı kapatırdı.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false

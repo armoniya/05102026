@@ -161,6 +161,25 @@ pub async fn handle_gecit_proxy(
     let mut req = GECIT_CLIENT.request(req_method, &target).body(body.to_vec());
     for (k, v) in headers {
         let lk = k.to_ascii_lowercase();
+        // GÜVENLİK (05.12.2026 inceleme): ağ geçidinin kendi kimlik bilgileri (ofis parolası / ağ bileti, yerel jeton,
+        // geçit çerezleri) Django'ya iletilmez. Django'nun kendi çerezleri (oturum, csrf) korunur.
+        if matches!(lk.as_str(), "authorization" | "proxy-authorization" | "x-uyap-local-token") {
+            continue;
+        }
+        if lk == "cookie" {
+            let kalan: Vec<&str> = v
+                .split(';')
+                .map(str::trim)
+                .filter(|c| {
+                    let ad = c.split('=').next().unwrap_or("").trim();
+                    !c.is_empty() && ad != YEREL_CEREZ && ad != LAN_CEREZ
+                })
+                .collect();
+            if !kalan.is_empty() {
+                req = req.header("Cookie", kalan.join("; "));
+            }
+            continue;
+        }
         if !HOP_BY_HOP.contains(&lk.as_str()) && lk != "host" && lk != "content-length" {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -880,6 +899,60 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         return u.includes('cikis') || u.includes('logout') || u.includes('oturumkapat');
     }
 
+    // 4b. Önbellekten ne zaman verilir (05.12.2026). Eski kural her önbellek isabetinde ESKİ yanıtı veriyor, tazesini
+    // yalnız depoya yazıyordu: ekran hep bir adım geride kalıyor, yeni evrak ancak yenilemeden sonra görünüyordu.
+    // Yeni kural "açılışta hız, etkileşimde tazelik":
+    //   - Önbellek yalnız sayfa açılırken kullanılır: kullanıcının ilk tıklaması / tuşuna kadar.
+    //   - Aynı istek bir sayfa ömründe en fazla BİR kez önbellekten verilir (pencere listeyi yeniden isterse tazesi gelir).
+    //   - Durumu değiştiren bir istek (kara listedeki kaydet/gonder/sil…) gidince önbellek boşaltılır ve kapanır.
+    //   - Önbellekten verilen yanıtın tazesi farklı çıkarsa "Yenile" düğmeli bildirim gösterilir.
+    // Taze yanıtlar her durumda depoya yazılır; bir sonraki açılış yine hızlı olur.
+    let etkilesimVar = false;
+    const sunulanAnahtarlar = new Set();
+    ['pointerdown', 'keydown'].forEach(function(ad) {
+        window.addEventListener(ad, function() { etkilesimVar = true; }, { capture: true, passive: true });
+    });
+    function onbellektenVerilebilir(anahtar) {
+        if (etkilesimVar || sunulanAnahtarlar.has(anahtar)) return false;
+        sunulanAnahtarlar.add(anahtar);
+        return true;
+    }
+    // Yazan istek: önbellekten çıkarılanların hepsi değil (bakiye, kart, indirme okumadır; canlı 05.12: ws_sorgu_bakiyesi
+    // her sorguda önbelleği boşaltıyordu), yalnız adında yazma eylemi geçenler. Fazladan eşleşme zararsız (bir kez taze
+    // yükleme); eksik eşleşme yeni evrakı gizler.
+    const YAZMA_EYLEMI = /kaydet|gonder|olustur|(^|[^b])ekle|(^|[^h])sil(?!in)|guncelle|imza|odemeyap|baslat|onayla|reddet|iptal|save|delete|update|sign|payment|confirm|cancel|create|send|upload/;
+    function durumDegistirenMi(url, method) {
+        if (!url || !method || method.toUpperCase() !== 'POST') return false;
+        const u = url.toLowerCase();
+        return (u.includes('.ajx') || u.includes('.uyap')) && !isCacheable(url, method) && YAZMA_EYLEMI.test(u);
+    }
+    async function onbellegiBosalt() {
+        await cacheReady;
+        const db = await getDB();
+        if (!db) return;
+        await new Promise(function(resolve) {
+            try {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                tx.objectStore(STORE_NAME).clear();
+                tx.oncomplete = tx.onerror = tx.onabort = function() { resolve(); };
+            } catch (e) { resolve(); }
+        });
+        await rawSet(db, '__sid__', SID);
+    }
+    function istekOncesi(url, method) {
+        if (isLogout(url)) { purgeCache(); return; }
+        if (durumDegistirenMi(url, method)) {
+            etkilesimVar = true;
+            onbellegiBosalt();
+            // Açık UYAP kartı sekmelerini bir kez yükleyip tutuyor (DevExtreme TabPanel): kartlar.js bunu duyunca
+            // kullanıcı sekme değiştirdiğinde kartı UYAP'tan yeniden açar.
+            try { window.dispatchEvent(new CustomEvent('cu-uyap-yazdi', { detail: { url: url } })); } catch (e) {}
+        }
+    }
+    function degistiBildir() {
+        showToast('Bu sayfadaki bilgiler UYAP\'ta güncellenmiş.', function() { location.reload(); });
+    }
+
     // 5. Bypass loginState check in localStorage
     localStorage.setItem('loginState', 'true');
 
@@ -1005,11 +1078,12 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         };
         
         self.send = async function(data) {
-            if (isLogout(url)) { purgeCache(); }
+            istekOncesi(url, method);
             if (isCacheable(url, method)) {
                 const cacheKey = `xhr::${url}::${data || ''}`;
-                const cached = await dbGet(cacheKey);
-                
+                // Etkileşimden sonra depoya hiç bakılmaz (beklemesiz, doğrudan ağ); yanıt yine depoya yazılır.
+                const cached = onbellektenVerilebilir(cacheKey) ? await dbGet(cacheKey) : null;
+
                 if (cached) {
                     isFake = true;
                     fakeResponse = cached;
@@ -1036,6 +1110,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
                                 const newText = await response.text();
                                 if (hasDataChanged(cached.responseText, newText)) {
                                     await dbSet(cacheKey, { responseText: newText });
+                                    degistiBildir();
                                 }
                             }
                         } catch(e) {}
@@ -1097,12 +1172,12 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         const url = typeof resource === 'string' ? resource : resource.url;
         const method = init && init.method ? init.method : 'GET';
 
-        if (isLogout(url)) { purgeCache(); }
+        istekOncesi(url, method);
         if (isCacheable(url, method)) {
             const data = (init && init.body) ? init.body : '';
             const cacheKey = `fetch::${url}::${data}`;
-            const cached = await dbGet(cacheKey);
-            
+            const cached = onbellektenVerilebilir(cacheKey) ? await dbGet(cacheKey) : null;
+
             if (cached) {
                 originalFetch(resource, init).then(async (resp) => {
                     if (resp.status === 200) {
@@ -1110,6 +1185,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
                         const cachedVal = await dbGet(cacheKey);
                         if (cachedVal && hasDataChanged(cachedVal.text, text)) {
                             await dbSet(cacheKey, { text });
+                            degistiBildir();
                         }
                     }
                 }).catch(() => {});
@@ -2267,11 +2343,14 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         return api(yol, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify(govde || {}) });
     }
-    async function baslat(dosyaId, ad, cikti, kapsam, evraklar) {
+    async function baslat(dosyaId, ad, cikti, kapsam, evraklar, kart) {
         panelAc();
         try {
+            // Kart bilgisi (05.12.2026): sunucu dosyayı büro veritabanında bulur; kayıtlı belgeler UYAP'a gitmeden alınır.
+            const kv = kart ? kartVerisi(kart) : null;
             const j = await post('', { dosyaId: dosyaId, ad: ad, cikti: cikti, kapsam: kapsam,
-                                       evraklar: kapsam === 'secili' ? evraklar : undefined });
+                                       evraklar: kapsam === 'secili' ? evraklar : undefined,
+                                       kart: kv ? { birimId: kv.birimId, dosyaNo: kv.dosyaNo } : undefined });
             const v = j.indirme;
             isler[v.id] = isler[v.id] || { ad: ad || 'UYAP dosyası', zipIndirildi: false };
             isler[v.id].veri = v;
@@ -2423,7 +2502,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
             if (kapsam === 'secili' && !evraklar.length) { panelMesaj('İşaretli belge yok.'); return; }
             tercihYaz('cikti', cikti);
             form.innerHTML = ''; formKarti = null;
-            baslat(dosyaId, ad, cikti, kapsam, evraklar);
+            baslat(dosyaId, ad, cikti, kapsam, evraklar, kart);
         }));
         kutu.appendChild(dugme('Vazgeç', 'rgba(255,255,255,0.15)', function() {
             form.innerHTML = ''; formKarti = null;
@@ -6276,6 +6355,7 @@ const _EK_BETIK_DOSYALARI: &[&str] = &[
     "paylas.js",
     "guncelleme.js",
     "yazi.js",
+    "buroya_ekle.js",
     "ayarlar.js",
 ];
 // armonia-renk.css: UYAP stilindeki lacivert/gri renkleri tema değişkenlerimize bağlayan, araclar/renk_uret.py ile
@@ -6923,6 +7003,19 @@ pub fn _is_ip_or_local(hostname: &str) -> bool {
     h.parse::<IpAddr>().is_ok()
 }
 
+/// Origin (`şema://ad[:port]`) isteğin Host başlığıyla (`ad[:port]`) aynı yeri mi gösteriyor (05.12.2026)? Port
+/// yazılmamışsa şemanın varsayılanı sayılır. Host başlığı yoksa eski davranış (yalnız IP/yerel ad denetimi) geçerli.
+pub fn _origin_host_ayni(origin: &str, host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return true;
+    }
+    let Ok(o) = url::Url::parse(origin.trim()) else { return false };
+    let Ok(h) = url::Url::parse(&format!("{}://{}", o.scheme(), host)) else { return false };
+    o.host_str().map(str::to_ascii_lowercase) == h.host_str().map(str::to_ascii_lowercase)
+        && o.port_or_known_default() == h.port_or_known_default()
+}
+
 pub fn _local_token_file() -> PathBuf {
     #[cfg(windows)]
     {
@@ -7286,7 +7379,16 @@ fn require_auth(
     }
 
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        if origin.eq_ignore_ascii_case("null") || !_is_ip_or_local(&_hostname_of(origin)) {
+        // GÜVENLİK (05.12.2026 inceleme): Origin bir IP ya da yerel ad olmakla kalmaz, isteğin geldiği adresin (Host)
+        // KENDİSİ olmalı. Eskiden "http://203.0.113.5" gibi herhangi bir IP'deki sayfa geçiyordu (Fetch Metadata
+        // göndermeyen tarayıcıda çapraz site POST'u buraya ulaşabilirdi).
+        // İstemci bilgisayarın yerel vekili (oturum_al.rs) Host'u ofisin adresiyle değiştirip asıl adresi X-Forwarded-Host
+        // ile taşır; Origin orada 127.0.0.1:8800 kalır. Başka bir sitedeki sayfa X-Forwarded-Host ekletemez (özel başlık
+        // CORS ön denetimine takılır), o yüzden onunla eşleşmek de güvenlidir.
+        let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let ileri = headers.get("x-forwarded-host").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let ayni = _origin_host_ayni(origin, host) || (!ileri.trim().is_empty() && _origin_host_ayni(origin, ileri));
+        if origin.eq_ignore_ascii_case("null") || !_is_ip_or_local(&_hostname_of(origin)) || !ayni {
             return Err(AuthRejection::Http(
                 StatusCode::FORBIDDEN,
                 "Yetkisiz Origin (çapraz-site istek reddedildi).",
@@ -7477,15 +7579,16 @@ async fn lan_ping(
 }
 
 static _AGENT_PING_ORIGINS: Lazy<HashSet<String>> = Lazy::new(|| {
-    let mut set: HashSet<String> = [
-        "https://www.cokluuyap.com",
-        "https://cokluuyap.com",
-        "http://127.0.0.1:8080",
-        "http://localhost:8080",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut set: HashSet<String> = ["https://www.cokluuyap.com", "https://cokluuyap.com"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // GÜVENLİK (05.12.2026 inceleme): yerel 8080 (sitenin geliştirme sunucusu) yalnız geliştirme derlemesinde; sürümde
+    // bu bilgisayarda 8080'de açılan herhangi bir sayfa yardımcı uca (pano vb.) istek atabiliyordu.
+    if cfg!(debug_assertions) {
+        set.insert("http://127.0.0.1:8080".to_string());
+        set.insert("http://localhost:8080".to_string());
+    }
     if let Ok(extra) = std::env::var("UYAP_AGENT_PING_ORIGINS") {
         for o in extra.split(',') {
             let clean = o.trim().trim_end_matches('/').to_string();
@@ -8657,4 +8760,24 @@ pub fn main() {
             eprintln!("[!] {}", e);
         }
     });
+}
+
+#[cfg(test)]
+mod origin_testleri {
+    use super::_origin_host_ayni;
+
+    #[test]
+    fn origin_host_ile_ayni_olmali() {
+        assert!(_origin_host_ayni("https://192.168.1.5:8843", "192.168.1.5:8843"));
+        assert!(_origin_host_ayni("http://127.0.0.1:8800", "127.0.0.1:8800"));
+        assert!(_origin_host_ayni("http://LOCALHOST:8800", "localhost:8800"));
+        assert!(_origin_host_ayni("https://192.168.1.5", "192.168.1.5:443"));
+        // Başka IP'deki sayfa ya da başka port: reddedilir (eskiden IP olması yetiyordu).
+        assert!(!_origin_host_ayni("http://203.0.113.5", "192.168.1.5:8843"));
+        assert!(!_origin_host_ayni("http://127.0.0.1:8080", "127.0.0.1:8800"));
+        assert!(!_origin_host_ayni("https://192.168.1.5:8843", "192.168.1.6:8843"));
+        assert!(!_origin_host_ayni("bozuk", "192.168.1.5:8843"));
+        // Host başlığı yoksa eski davranış.
+        assert!(_origin_host_ayni("http://192.168.1.5", ""));
+    }
 }

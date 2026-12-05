@@ -37,6 +37,16 @@
     kartlar.forEach(function(k) { k.acik = false; });
     const oturumKimlik = {};          // anahtar → bu sayfa yüklemesinde geçerli dosyaId
     let mesgul = false, xIleKapanan = null;
+    // Yazan istekten (talep gönder, kaydet…) sonra kart eski kalır: UYAP sekmeleri bir kez yükleyip tutuyor
+    // (canlı, 05.12.2026: talep gönderildi, Evrak sekmesine dönülünce yeni evrak yoktu; ancak küçültüp açınca geldi).
+    // Yazma görülünce açık kart "kirli" işaretlenir; kullanıcı sekme değiştirince kart o sekmede UYAP'tan yeniden açılır.
+    const kirli = new Set();          // anahtar
+    const sonSekme = {};              // anahtar → izle()'nin son gördüğü sekme
+    window.addEventListener('cu-uyap-yazdi', function() {
+        const el = gorunurKart();
+        const s = el && kartDurumu(el);
+        if (s) { kirli.add(s.anahtar); sonSekme[s.anahtar] = s.sekme; }
+    });
 
     const bekle = function(ms) { return new Promise(function(r) { setTimeout(r, ms); }); };
     async function bekleKadar(kosul, ms) {
@@ -120,6 +130,18 @@
         ciz();
         return true;
     }
+
+    // ── Yenile: açık kartı aynı sekme ve belgeyle UYAP'tan yeniden aç (küçült + aç ile aynı yol) ──
+    async function yenile(kartEl) {
+        if (mesgul) return;
+        const s = kartDurumu(kartEl);
+        if (!s) return;
+        kirli.delete(s.anahtar);
+        if (!kucult(kartEl)) return;
+        await bekleKadar(function() { return !gorunurKart(); }, 3000);
+        await ac(s.anahtar);
+    }
+    window.__cuKartYenile = function() { const el = gorunurKart(); if (el) yenile(el); };
 
     // ── Aç: (gerekirse açık kartı küçült) → ana sayfa → kartı aç → sekme + belge ──
     async function ac(anahtar) {
@@ -269,6 +291,11 @@
             kucuk = pencereDugmesi('data-kucult', 'icon-minus', 'Görev çubuğuna küçült (sekme ve seçili belge hatırlanır)', function() { kullaniciKucult(kartEl); });
             x.parentElement.insertBefore(kucuk, x);
         }
+        let yen = bas.querySelector('[data-cu-yenile]');
+        if (!yen) {
+            yen = pencereDugmesi('data-cu-yenile', 'icon-refresh-cw', 'Yenile: dosyayı UYAP\'tan yeniden yükle (sekme ve seçili belge korunur)', function() { yenile(kartEl); });
+            x.parentElement.insertBefore(yen, kucuk);
+        }
         let tam = bas.querySelector('[data-cu-tam]');
         if (!tam && uyapTam) {
             tam = pencereDugmesi('data-cu-tam', 'icon-maximize', 'Tam ekran', function() {
@@ -284,7 +311,8 @@
             if (ikon && ikon.className !== sinif) ikon.className = sinif;
             tam.title = tamda ? 'Önceki boyut' : 'Tam ekran';
         }
-        // Sıra: – □ × (React başlığı yeniden çizse de korunur)
+        // Sıra: ↻ – □ × (React başlığı yeniden çizse de korunur)
+        if (yen.nextElementSibling !== kucuk) x.parentElement.insertBefore(yen, kucuk);
         if (kucuk.nextElementSibling !== (tam || x)) x.parentElement.insertBefore(kucuk, tam || x);
         if (tam && tam.nextElementSibling !== x) x.parentElement.insertBefore(tam, x);
     }
@@ -341,6 +369,10 @@
         if (el) { pencereDugmeleri(el); animasyonlariKapat(el); }
         const s = el && kartDurumu(el);
         if (s) tamEkranAc(el, s.anahtar); else tamEkranlanan = null;
+        if (s && !mesgul) {
+            if (kirli.has(s.anahtar) && sonSekme[s.anahtar] !== undefined && s.sekme && s.sekme !== sonSekme[s.anahtar]) { yenile(el); return; }
+            sonSekme[s.anahtar] = s.sekme;
+        }
         let degisti = false;
         kartlar.forEach(function(k) {
             const acik = !!s && k.anahtar === s.anahtar;

@@ -1,0 +1,136 @@
+//! Büroya alınmayacak icra dosyaları (05.12.2026, kullanıcı isteği: "bu bilgisayarda banka alacakları icra müdürlükleri,
+//! abonelik sözleşmesi icra müdürlükleri, merkezi takip sistemi (MTS) dosyalarını almak istemiyorum").
+//!
+//! Kural büro veritabanında (`buro_ayar`, anahtar `dosya_haric`) durur: icra dairesi adında geçen ifadeler ve MTS
+//! dosyalarını alma. Kullanıcı kararları (05.12.2026): alacaklı kuralı yok (arama sonucunda alacaklı adı gelmez; ek
+//! istek gerekir); kurala uyan ve büroda ZATEN kayıtlı dosyalara dokunulmaz, kural yalnız yeni eklemeyi engeller.
+//!
+//! Kullanıldığı yerler: "Dosya ara ve ekle" listesinde kurala takılan dosya işaretlenir (yine de elle seçilebilir);
+//! toplu "Dosya listesi" taramasında kurala takılan YENİ dosya veritabanına yazılmaz.
+
+use postgres::GenericClient;
+use serde_json::{json, Value};
+
+use crate::icra_tebligat::tr_kucuk;
+
+const ANAHTAR: &str = "dosya_haric";
+const EN_COK_IFADE: usize = 50;
+const IFADE_UZUNLUGU: usize = 120;
+
+fn hata(e: postgres::Error) -> String {
+    format!("veritabanı: {e}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kural {
+    /// İcra dairesinin adında geçerse dosya alınmaz (büyük / küçük harf ve Türkçe harf farkı gözetilmez).
+    pub daireler: Vec<String>,
+    /// MTS (Merkezi Takip Sistemi) dosyaları alınmaz.
+    pub mts: bool,
+}
+
+impl Default for Kural {
+    /// Hiç kaydedilmemişse kullanıcının bu bilgisayar için söylediği kural.
+    fn default() -> Self {
+        Kural { daireler: vec!["Banka Alacakları".into(), "Abonelik Sözleşmesi".into()], mts: true }
+    }
+}
+
+impl Kural {
+    /// Dosya bu kurala takılıyorsa nedeni.
+    pub fn neden(&self, birim_adi: &str, tur: &str) -> Option<String> {
+        if self.mts && crate::icra_api::mts_mi(0, tur) {
+            return Some("MTS dosyası".into());
+        }
+        let ad = tr_kucuk(birim_adi);
+        self.daireler
+            .iter()
+            .find(|x| !x.trim().is_empty() && ad.contains(&tr_kucuk(x.trim())))
+            .map(|x| format!("icra dairesi: \"{}\"", x.trim()))
+    }
+
+    pub fn json(&self) -> Value {
+        json!({"daireler": self.daireler, "mts": self.mts})
+    }
+}
+
+/// Kayıtlı değerden kural (yoksa varsayılan). Bozuk alan varsayılana düşer.
+pub fn coz(v: &Value) -> Kural {
+    if !v.is_object() {
+        return Kural::default();
+    }
+    let d = Kural::default();
+    Kural {
+        daireler: v["daireler"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or(d.daireler),
+        mts: v["mts"].as_bool().unwrap_or(d.mts),
+    }
+}
+
+pub fn oku<C: GenericClient>(c: &mut C) -> Result<Kural, String> {
+    let v = c.query_opt("SELECT deger FROM buro_ayar WHERE anahtar = $1", &[&ANAHTAR]).map_err(hata)?.map(|s| s.get::<_, Value>(0));
+    Ok(v.map(|v| coz(&v)).unwrap_or_default())
+}
+
+/// `GET /__cu__/veri/dosya_haric`.
+pub fn ayar<C: GenericClient>(c: &mut C) -> Result<Value, String> {
+    Ok(oku(c)?.json())
+}
+
+/// `POST /__cu__/veri/dosya_haric {daireler: [metin], mts: bool}`.
+pub fn ayar_yaz<C: GenericClient>(c: &mut C, g: &Value) -> Result<Value, String> {
+    let dizi = g["daireler"].as_array().ok_or("İcra dairesi listesi gelmedi.")?;
+    let mut daireler: Vec<String> = Vec::new();
+    for x in dizi {
+        let s = x.as_str().ok_or("İcra dairesi ifadesi metin olmalı.")?.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.chars().count() > IFADE_UZUNLUGU {
+            return Err(format!("İfade çok uzun (en çok {IFADE_UZUNLUGU} harf): {s}"));
+        }
+        if tr_kucuk(s).chars().filter(|c| c.is_alphanumeric()).count() < 3 {
+            return Err(format!("İfade çok kısa (en az 3 harf; her daireye uymasın): {s}"));
+        }
+        if !daireler.iter().any(|d| tr_kucuk(d) == tr_kucuk(s)) {
+            daireler.push(s.to_string());
+        }
+    }
+    if daireler.len() > EN_COK_IFADE {
+        return Err(format!("En çok {EN_COK_IFADE} ifade girilebilir."));
+    }
+    let k = Kural { daireler, mts: g["mts"].as_bool().ok_or("MTS seçimi gelmedi.")? };
+    c.execute(
+        "INSERT INTO buro_ayar (anahtar, deger) VALUES ($1, $2)
+         ON CONFLICT (anahtar) DO UPDATE SET deger = EXCLUDED.deger, guncellendi = now()",
+        &[&ANAHTAR, &k.json()],
+    )
+    .map_err(hata)?;
+    Ok(k.json())
+}
+
+#[cfg(test)]
+mod testler {
+    use super::*;
+
+    #[test]
+    fn kural_uygular() {
+        let k = Kural::default();
+        assert_eq!(k.neden("İstanbul Banka Alacakları İcra Müdürlüğü", "İcra Dosyası").as_deref(), Some("icra dairesi: \"Banka Alacakları\""));
+        assert!(k.neden("ISTANBUL BANKA ALACAKLARI ICRA MUDURLUGU", "İcra Dosyası").is_some(), "Türkçe harf / büyük harf farkı");
+        assert!(k.neden("Ankara Abonelik Sözleşmesi İcra Dairesi", "").is_some());
+        assert_eq!(k.neden("Çeşme İcra Dairesi", "MTS").as_deref(), Some("MTS dosyası"));
+        assert_eq!(k.neden("Çeşme İcra Dairesi", "İcra Dosyası"), None);
+        let k = Kural { daireler: vec![], mts: false };
+        assert_eq!(k.neden("İstanbul Banka Alacakları İcra Müdürlüğü", "MTS"), None);
+    }
+
+    #[test]
+    fn kayittan_cozer() {
+        assert_eq!(coz(&Value::Null), Kural::default());
+        assert_eq!(coz(&json!({"daireler": [" Banka ", ""], "mts": false})), Kural { daireler: vec!["Banka".into()], mts: false });
+        assert_eq!(coz(&json!({"mts": false})).daireler, Kural::default().daireler);
+    }
+}

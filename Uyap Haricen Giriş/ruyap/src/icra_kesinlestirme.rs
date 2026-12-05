@@ -937,12 +937,6 @@ pub fn dosya_satirlari<C: GenericClient>(c: &mut C, dosya: i64, bugun: NaiveDate
     Ok(satirlari_oku(c, bugun)?.satirlar.into_iter().filter(|s| s.dosya == dosya).collect())
 }
 
-/// Dosya panelindeki "Veritabanını güncelle": UYAP'tan kesinleşme okunmalı mı (süresi dolmuş, mazbatası dönmüş ve
-/// UYAP'ta kesinleşmesi görülmemiş borçlu var mı)?
-pub fn kesinlesme_sorulmali(s: &Satir) -> bool {
-    matches!(s.grup, "kesinlestirilebilir" | "talep_sonucsuz" | "talep_gonderildi")
-}
-
 /// Talep için kullanıcıya sorulacak borçlular (Kesinleştirme sekmesindeki "talep" işiyle aynı ölçüt).
 pub fn talep_adayi(s: &Satir) -> bool {
     ise_uygun(s, "talep")

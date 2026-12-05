@@ -522,7 +522,7 @@ fn decrypt_private_key(raw: &[u8], parola: &str) -> Result<Vec<u8>, String> {
 
 /// X.509 NameConstraints (OID 2.5.29.30) critical extension DER encoding:
 /// SEQUENCE { [0] EXPLICIT { SEQUENCE { [2] IMPLICIT "avukat.uyap.gov.tr" } } }
-fn build_name_constraints_der(dns_name: &str) -> Vec<u8> {
+pub(crate) fn build_name_constraints_der(dns_name: &str) -> Vec<u8> {
     let name_bytes = dns_name.as_bytes();
     // GeneralName dNSName [2] IMPLICIT IA5String
     let mut gn = Vec::with_capacity(2 + name_bytes.len());

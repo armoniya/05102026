@@ -139,6 +139,8 @@ pub mod icra_tebligat;
 pub mod icra_kayit;
 pub mod icra_tarama;
 pub mod icra_durum;
+pub mod icra_haric;
+pub mod alacak_haczi_gonder;
 pub mod icra_api;
 pub mod dosya_arama;
 pub mod iban;

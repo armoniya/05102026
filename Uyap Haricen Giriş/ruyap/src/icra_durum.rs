@@ -232,9 +232,12 @@ pub fn borclu_kesinlesme_hesapla(
             continue;
         }
         let Some(t) = k.sure_baslangici() else { continue };
-        teblig = teblig.max(Some(t));
+        // En ESKİ geçerli tebliğ süreyi başlatır (kullanıcı bulgusu 05.12.2026, Çeşme İcra 2026/379, Örnek 13): kesinleşmiş
+        // takipte icra mahkemesinin tahliye kararından sonra gönderilen "Ödeme İcra Emri" (e-tebligat, mazbatası dönmüş
+        // sayılır) en yeni tebliğ seçildiği için kesinleşmeyi 30 gün ileri atıyor, takip "kesinleşme bekliyor"a düşüyordu.
+        teblig = Some(teblig.map_or(t, |x| x.min(t)));
         if k.mazbatasi_dondu_mu() {
-            mazbatali = mazbatali.max(Some(t));
+            mazbatali = Some(mazbatali.map_or(t, |x| x.min(t)));
         }
     }
     if let Some(t) = mazbatali {
@@ -1205,6 +1208,11 @@ mod tests {
         // İki ödeme emri: mazbatası dönmüş eski tebliğ kesinleştirir
         let yeni_teslim = fiziki("TESLİM EDİLDİ", Some(g(2026, 10, 20)), "Normal Tebligat[BORÇLU X]");
         assert_eq!(h(false, &[mazbatali.clone(), yeni_teslim.clone()], g(2026, 10, 21), None, Some(7)), ("kesinlesti".into(), Some(g(2026, 10, 13))));
+        // Kesinleşmiş takipte sonradan gönderilen emir (tahliye kararı üzerine icra emri, e-tebligat: mazbata beklenmez)
+        // kesinleşmeyi geri almaz; sıra önemsiz
+        let sonraki_e = OdemeEmri { elektronik_tebligat: true, son_islem_gunu: Some(g(2026, 11, 25)), evrak_gunu: Some(g(2026, 11, 25)), ..Default::default() };
+        assert_eq!(h(false, &[mazbatali.clone(), sonraki_e.clone()], g(2026, 12, 5), None, Some(30)), ("kesinlesti".into(), Some(g(2026, 11, 5))));
+        assert_eq!(h(false, &[sonraki_e, mazbatali.clone()], g(2026, 12, 5), None, Some(30)).0, "kesinlesti");
         assert_eq!(h(false, &[yeni_teslim], g(2026, 10, 21), None, Some(7)), ("kesinlesme_bekliyor".into(), Some(g(2026, 10, 28))));
         // E-tebligat: tebliğ = evrak tarihi, süre 5 gün sonra başlar, mazbata beklenmez
         let e = OdemeEmri { elektronik_tebligat: true, son_islem_gunu: Some(g(2026, 10, 1)), evrak_gunu: Some(g(2026, 10, 1)), ..Default::default() };

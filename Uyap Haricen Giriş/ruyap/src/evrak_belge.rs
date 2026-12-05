@@ -58,6 +58,12 @@ pub struct BelgeIstegi {
     pub tensip: bool,
     /// Yalnız evrak listesi UYAP'tan alınır (belge indirilmez; "Belgeler" bölümü).
     pub liste: bool,
+    /// Liste alınır ve büroda kaydı olmayan bütün asıl evraklar indirilip kaydedilir ("Büroya ekle" / büro penceresi,
+    /// 05.12.2026). Ekler (kendi birim evrak no'su yok) şimdilik indirilmez.
+    pub tumu: bool,
+    /// `evrak_no`'nun eki (1'den başlayan sıra; UYAP evrak listesindeki `ekEvrakListesi` sırası). Avukatın talebi çoğu
+    /// zaman tensip zaptının eki olarak listelenir (05.12.2026, şema 0043).
+    pub ek: Option<i16>,
 }
 
 /// Gövdeden istek; `belge` yoksa `None`.
@@ -79,8 +85,18 @@ pub fn istek_coz(v: &Value) -> Result<Option<BelgeIstegi>, String> {
         return Err("Haciz kalemi geçersiz.".into());
     }
     let b = |a: &str| v.get(a).and_then(Value::as_bool).unwrap_or(false);
-    let i = BelgeIstegi { evrak_no: no("evrak_no")?, talep_no: no("talep_no")?, kalem, tensip: b("tensip"), liste: b("liste") };
-    if i.evrak_no.is_none() && i.talep_no.is_none() && i.kalem.is_none() && !i.liste {
+    let i = BelgeIstegi { evrak_no: no("evrak_no")?, talep_no: no("talep_no")?, kalem, tensip: b("tensip"), liste: b("liste"), tumu: b("tumu"), ek: None };
+    let i = BelgeIstegi {
+        ek: match v.get("ek") {
+            None | Some(Value::Null) => None,
+            Some(x) => Some(x.as_i64().and_then(|n| i16::try_from(n).ok()).filter(|n| (1..=500).contains(n)).ok_or("Ek sırası geçersiz.")?),
+        },
+        ..i
+    };
+    if i.ek.is_some() && (i.evrak_no.is_none() || i.tensip) {
+        return Err("Ek yalnız bir evrakla birlikte istenebilir.".into());
+    }
+    if i.evrak_no.is_none() && i.talep_no.is_none() && i.kalem.is_none() && !i.liste && !i.tumu {
         return Err("Hangi belgenin isteneceği belli değil.".into());
     }
     Ok(Some(i))
@@ -159,6 +175,13 @@ pub fn bicim(bayt: &[u8]) -> &'static str {
     let bas = &bayt[..bayt.len().min(1024)];
     if bas.windows(4).any(|w| w == b"%PDF") {
         "pdf"
+    // Taranmış belgeler (05.12.2026): eskiden "diger" sayılıp gösterilemiyordu.
+    } else if bayt.starts_with(b"II*\x00") || bayt.starts_with(b"MM\x00*") {
+        "tiff"
+    } else if bayt.starts_with(b"\xff\xd8\xff") {
+        "jpeg"
+    } else if bayt.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
     } else if crate::udf_pdf::udf_zip_mi(bayt) {
         "udf"
     } else if bayt.starts_with(b"PK") {
@@ -187,32 +210,65 @@ pub fn metin_cikar(bayt: &[u8]) -> String {
 
 /// Belgeyi kaydeder (varsa yenisiyle değiştirir).
 pub fn kaydet<C: GenericClient>(c: &mut C, dosya: i64, no: i32, bayt: &[u8]) -> Result<(), String> {
+    kaydet_ek(c, dosya, no, 0, bayt)
+}
+
+/// Belgeyi ya da ekini (`ek` > 0: evrak listesindeki sırası) kaydeder. Ekin türü olarak ekin adı yazılır.
+pub fn kaydet_ek<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16, bayt: &[u8]) -> Result<(), String> {
     if bayt.len() > BOYUT_SINIRI {
         return Err(format!("evrak {no}: belge çok büyük ({} MB), saklanmadı", bayt.len() / (1024 * 1024)));
     }
     let tur: String = c
-        .query_opt("SELECT evrak_turu FROM evrak WHERE dosya_id = $1 AND birim_evrak_no = $2", &[&dosya, &no])
+        .query_opt(
+            "SELECT CASE WHEN $3::smallint = 0 THEN evrak_turu
+                         ELSE COALESCE(CASE WHEN jsonb_typeof(ekler) = 'array' THEN ekler -> ($3::int - 1) ->> 'ad' END, '') END
+               FROM evrak WHERE dosya_id = $1 AND birim_evrak_no = $2",
+            &[&dosya, &no, &ek],
+        )
         .map_err(hata)?
-        .map(|s| s.get(0))
+        .map(|s| s.get::<_, String>(0).chars().take(64).collect())
         .unwrap_or_default();
     let (b, metin) = (bicim(bayt), metin_cikar(bayt));
     let alan = crate::kimlik::ofis_hesabi().unwrap_or_default().chars().take(120).collect::<String>();
     c.execute(
-        "INSERT INTO evrak_belge (dosya_id, birim_evrak_no, tur, bicim, veri, metin, alan) VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (dosya_id, birim_evrak_no) DO UPDATE SET tur = EXCLUDED.tur, bicim = EXCLUDED.bicim, veri = EXCLUDED.veri,
+        "INSERT INTO evrak_belge (dosya_id, birim_evrak_no, ek_sira, tur, bicim, veri, metin, alan) VALUES ($1, $2, $8, $3, $4, $5, $6, $7)
+         ON CONFLICT (dosya_id, birim_evrak_no, ek_sira) DO UPDATE SET tur = EXCLUDED.tur, bicim = EXCLUDED.bicim, veri = EXCLUDED.veri,
              metin = EXCLUDED.metin, alan = EXCLUDED.alan, alim = now()",
-        &[&dosya, &no, &tur, &b, &bayt, &metin, &alan],
+        &[&dosya, &no, &tur, &b, &bayt, &metin, &alan, &ek],
     )
     .map_err(hata)?;
     Ok(())
 }
 
+/// Kayıtlı belgenin aslı (UYAP'tan geldiği gibi); kayıtlı değilse `None`.
+pub fn veri_oku<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<Option<Vec<u8>>, String> {
+    veri_oku_ek(c, dosya, no, 0)
+}
+
+/// Kayıtlı belgenin ya da ekinin aslı; kayıtlı değilse `None`.
+pub fn veri_oku_ek<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16) -> Result<Option<Vec<u8>>, String> {
+    Ok(c.query_opt("SELECT veri FROM evrak_belge WHERE dosya_id = $1 AND birim_evrak_no = $2 AND ek_sira = $3", &[&dosya, &no, &ek])
+        .map_err(hata)?
+        .map(|s| s.get(0)))
+}
+
 pub fn var_mi<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<bool, String> {
-    Ok(c.query_opt("SELECT 1 FROM evrak_belge WHERE dosya_id = $1 AND birim_evrak_no = $2", &[&dosya, &no]).map_err(hata)?.is_some())
+    var_mi_ek(c, dosya, no, 0)
+}
+
+pub fn var_mi_ek<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16) -> Result<bool, String> {
+    Ok(c.query_opt("SELECT 1 FROM evrak_belge WHERE dosya_id = $1 AND birim_evrak_no = $2 AND ek_sira = $3", &[&dosya, &no, &ek])
+        .map_err(hata)?
+        .is_some())
 }
 
 /// Kayıtlı belgenin bilgisi ve metni (`/__cu__/veri/evrak_belge?dosya=&no=`). Belgenin kendisi dönmez ([`pdf`]).
 pub fn oku<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<Value, String> {
+    oku_ek(c, dosya, no, 0)
+}
+
+/// [`oku`], ek için de (`ek` > 0): ekin türü yerine adı, haciz okuyucusunun içeriği yalnız asıl evrakta.
+pub fn oku_ek<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16) -> Result<Value, String> {
     let evrak = c
         .query_opt(
             "SELECT evrak_turu, aciklama, to_char(evrak_tarihi, 'DD.MM.YYYY HH24:MI') FROM evrak WHERE dosya_id = $1 AND birim_evrak_no = $2",
@@ -220,8 +276,8 @@ pub fn oku<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<Value, St
         )
         .map_err(hata)?
         .map(|s| json!({"tur": s.get::<_, String>(0), "aciklama": s.get::<_, String>(1), "tarih": s.get::<_, Option<String>>(2)}));
-    // Haciz okuyucusunun çözdüğü içerik (tensipte karar ve gerekçeler).
-    let okunan: Option<Value> = c
+    // Haciz okuyucusunun çözdüğü içerik (tensipte karar ve gerekçeler); ekte yok.
+    let okunan: Option<Value> = if ek > 0 { None } else { c
         .query_opt("SELECT tur, icerik FROM haciz_belge WHERE dosya_id = $1 AND birim_evrak_no = $2 AND tur NOT IN ('okunamadi', 'alinamadi')", &[&dosya, &no])
         .map_err(hata)?
         .map(|s| {
@@ -230,17 +286,18 @@ pub fn oku<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<Value, St
                 o.insert("tur".into(), json!(s.get::<_, String>(0)));
             }
             v
-        });
+        }) };
     let s = c
         .query_opt(
-            "SELECT tur, bicim, metin, to_char(alim, 'DD.MM.YYYY HH24:MI'), octet_length(veri), alan FROM evrak_belge WHERE dosya_id = $1 AND birim_evrak_no = $2",
-            &[&dosya, &no],
+            "SELECT tur, bicim, metin, to_char(alim, 'DD.MM.YYYY HH24:MI'), octet_length(veri), alan FROM evrak_belge
+              WHERE dosya_id = $1 AND birim_evrak_no = $2 AND ek_sira = $3",
+            &[&dosya, &no, &ek],
         )
         .map_err(hata)?;
     Ok(match s {
-        None => json!({"var": false, "no": no, "evrak": evrak, "okunan": okunan}),
+        None => json!({"var": false, "no": no, "ek": ek, "evrak": evrak, "okunan": okunan}),
         Some(s) => json!({
-            "var": true, "no": no, "tur": s.get::<_, String>(0), "bicim": s.get::<_, String>(1), "metin": s.get::<_, String>(2),
+            "var": true, "no": no, "ek": ek, "tur": s.get::<_, String>(0), "bicim": s.get::<_, String>(1), "metin": s.get::<_, String>(2),
             "alim": s.get::<_, Option<String>>(3), "boyut": s.get::<_, i32>(4), "alan": s.get::<_, String>(5), "evrak": evrak, "okunan": okunan,
         }),
     })
@@ -280,16 +337,24 @@ pub fn pdf_yap(bayt: &[u8]) -> Result<Vec<u8>, String> {
         "udf" if bayt.starts_with(b"PK") => crate::udf_pdf::udf_pdf_uret(bayt),
         "udf" => crate::udf_pdf::udf_pdf_uret(&udf_paketle(bayt)?),
         "paket" => paketteki_pdf(bayt).ok_or_else(|| "paketin içinde gösterilebilecek PDF yok".to_string()),
+        b @ ("tiff" | "jpeg" | "png") => crate::evrak_toplu::_pdfe_cevir_rust(bayt, b, ""),
         _ => Err("bu biçimdeki belge gösterilemiyor".into()),
     }
 }
 
+/// Kayıtlı belgenin PDF baytları. Dış hata: belge yok / veritabanı; iç hata: belge PDF'e çevrilemedi (neden).
+pub fn pdf_bayt<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16) -> Result<Result<Vec<u8>, String>, String> {
+    let Some(bayt) = veri_oku_ek(c, dosya, no, ek)? else {
+        return Err(if ek > 0 { format!("Evrak {no} eki {ek} büro veritabanında yok.") } else { format!("Evrak {no} büro veritabanında yok.") });
+    };
+    Ok(std::panic::catch_unwind(|| pdf_yap(&bayt)).unwrap_or_else(|_| Err("belge çevrilemedi".into())))
+}
+
 /// Kayıtlı belgenin PDF'i, base64 (`/__cu__/veri/evrak_belge_pdf?dosya=&no=`). Gösterilemiyorsa `pdf: null` + neden.
+/// Eski uç (geriye uyum). Arayüz artık ikili `evrak_pdf` ucunu kullanır: base64 belgeyi ~%33 büyütüp bellekte birkaç
+/// kopya tutuyordu ve tarayıcı önbelleğe alamıyordu.
 pub fn pdf<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<Value, String> {
-    let s = c.query_opt("SELECT veri FROM evrak_belge WHERE dosya_id = $1 AND birim_evrak_no = $2", &[&dosya, &no]).map_err(hata)?;
-    let Some(s) = s else { return Err(format!("Evrak {no} büro veritabanında yok.")) };
-    let bayt: Vec<u8> = s.get(0);
-    Ok(match std::panic::catch_unwind(|| pdf_yap(&bayt)).unwrap_or_else(|_| Err("belge çevrilemedi".into())) {
+    Ok(match pdf_bayt(c, dosya, no, 0)? {
         Ok(p) => json!({"pdf": base64::engine::general_purpose::STANDARD.encode(p)}),
         Err(e) => json!({"pdf": null, "neden": e}),
     })
@@ -299,7 +364,7 @@ pub fn pdf<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<Value, St
 /// kayıtlıysa belge bilgisi. Arayüz belge kayıtlıysa UYAP'a hiç gitmez.
 pub fn cozumle<C: GenericClient>(c: &mut C, dosya: i64, ist: &BelgeIstegi) -> Result<Value, String> {
     Ok(match hedef_bul(c, dosya, ist)? {
-        Hedef::Evrak { no, talep } => json!({"hedef": "evrak", "no": no, "talep": talep, "belge": oku(c, dosya, no)?}),
+        Hedef::Evrak { no, talep } => json!({"hedef": "evrak", "no": no, "talep": talep, "belge": oku_ek(c, dosya, no, ist.ek.unwrap_or(0))?}),
         Hedef::TalepYok => json!({"hedef": "talep_yok"}),
         Hedef::TensipYok { talep } => json!({"hedef": "tensip_yok", "talep": talep}),
     })
@@ -348,16 +413,27 @@ pub(crate) fn taze_sil(dosya: i64) {
 
 /// Dosyanın kayıtlı evrak listesi ("Belgeler" bölümü; `/__cu__/veri/evrak_listesi?dosya=`). UYAP'a gitmez.
 pub fn dosya_evraklari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Value, String> {
-    let alim: Option<String> = c
-        .query_opt("SELECT to_char(evrak_listesi_zamani, 'DD.MM.YYYY HH24:MI') FROM dosya WHERE id = $1", &[&dosya])
+    // yas_dk: liste kaç dakika önce UYAP'tan alındı (alınmadıysa null). Arayüz eskiyse listeyi kendiliğinden tazeler.
+    let (alim, yas_dk): (Option<String>, Option<i64>) = c
+        .query_opt(
+            "SELECT to_char(evrak_listesi_zamani, 'DD.MM.YYYY HH24:MI'),
+                    (EXTRACT(EPOCH FROM (now() - evrak_listesi_zamani)) / 60)::bigint
+               FROM dosya WHERE id = $1",
+            &[&dosya],
+        )
         .map_err(hata)?
-        .and_then(|s| s.get(0));
+        .map(|s| (s.get(0), s.get(1)))
+        .unwrap_or((None, None));
     let satirlar = c
         .query(
             "SELECT e.birim_evrak_no, e.evrak_turu, e.aciklama, to_char(e.evrak_tarihi, 'DD.MM.YYYY HH24:MI'), to_char(e.evrak_tarihi, 'YYYY-MM-DD HH24:MI'),
                     e.gonderen, COALESCE(jsonb_array_length(CASE WHEN jsonb_typeof(e.ekler) = 'array' THEN e.ekler END), 0),
-                    (b.birim_evrak_no IS NOT NULL)
-               FROM evrak e LEFT JOIN evrak_belge b ON b.dosya_id = e.dosya_id AND b.birim_evrak_no = e.birim_evrak_no
+                    (b.birim_evrak_no IS NOT NULL),
+                    COALESCE((SELECT jsonb_agg(x ->> 'ad' ORDER BY i) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.ekler) = 'array' THEN e.ekler END)
+                                                                        WITH ORDINALITY AS a(x, i)), '[]'::jsonb),
+                    COALESCE((SELECT array_agg(k.ek_sira) FROM evrak_belge k WHERE k.dosya_id = e.dosya_id AND k.birim_evrak_no = e.birim_evrak_no AND k.ek_sira > 0),
+                             '{}'::smallint[])
+               FROM evrak e LEFT JOIN evrak_belge b ON b.dosya_id = e.dosya_id AND b.birim_evrak_no = e.birim_evrak_no AND b.ek_sira = 0
               WHERE e.dosya_id = $1 ORDER BY e.evrak_tarihi DESC NULLS LAST, e.birim_evrak_no DESC",
             &[&dosya],
         )
@@ -365,13 +441,29 @@ pub fn dosya_evraklari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Value,
     let evraklar: Vec<Value> = satirlar
         .iter()
         .map(|s| {
+            // Ekler: listedeki sırası (1'den), adı ve büroda kayıtlı mı (05.12.2026: ekler "Belgeler"de satır olarak görünür).
+            let kayitli_ekler: Vec<i16> = s.get(9);
+            let adlar: Value = s.get(8);
+            let ekler: Vec<Value> = adlar
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .enumerate()
+                        .map(|(i, ad)| {
+                            let sira = i as i16 + 1;
+                            json!({"sira": sira, "ad": ad.as_str().unwrap_or(""), "kayitli": kayitli_ekler.contains(&sira)})
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             json!({
                 "no": s.get::<_, i32>(0), "tur": s.get::<_, String>(1), "aciklama": s.get::<_, String>(2), "tarih": s.get::<_, Option<String>>(3),
                 "sira": s.get::<_, Option<String>>(4), "gonderen": s.get::<_, String>(5), "ek": s.get::<_, i32>(6), "kayitli": s.get::<_, bool>(7),
+                "ekler": ekler,
             })
         })
         .collect();
-    Ok(json!({"alim": alim, "evraklar": evraklar}))
+    Ok(json!({"alim": alim, "yas_dk": yas_dk, "evraklar": evraklar}))
 }
 
 /// Belgeyi UYAP'tan indirir. Dış hata: ağ / iptal; iç hata: UYAP vermedi.
@@ -402,6 +494,87 @@ fn indirileni_kaydet<C: GenericClient>(c: &mut C, dosya: i64, no: i32, bayt: &[u
     Ok(())
 }
 
+/// Dosyanın bütün belgeleri: evrak listesi alınır, büroda kaydı olmayan her asıl evrak (en yeniden eskiye) indirilip
+/// aslıyla kaydedilir. Kayıtlı olana istek atılmaz; istek aralığı `_uyap`'ın kuralı. Bir belge alınamazsa sonrakine geçilir.
+async fn tumunu_indir<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &str, etiket: &str) -> Result<(), String> {
+    let bugun = chrono::Local::now().date_naive();
+    t.mesaj_yaz(format!("{etiket}: evrak listesi alınıyor…"));
+    let evraklar = match crate::icra_guncelle::evrak_listesi(u, uyap_id).await? {
+        Ok(l) => l,
+        Err(neden) => {
+            let m = format!("{etiket}: evrak listesi alınamadı ({neden}).");
+            t.uyari(m.clone());
+            sonuc_yaz(t, json!({"durum": "hata", "mesaj": m}));
+            return Ok(());
+        }
+    };
+    let liste = evraklar.clone();
+    let kayitli: std::collections::HashSet<(i32, i16)> = vt(move |c| {
+        kayit::evrak_listesi_kaydet(c, dosya, &liste)?;
+        hk::zincirleri_guncelle(c, Some(dosya), bugun)?;
+        Ok(c.query("SELECT birim_evrak_no, ek_sira FROM evrak_belge WHERE dosya_id = $1", &[&dosya])
+            .map_err(hata)?
+            .iter()
+            .map(|s| (s.get::<_, i32>(0), s.get::<_, i16>(1)))
+            .collect())
+    })
+    .await?;
+    let harita = crate::icra_haciz_indir::kimlik_haritasi(&evraklar);
+    taze_yaz(dosya, uyap_id, Some(harita.clone()), false);
+    // İndirilecekler: (evrak no, ek sırası, UYAP kimliği); asıl evrak (ek 0) ve ekleri (listedeki sırası), en yeniden eskiye.
+    let mut isler: Vec<(i32, i16, String)> = Vec::new();
+    let mut onceden = 0usize;
+    for (no, (k, ekler)) in &harita {
+        let parcalar = std::iter::once((0i16, k)).chain(ekler.iter().enumerate().map(|(i, (_, ek))| (i as i16 + 1, ek)));
+        for (ek, kimlik) in parcalar {
+            if kimlik.is_empty() {
+                continue;
+            }
+            if kayitli.contains(&(*no, ek)) {
+                onceden += 1;
+            } else {
+                isler.push((*no, ek, kimlik.clone()));
+            }
+        }
+    }
+    isler.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let toplam = isler.len();
+    let ek_sayisi: usize = harita.values().map(|(_, e)| e.len()).sum();
+    t.inner.lock().unwrap().rapor.push(format!("✔ Evrak listesi alındı ({} evrak, {ek_sayisi} ek; {onceden} belge zaten büroda).", harita.len()));
+    let (mut alinan, mut hatali, mut hazir) = (0usize, 0usize, false);
+    for (i, (no, ek, k)) in isler.into_iter().enumerate() {
+        t.mesaj_yaz(format!("{etiket}: belgeler indiriliyor ({}/{toplam})…", i + 1));
+        match indir(u, uyap_id, k, &mut hazir).await? {
+            Ok(bayt) => {
+                vt(move |c| if ek == 0 { indirileni_kaydet(c, dosya, no, &bayt) } else { kaydet_ek(c, dosya, no, ek, &bayt) }).await?;
+                alinan += 1;
+            }
+            Err(e) => {
+                hatali += 1;
+                if hatali <= 5 {
+                    let ad = if ek > 0 { format!("evrak {no} eki {ek}") } else { format!("evrak {no}") };
+                    t.uyari(format!("{etiket} {ad}: alınamadı ({e})"));
+                }
+            }
+        }
+    }
+    taze_yaz(dosya, uyap_id, None, hazir);
+    if alinan > 0 {
+        vt(move |c| hk::zincirleri_guncelle(c, Some(dosya), bugun).map(|_| ())).await?;
+    }
+    let mut m = format!("{etiket}: {alinan} belge indirildi ve büroya kaydedildi");
+    if onceden > 0 {
+        m.push_str(&format!(", {onceden} belge zaten kayıtlıydı"));
+    }
+    if hatali > 0 {
+        m.push_str(&format!(", {hatali} belge alınamadı"));
+    }
+    m.push('.');
+    t.inner.lock().unwrap().rapor.push(format!("✔ {m}"));
+    sonuc_yaz(t, json!({"durum": "liste", "sayi": harita.len(), "alinan": alinan, "hatali": hatali, "mesaj": m}));
+    Ok(())
+}
+
 /// İşin sonucu (`belge_sonuc`): `{durum: var | talep_yok | tensip_yok | hata, no?, talep?, mesaj}`.
 fn sonuc_yaz(t: &Tarama, v: Value) {
     let mut g = t.inner.lock().unwrap();
@@ -411,6 +584,9 @@ fn sonuc_yaz(t: &Tarama, v: Value) {
 /// Tek dosya işinin belge adımı (dosya UYAP'ta bulunmuş, `uyap_id` taze).
 pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut String, etiket: &str, ist: &BelgeIstegi) -> Result<(), String> {
     t.asama("belge", 1);
+    if ist.tumu {
+        return tumunu_indir(t, u, dosya, uyap_id, etiket).await;
+    }
     let bugun = chrono::Local::now().date_naive();
     // Hafızadaki taze liste: tensip kontrolü ve "listeyi al" dışında, hedef evrak içindeyse liste yeniden okunmaz.
     let onbellek = taze_al(dosya).filter(|(k, _, _)| k == uyap_id);
@@ -490,6 +666,31 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
         Hedef::TalepYok => json!({"durum": "talep_yok", "mesaj": format!("{etiket}: bu kalemde gönderilmiş haciz talebi UYAP'ın evrak listesinde bulunamadı.")}),
         Hedef::TensipYok { talep } => json!({"durum": "tensip_yok", "talep": talep,
             "mesaj": format!("{etiket}: talebin (evrak {talep}) tensip zaptı henüz gelmemiş. Evrak listesi güncellendi.")}),
+        Hedef::Evrak { no, .. } if ist.ek.is_some() => {
+            // Evrakın eki: kimliği taze listedeki ek sırasından; kayıtlıysa istek atılmaz.
+            let ek = ist.ek.unwrap_or(0);
+            let kayitli = vt(move |c| var_mi_ek(c, dosya, no, ek)).await?;
+            let ek_kimlik = harita.get(&no).and_then(|(_, e)| e.get(usize::try_from(ek - 1).ok()?)).map(|(_, k)| k.clone()).filter(|k| !k.is_empty());
+            if kayitli {
+                json!({"durum": "var", "no": no, "ek": ek, "mesaj": format!("{etiket}: evrak {no} eki {ek} zaten büro veritabanında.")})
+            } else if let Some(k) = ek_kimlik {
+                t.mesaj_yaz(format!("{etiket}: evrak {no} eki {ek} UYAP'tan alınıyor…"));
+                match indir(u, uyap_id, k, &mut hazir).await? {
+                    Ok(bayt) => {
+                        taze_yaz(dosya, uyap_id, None, hazir);
+                        vt(move |c| kaydet_ek(c, dosya, no, ek, &bayt)).await?;
+                        json!({"durum": "var", "no": no, "ek": ek, "mesaj": format!("{etiket}: evrak {no} eki {ek} UYAP'tan alındı.")})
+                    }
+                    Err(e) => {
+                        taze_sil(dosya);
+                        json!({"durum": "hata", "no": no, "ek": ek, "mesaj": format!("{etiket}: evrak {no} eki {ek} alınamadı ({e}).")})
+                    }
+                }
+            } else {
+                taze_sil(dosya);
+                json!({"durum": "hata", "no": no, "ek": ek, "mesaj": format!("{etiket}: evrak {no} eki {ek} UYAP'ın evrak listesinde yok. Yeniden deneyin.")})
+            }
+        }
         Hedef::Evrak { no, talep } => {
             let kayitli = vt(move |c| var_mi(c, dosya, no)).await?;
             let ad = if ist.tensip { "Tensip zaptı" } else { "Belge" };
@@ -543,6 +744,8 @@ mod tests {
         assert_eq!(istek_coz(&Value::Null).unwrap(), None);
         let i = istek_coz(&json!({"evrak_no": 12})).unwrap().unwrap();
         assert_eq!(i, BelgeIstegi { evrak_no: Some(12), ..Default::default() });
+        // "Bütün belgeler" tek başına geçerli bir istek
+        assert_eq!(istek_coz(&json!({"tumu": true})).unwrap(), Some(BelgeIstegi { tumu: true, ..Default::default() }));
         let i = istek_coz(&json!({"kalem": "banka", "tensip": true})).unwrap().unwrap();
         assert_eq!((i.kalem.as_deref(), i.tensip), (Some("banka"), true));
         assert!(istek_coz(&json!({})).is_err(), "hedefsiz");
