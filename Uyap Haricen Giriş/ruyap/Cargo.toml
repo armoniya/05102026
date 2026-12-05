@@ -144,9 +144,16 @@ windows-sys = { version = "0.59", features = [
 # Sürüm derlemesi (05.12.2026, hız incelemesi). panic = "abort" BİLEREK YOK: bozuk UDF/TIFF çevirisindeki panik
 # spawn_blocking'in JoinError'ı ile yakalanıp "çeviri yarıda kaldı" diye işleniyor (evrak_toplu.rs, gerekceli_karar.rs);
 # abort olsaydı tek bozuk belge bütün programı kapatırdı.
+# Günlük derleme hızlı kalır (paralel, artımlı; 05.12.2026: lto + codegen-units = 1 derlemeyi 1-2 dakikadan ~20 dakikaya
+# çıkarıyor ve 8 GB bellekte derlemeyi düşürüyordu). Ağır optimizasyon yalnız dağıtım paketinde:
+#   cargo build --profile dagitim   (çıktı: target/dagitim/)
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
 strip = "symbols"
 debug = false
+incremental = true
+
+[profile.dagitim]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+incremental = false

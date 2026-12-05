@@ -14,26 +14,20 @@ use serde_json::{json, Value};
 use crate::icra_tebligat::tr_kucuk;
 
 const ANAHTAR: &str = "dosya_haric";
-const EN_COK_IFADE: usize = 50;
-const IFADE_UZUNLUGU: usize = 120;
+const EN_COK_IFADE: usize = 2000;
+const IFADE_UZUNLUGU: usize = 150;
 
 fn hata(e: postgres::Error) -> String {
     format!("veritabanı: {e}")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Kural {
-    /// İcra dairesinin adında geçerse dosya alınmaz (büyük / küçük harf ve Türkçe harf farkı gözetilmez).
+    /// Alınmayacak icra daireleri: tam adlarıyla (05.12.2026: "Dosya ara ve ekle"deki onay kutulu daire listesinden;
+    /// büyük / küçük harf ve Türkçe harf farkı gözetilmez).
     pub daireler: Vec<String>,
     /// MTS (Merkezi Takip Sistemi) dosyaları alınmaz.
     pub mts: bool,
-}
-
-impl Default for Kural {
-    /// Hiç kaydedilmemişse kullanıcının bu bilgisayar için söylediği kural.
-    fn default() -> Self {
-        Kural { daireler: vec!["Banka Alacakları".into(), "Abonelik Sözleşmesi".into()], mts: true }
-    }
 }
 
 impl Kural {
@@ -45,7 +39,7 @@ impl Kural {
         let ad = tr_kucuk(birim_adi);
         self.daireler
             .iter()
-            .find(|x| !x.trim().is_empty() && ad.contains(&tr_kucuk(x.trim())))
+            .find(|x| !x.trim().is_empty() && ad.trim() == tr_kucuk(x.trim()).trim())
             .map(|x| format!("icra dairesi: \"{}\"", x.trim()))
     }
 
@@ -91,9 +85,6 @@ pub fn ayar_yaz<C: GenericClient>(c: &mut C, g: &Value) -> Result<Value, String>
         if s.chars().count() > IFADE_UZUNLUGU {
             return Err(format!("İfade çok uzun (en çok {IFADE_UZUNLUGU} harf): {s}"));
         }
-        if tr_kucuk(s).chars().filter(|c| c.is_alphanumeric()).count() < 3 {
-            return Err(format!("İfade çok kısa (en az 3 harf; her daireye uymasın): {s}"));
-        }
         if !daireler.iter().any(|d| tr_kucuk(d) == tr_kucuk(s)) {
             daireler.push(s.to_string());
         }
@@ -117,12 +108,15 @@ mod testler {
 
     #[test]
     fn kural_uygular() {
-        let k = Kural::default();
-        assert_eq!(k.neden("İstanbul Banka Alacakları İcra Müdürlüğü", "İcra Dosyası").as_deref(), Some("icra dairesi: \"Banka Alacakları\""));
+        // Varsayılan kural boş (05.12.2026: program başka bürolarda da kullanılır; her büro kendi kuralını kurar).
+        assert_eq!(Kural::default(), Kural { daireler: vec![], mts: false });
+        let k = Kural { daireler: vec!["İstanbul Banka Alacakları İcra Müdürlüğü".into(), "Ankara Abonelik Sözleşmesi İcra Dairesi".into()], mts: true };
+        assert_eq!(k.neden("İstanbul Banka Alacakları İcra Müdürlüğü", "İcra Dosyası").as_deref(), Some("icra dairesi: \"İstanbul Banka Alacakları İcra Müdürlüğü\""));
         assert!(k.neden("ISTANBUL BANKA ALACAKLARI ICRA MUDURLUGU", "İcra Dosyası").is_some(), "Türkçe harf / büyük harf farkı");
         assert!(k.neden("Ankara Abonelik Sözleşmesi İcra Dairesi", "").is_some());
         assert_eq!(k.neden("Çeşme İcra Dairesi", "MTS").as_deref(), Some("MTS dosyası"));
         assert_eq!(k.neden("Çeşme İcra Dairesi", "İcra Dosyası"), None);
+        assert_eq!(k.neden("Ankara Abonelik Sözleşmesi İcra Dairesi 2", ""), None, "tam ad: benzer adlı daire çıkmaz");
         let k = Kural { daireler: vec![], mts: false };
         assert_eq!(k.neden("İstanbul Banka Alacakları İcra Müdürlüğü", "MTS"), None);
     }

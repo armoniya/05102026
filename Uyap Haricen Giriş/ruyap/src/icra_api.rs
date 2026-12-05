@@ -1929,6 +1929,23 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
             Value::Null
         }
         ("POST", "kesinlesme_tarihi") => json!({ "kesinlesme": kesinlesme_tarihi_elle(c, tam(g, "bag")?, gun_coz(&g["tarih"])?, bugun)? }),
+        // Toplu (05.12.2026): seçili ya da süzgeçteki dosyalar pasife / aktife alınır. Değişmeyen dosyaya dokunulmaz.
+        ("POST", "islem_durumu_toplu") => {
+            let d = IslemDurumu::coz(&metin("durum")).ok_or("Geçersiz işlem durumu.")?;
+            if d == IslemDurumu::Beklemede {
+                return Err("Toplu işlemde yalnız Aktif ya da Pasif seçilebilir.".into());
+            }
+            let idler = dosya_listesi(g)?.ok_or("Dosya seçilmedi.")?;
+            let mut degisen = 0;
+            for id in &idler {
+                let eski: Option<String> = c.query_opt("SELECT islem_durumu FROM dosya WHERE id = $1", &[id]).map_err(hata)?.map(|r| r.get(0));
+                if eski.as_deref().is_some_and(|e| e != d.kod()) {
+                    veri::islem_durumu_ata(c, *id, d, &metin("notu"), None)?;
+                    degisen += 1;
+                }
+            }
+            json!({"degisen": degisen, "dosya_sayisi": idler.len()})
+        }
         ("POST", "islem_durumu") => {
             let d = IslemDurumu::coz(&metin("durum")).ok_or("Geçersiz işlem durumu.")?;
             veri::islem_durumu_ata(c, tam(g, "dosya")?, d, &metin("notu"), gun_coz(&g["bekleme_bitis"])?)?;

@@ -1052,9 +1052,21 @@
         ['tebligat', 'Tebligatlar', '1', '1. adım: ödeme emri ve öteki tebligatlar, tebliğ ve iade durumu'],
         ['kesin', 'Kesinleştirme', '2', '2. adım: tebliğ edilen borçlularda kesinleşme ve kesinleştirme talebi'],
         ['sorgu', 'Sorgu', '3', '3. adım: kesinleşen borçluların banka, araç, tapu, SGK… sorguları'],
-        ['haciz', 'Haciz', '4', '4. adım: haciz talepleri, kararlar, süreler ve haciz konabilecek varlıklar']];
+        ['haciz', 'Haciz', '4', '4. adım: haciz talepleri, kararlar, süreler ve haciz konabilecek varlıklar'],
+        ['talep', 'Taleplerim', '', 'Gönderilmiş ama tensip zaptına henüz bağlanmamış talepler (haciz, genel, programdan gönderilen)']];
+    // Taleplerim ayrı sekme görünür ama Haciz sekmesinin liste altyapısını kullanır (d.sekme 'haciz', görünüm 'talep').
+    function anaSekmeOn(k) {
+        if (k === 'talep') return d.sekme === 'haciz' && d.hz.gorunum === 'talep';
+        if (k === 'haciz') return d.sekme === 'haciz' && d.hz.gorunum !== 'talep';
+        return d.sekme === k;
+    }
     const DIGER_SEKMELER = [['surec', 'Süreçler'], ['bag', 'Dosya Bağları'], ['sure', 'Kesinleşme Süreleri'], ['tatil', 'Resmî Tatiller']];
-    function sekmeAc(k) { digerMenuKapat(); dlKapat(); d.tebPlan = null; d.sekme = k; kutuBirak(); ciz(); yukle(); }
+    function sekmeAc(k) {
+        digerMenuKapat(); dlKapat(); d.tebPlan = null;
+        if (k === 'talep') { d.hz.gorunum = 'talep'; k = 'haciz'; }
+        else if (k === 'haciz' && d.hz.gorunum === 'talep') d.hz.gorunum = 'bekleyen';
+        d.sekme = k; kutuBirak(); ciz(); yukle();
+    }
     let digerMenu = null;
     function digerMenuKapat() {
         if (!digerMenu) return;
@@ -1502,7 +1514,7 @@
             title: 'Süreçler, Dosya Bağları, Kesinleşme Süreleri, Resmî Tatiller', onclick: function() { digerMenuAc(digerDugme); } },
             [digerOn ? 'Diğer: ' + digerOn[1] : 'Diğer', e('span', { sinif: 'ok', metin: ' ▾' })]);
         kok.appendChild(e('div', { sinif: 'i-sekmeler', role: 'tablist' }, ANA_SEKMELER.map(function(s) {
-            return e('button', { sinif: d.sekme === s[0] ? 'on' : '', role: 'tab', title: s[3], onclick: function() { sekmeAc(s[0]); } },
+            return e('button', { sinif: anaSekmeOn(s[0]) ? 'on' : '', role: 'tab', title: s[3], onclick: function() { sekmeAc(s[0]); } },
                 s[2] ? [e('span', { sinif: 'no', metin: s[2] }), s[1]] : [s[1]]);
         }).concat([digerDugme])));
         if (dosyaSekmesi()) {
@@ -1625,6 +1637,8 @@
             kutu.appendChild(dugme(Ne + ' listeye ekle…', n ? 'Satırlarda işaretli olanları yeni ya da mevcut bir listeye ekler' : 'Süzgeçteki bütün dosyaları (bütün sayfalar) yeni ya da mevcut bir listeye ekler',
                 function() { listeyeEklePenceresi(kaynak); }));
             kutu.appendChild(dugme(Ne + ' listeden çıkar…', secili ? '"' + secili.ad + '" listesinden çıkarır' : 'Hangi listeden çıkarılacağı sorulur', function() { listedenCikar(kaynak); }));
+            kutu.appendChild(dugme(Ne + ' pasife al…', 'Pasif dosyalar Dosya Listesi\'nde "İşlemde" seçiliyken görünmez; toplu işler (sorgu, haciz) bu dosyalara istek atmaz. Geri alınabilir (aktife al).', function() { buroDurumuToplu(kaynak, 'pasif'); }));
+            kutu.appendChild(dugme(Ne + ' aktife al…', 'Pasif dosyaları yeniden işleme alır', function() { buroDurumuToplu(kaynak, 'aktif'); }));
         } else if (d.sekme === 'surec') {
             kutu.appendChild(dugme('Seçilileri listeye ekle…', 'Satırlarda işaretli dosyaları bir listeye ekler', function() { listeyeEklePenceresi('secim'); }));
             if (secili) kutu.appendChild(dugme('Seçilileri listeden çıkar…', 'İşaretli dosyaları bu listeden çıkarır', function() { listedenCikar('secim'); }));
@@ -1711,6 +1725,31 @@
                 kapat();
                 await listeDegisti(r.eklenen + ' dosya listeye eklendi' + (k.idler.length > r.eklenen ? ' (' + (k.idler.length - r.eklenen) + ' dosya zaten listedeydi)' : '') + '; listede ' + r.toplam + ' dosya var.');
             } catch (x) { bildir(x.message, 'hata'); ekle.disabled = false; }
+        });
+    }
+    // Toplu büro durumu (05.12.2026): seçili ya da süzgeçteki dosyalar pasife / aktife alınır; geri alınabilir.
+    async function buroDurumuToplu(kaynak, durum) {
+        let k;
+        try { k = await listeKaynagi(kaynak); } catch (x) { bildir(x.message, 'hata'); return; }
+        const pasif = durum === 'pasif';
+        const notu = e('input', { type: 'text', placeholder: 'Not (isteğe bağlı; ör. aciz vesikası, müvekkil talimatı)', 'aria-label': 'Not', stil: 'width:100%;margin-top:8px' });
+        const tamam = e('button', { sinif: 'i-d ana', type: 'button', metin: pasif ? 'Pasife al' : 'Aktife al' });
+        const kapat = kucukPencere(pasif ? 'Pasife al' : 'Aktife al', [
+            e('div', { metin: k.ad.charAt(0).toLocaleUpperCase('tr-TR') + k.ad.slice(1) + (pasif
+                ? ' pasife alınacak. Dosya Listesi\'nde "İşlemde" seçiliyken görünmezler; sorgu ve haciz işleri bu dosyalara istek atmaz. İstediğiniz zaman aktife alabilirsiniz.'
+                : ' aktife alınacak (işleme dönecek).') }),
+            pasif ? notu : null,
+            e('div', { stil: 'display:flex;gap:8px;justify-content:flex-end;margin-top:12px' }, [
+                e('button', { sinif: 'i-d', type: 'button', metin: 'Vazgeç', onclick: function() { kapat(); } }), tamam])
+        ], 480);
+        tamam.addEventListener('click', async function() {
+            tamam.disabled = true;
+            try {
+                const r = await istek('islem_durumu_toplu', { dosyalar: k.idler, durum: durum, notu: pasif ? notu.value.trim() : '' });
+                kapat();
+                bildir(r.degisen + ' dosya ' + (pasif ? 'pasife' : 'aktife') + ' alındı' + (r.dosya_sayisi > r.degisen ? ' (' + (r.dosya_sayisi - r.degisen) + ' dosya zaten ' + (pasif ? 'pasifti' : 'aktifti') + ')' : '') + '.', 'tamam');
+                yukle();
+            } catch (x) { bildir(x.message, 'hata'); tamam.disabled = false; }
         });
     }
     async function listedenCikar(kaynak) {
@@ -6356,6 +6395,9 @@
         { ad: 'Alacaklı', k: 'alacakli', s: 'alacakli' },
         { ad: 'Borçlu', k: 'borclu', s: 'borclu' },
         { ad: 'Tarafımız', k: 'rol', s: 'rol', kodlu: true },
+        // Büro durumu (aktif / pasif / beklemede) ve borçluların özel durumu (itiraz, vefat, vasi, konkordato, iflas…; 05.12.2026)
+        { ad: 'Büro durumu', k: 'buro_durum', s: 'buro_durum', kodlu: true },
+        { ad: 'Özel durum', k: 'ozel', s: 'ozel', kodlu: true },
         { ad: 'Takip Türü', k: 'takip_turu', s: 'takip_turu' },
         { ad: 'Takip Yolu', k: 'takip_yolu', s: 'takip_yolu' },
         { ad: 'Takip Şekli', k: 'takip_sekli', s: 'takip_sekli' },
@@ -6371,6 +6413,11 @@
     ];
     const DL_ROL_RENK = { alacakli: 'var(--i-vurgu-koyu)', borclu: '#c06a2f', diger_alacakli: '#7a5fb0', ucuncu: '#3f7fa3', diger: '#8a877e' };
     const DL_DURUMLAR = [['acik', 'Açık'], ['kapali', 'Kapalı'], ['', 'Tümü']];
+    // Büro durumu ve özel durumlu dosyalar (05.12.2026): seçim bu bilgisayarda hatırlanır. "İşlemde" = pasif olmayanlar.
+    const DL_BURO = [['aktif', 'İşlemde'], ['pasif', 'Pasif'], ['', 'Tümü']];
+    const DL_OZEL_G = [['', 'Göster'], ['gizle', 'Gizle'], ['yalniz', 'Yalnız bunlar']];
+    function dlYerel(k, varsayilan) { try { const v = localStorage.getItem('cu-dl-' + k); return v === null ? varsayilan : v; } catch (x) { return varsayilan; } }
+    function dlYerelYaz(k, v) { try { localStorage.setItem('cu-dl-' + k, v); } catch (x) {} }
     const trSirala = new Intl.Collator('tr', { numeric: true, sensitivity: 'base' });
     // Sütunu olmayan kodlu süzgeçler: dosya yılı (Dosya No süzgecinin içinde) ve açılış / kapanış gününün yılı ve ayı
     // (tarih kutularının yanındaki "Yıl / ay" seçimi). Değerler: yıl "2025", ay "1"…"12"; birden çok seçim satır sonuyla.
@@ -6383,7 +6430,7 @@
     // Sıralanabilir süzgeçler (Süzgeçler penceresi): sütunlar + yıl + yıl / ay.
     const DL_SUZGECLER = DL_SUTUN.filter(function(c) { return c.k; }).concat([DL_YIL, DL_YILAY.acilis_yil, DL_YILAY.acilis_ay, DL_YILAY.kapanis_yil, DL_YILAY.kapanis_ay]);
     function dlFiltreBos() {
-        const f = { durum: 'acik', acilis_bas: '', acilis_son: '', kapanis_bas: '', kapanis_son: '', sirala: '', yon: 'artan', sayfa: 1, sira: [] };
+        const f = { durum: 'acik', buro: dlYerel('buro', 'aktif'), ozel_g: dlYerel('ozel_g', ''), acilis_bas: '', acilis_son: '', kapanis_bas: '', kapanis_son: '', sirala: '', yon: 'artan', sayfa: 1, sira: [] };
         DL_SUZGECLER.forEach(function(c) { f[c.k] = ''; });
         return f;
     }
@@ -6407,7 +6454,7 @@
     }
     function dlSorgusu(sayfasiz) {
         const f = D().filtre, s = {};
-        ['durum', 'acilis_bas', 'acilis_son', 'sirala', 'yon'].forEach(function(k) { if (f[k]) s[k] = f[k]; });
+        ['durum', 'buro', 'ozel_g', 'acilis_bas', 'acilis_son', 'sirala', 'yon'].forEach(function(k) { if (f[k]) s[k] = f[k]; });
         if (f.durum === 'kapali') ['kapanis_bas', 'kapanis_son'].forEach(function(k) { if (f[k]) s[k] = f[k]; });
         D().suzgecler.forEach(function(c) { if (dlEtkin(c)) s[c.k] = f[c.k]; });
         const sira = dlSiraEsitle();
@@ -6824,11 +6871,51 @@
         a.daireYukleniyor = false;
         if (d.dl.ara === a) araCiz();
     }
+    // Daire seçimi (05.12.2026, kullanıcı isteği: "tümünü seç diyip istemediğim daireleri çıkartırsam birimime ait
+    // olmayan dosyaları hiç çekmemiş olurum"): çıkarılan daireler büro ayarıdır (`dosya_haric`, tam adlarıyla): aramada
+    // listelenmez, "Yeni ve kapanan dosyalar" taramasında da büroya yazılmaz. Listeye yeni gelen daire seçili başlar.
+    function araDaireAnahtari(ad) { return trKucuk(ad || '').trim(); }
+    function araCikanMi(a, b) { return a.cikan.has(araDaireAnahtari(b.ad)); }
+    function araSeciliDaireler(a) { return (a.birimler || []).filter(function(b) { return !araCikanMi(a, b); }); }
+    let araKuralSirasi = Promise.resolve();
+    function araCikanYaz(a) {
+        const govdesi = { daireler: Array.from(a.cikan.values()), mts: !!(a.kural && a.kural.mts) };
+        araKuralSirasi = araKuralSirasi.then(function() { return istek('dosya_haric', govdesi); })
+            .then(function(k) { a.kural = k; }, function(x) { bildir('Daire seçimi kaydedilemedi: ' + x.message, 'hata'); });
+    }
+    function araDairePaneli(a, kapali) {
+        const l = a.birimler || [], yazi = trKucuk(a.daireYazi || '');
+        const gorunen = l.filter(function(b) { return !yazi || trKucuk(b.ad).indexOf(yazi) >= 0; });
+        const degis = function(liste, sec) { liste.forEach(function(b) { const k = araDaireAnahtari(b.ad); if (sec) a.cikan.delete(k); else a.cikan.set(k, b.ad); }); araCikanYaz(a); araCiz(); };
+        const ara = e('input', { type: 'search', value: a.daireYazi || '', placeholder: 'Daire ara', 'aria-label': 'İcra dairesi ara', stil: 'width:220px', disabled: kapali });
+        ara.addEventListener('input', function() {
+            a.daireYazi = ara.value; const yer = ara.selectionStart; araCiz();
+            const yeni = govde.querySelector('.i-ara input[type=search]'); if (yeni) { yeni.focus(); try { yeni.setSelectionRange(yer, yer); } catch (x) {} }
+        });
+        const kd = function(metin, title, fn) { return e('button', { sinif: 'i-d kucuk', type: 'button', metin: metin, title: title, disabled: kapali, onclick: fn }); };
+        const gruplar = DL_GRUPLAR.map(function(g) {
+            const uyan = l.filter(function(b) { return g[1](trKucuk(b.ad)); });
+            if (!uyan.length) return null;
+            const hepsi = uyan.every(function(b) { return !araCikanMi(a, b); });
+            return kd((hepsi ? '− ' : '+ ') + g[0] + ' (' + uyan.length + ')', (hepsi ? 'Çıkar: ' : 'Ekle: ') + 'adında bu ifade geçen daireler', function() { degis(uyan, !hepsi); });
+        });
+        const satirlar = gorunen.map(function(b) {
+            const k = e('input', { type: 'checkbox', disabled: kapali });
+            k.checked = !araCikanMi(a, b);
+            k.addEventListener('change', function() { degis([b], k.checked); });
+            return e('label', { stil: 'display:flex;gap:6px;align-items:center;padding:2px 4px' }, [k, e('span', { metin: b.ad })]);
+        });
+        return e('div', { stil: 'border:1px solid var(--i-cizgi,#ddd);border-radius:6px;padding:8px;margin:4px 0 8px' }, [
+            e('div', { stil: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px' }, [ara,
+                kd(yazi ? 'Görünenleri seç' : 'Tümünü seç', '', function() { degis(gorunen, true); }),
+                kd(yazi ? 'Görünenleri çıkar' : 'Hiçbiri', '', function() { degis(gorunen, false); })].concat(gruplar)),
+            e('div', { stil: 'max-height:240px;overflow:auto;columns:2 280px;column-gap:16px' }, satirlar.length ? satirlar : [e('div', { sinif: 'silik', metin: 'Bu aramaya uyan daire yok.' })])]);
+    }
     function araTarihIso(gunOnce) { const t = new Date(Date.now() - gunOnce * 86400000); return t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0') + '-' + String(t.getDate()).padStart(2, '0'); }
     async function araAc() {
         if (d.dl.ara) { d.dl.ara = null; dlCiz(); return; }
         d.dl.onay = null; d.tebPlan = null;
-        const a = d.dl.ara = { birim: '', bas: araTarihIso(30), son: araTarihIso(0), birimler: null, kural: null, kuralAcik: false,
+        const a = d.dl.ara = { cikan: new Map(), suz: {}, suzAcik: null, daireAcik: false, daireYazi: '', bas: araTarihIso(30), son: araTarihIso(0), birimler: null, kural: null,
             isId: null, sonuc: null, hata: '', secim: new Set(), ekleme: null, secenekAcik: false,
             buroBirimleri: [], daireKaynak: '', daireHata: '', daireYukleniyor: false,
             taraf: { kurum: false, adi: '', soyadi: '', tckn: '', kurum_adi: '', vergi_no: '', mersis_no: '' } };
@@ -6840,6 +6927,7 @@
             a.buroBirimleri = (r[0] && r[0].birimler) || [];
             if (a.daireKaynak === 'buro' || (!a.birimler && !a.daireYukleniyor)) a.birimler = a.buroBirimleri;
             a.kural = r[1];
+            a.cikan = new Map(((a.kural && a.kural.daireler) || []).map(function(n) { return [araDaireAnahtari(n), n]; }));
         } catch (x) { a.hata = x.message; }
         await daireler;
         araCiz();
@@ -6863,25 +6951,19 @@
         const a = d.dl.ara;
         if (gtSuruyor()) { bildir(SUREN_IS_IPUCU); return; }
         const tf = a.taraf, tarafVar = tf.kurum ? !!(tf.kurum_adi.trim() || tf.vergi_no.trim() || tf.mersis_no.trim()) : !!(tf.adi.trim() || tf.soyadi.trim() || tf.tckn.trim());
-        if (!a.birim && !a.bas && !a.son && !tarafVar) { bildir('İcra dairesi, açılış tarihi ya da taraf bilgisi girin.', 'hata'); return; }
-        const b = (a.birimler || []).find(function(x) { return x.birim_id === a.birim; });
+        const secili = araSeciliDaireler(a), tumu = secili.length === (a.birimler || []).length;
+        if (!secili.length) { bildir('En az bir icra dairesi seçin.', 'hata'); return; }
+        if (tumu && !a.bas && !a.son && !tarafVar) { bildir('Bütün daireler seçiliyken açılış tarihi ya da taraf bilgisi girin (ya da daire çıkarın).', 'hata'); return; }
+        const b = secili.length === 1 ? secili[0] : null;
         a.sonuc = null; a.hata = ''; a.secim = new Set(); a.ekleme = null; a.secenekAcik = false;
         try {
-            const t = await gtIstek('', { mod: 'ara', birim_id: a.birim, birim_adi: b ? b.ad : '', acilis_bas: a.bas, acilis_son: a.son, taraf: tarafVar ? tf : null });
+            const t = await gtIstek('', { mod: 'ara', birim_id: b ? b.birim_id : '', birim_adi: b ? b.ad : '', acilis_bas: a.bas, acilis_son: a.son, taraf: tarafVar ? tf : null,
+                birimler: !tumu && !b ? secili.map(function(x) { return x.birim_id; }) : null });
             if (!t || t.mod !== 'ara') { a.hata = 'Süren başka bir toplu işlem var; bitince yeniden listeleyin.'; d.gt = t; d.gtAcik = true; gtYokla(); araCiz(); return; }
             a.isId = t.id;
             d.gt = t; d.gtAcik = true;
             gtYokla();
         } catch (x) { a.hata = x.message; }
-        araCiz();
-    }
-    async function araKuralKaydet(metin, mts) {
-        const a = d.dl.ara;
-        try {
-            a.kural = await istek('dosya_haric', { daireler: metin.split('\n').map(function(s) { return s.trim(); }).filter(Boolean), mts: mts });
-            a.kuralAcik = false;
-            bildir('Hariç tutma kuralı kaydedildi; bir sonraki listelemede ve toplu dosya listesinde uygulanır.', 'tamam');
-        } catch (x) { bildir(x.message, 'hata'); }
         araCiz();
     }
     // Seçilenler sırayla eklenir; her dosya ayrı tek dosya işi (biri bitmeden öteki başlamaz). "Durdur" süren dosyayı bitirir.
@@ -6929,10 +7011,11 @@
         kutu.appendChild(e('div', { sinif: 'i-gt-not', metin: 'UYAP\'taki açık icra dosyalarınız icra dairesine, açılış tarihine ya da tarafa göre listelenir (UYAP\'ın Dosya Sorgulama → Detaylı arama ekranı gibi; 500 dosyada 1 istek). Hiçbir şey kaydedilmez; yalnız seçtikleriniz büroya eklenir.' }));
         if (a.hata) kutu.appendChild(e('div', { sinif: 'dp-nf-hata', role: 'alert', metin: a.hata }));
         // Kapsam
-        const daire = e('select', { 'aria-label': 'İcra dairesi', disabled: listeleniyor || ekleniyor, onchange: function(ev) { a.birim = ev.target.value; } },
-            [e('option', { value: '', metin: 'Bütün icra daireleri' })].concat((a.birimler || []).map(function(b) {
-                return e('option', { value: b.birim_id, metin: b.ad, selected: b.birim_id === a.birim });
-            })));
+        const dsec = araSeciliDaireler(a), dtop = (a.birimler || []).length;
+        const daire = e('button', { sinif: 'i-d' + (dsec.length < dtop ? ' dolu' : ''), type: 'button', 'aria-expanded': a.daireAcik ? 'true' : 'false',
+            disabled: !dtop, title: 'Aranacak icra dairelerini seçin: tümünü seçip istemediklerinizi çıkarabilirsiniz (bu bilgisayarda hatırlanır)',
+            onclick: function() { a.daireAcik = !a.daireAcik; araCiz(); } },
+            [huni(), e('span', { metin: !dtop ? 'İcra daireleri…' : dsec.length === dtop ? 'Bütün icra daireleri (' + dtop + ')' : dsec.length === 1 ? dsec[0].ad : dsec.length + ' / ' + dtop + ' icra dairesi' })]);
         const tarih = function(k, ad) {
             return e('input', { type: 'date', value: a[k], title: ad, 'aria-label': ad, disabled: listeleniyor || ekleniyor,
                 onchange: function(ev) { if (tarihTamMi(ev.target.value)) a[k] = ev.target.value; } });
@@ -6941,6 +7024,7 @@
             daire, e('span', { metin: 'Açılış:' }), tarih('bas', 'Açılış tarihi: başlangıç'), '–', tarih('son', 'Açılış tarihi: bitiş'),
             e('button', { sinif: 'i-d ana', type: 'button', metin: listeleniyor ? 'Listeleniyor…' : 'Listele', disabled: listeleniyor || ekleniyor || gtSuruyor(),
                 title: gtSuruyor() && !listeleniyor ? SUREN_IS_IPUCU : 'UYAP\'ta listeler; kaydetmez', onclick: araListele })]));
+        if (a.daireAcik && dtop) kutu.appendChild(araDairePaneli(a, listeleniyor || ekleniyor));
         // Taraf
         const tf = a.taraf, kapali = listeleniyor || ekleniyor;
         const alan = function(k, ad, ek) {
@@ -6955,26 +7039,9 @@
         const kaynak = a.daireYukleniyor ? 'İcra daireleri UYAP hesabınızdan alınıyor…'
             : a.daireKaynak === 'uyap' ? 'İcra dairesi listesi UYAP hesabınızdan: dosyanızın olduğu ' + sayi((a.birimler || []).length) + ' daire (büroda olmasa da).'
             : 'İcra dairesi listesi UYAP\'tan alınamadı' + (a.daireHata ? ' (' + a.daireHata + ')' : '') + '; şimdilik yalnız büroda dosyası olan daireler gösteriliyor.';
-        kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [e('span', { metin: kaynak + ' Daire, tarih ve tarafı birlikte de kullanabilirsiniz; hiçbirini seçmezseniz listelenmez ("Bütün icra daireleri" için tarih ya da taraf girin).' }),
+        kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [e('span', { metin: kaynak + ' Daire, tarih ve tarafı birlikte de kullanabilirsiniz. Seçmediğiniz dairelerin dosyaları listeye gelmez ve hiçbiri kaydedilmez; yalnız seçip eklediğiniz dosyalar büroya girer. Bütün daireler seçiliyken tarih ya da taraf girin.' }),
             e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Daireleri yenile', disabled: a.daireYukleniyor || kapali, title: 'UYAP\'tan yeniden al (1 istek)', onclick: function() { araDaireleriAl(a, true); } })]));
-        // Hariç tutma kuralı
-        const k = a.kural;
-        if (k) {
-            const ozet = (k.daireler.length ? 'adında "' + k.daireler.join('", "') + '" geçen icra daireleri' : '') + (k.mts ? (k.daireler.length ? ' ve ' : '') + 'MTS dosyaları' : '');
-            kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [
-                e('span', { metin: 'Büroya alınmayacaklar: ' + (ozet || 'kural yok') + '.' }),
-                e('button', { sinif: 'i-d kucuk', type: 'button', metin: a.kuralAcik ? 'Vazgeç' : 'Kuralları düzenle', disabled: ekleniyor, onclick: function() { a.kuralAcik = !a.kuralAcik; araCiz(); } })]));
-            if (a.kuralAcik) {
-                const alan = e('textarea', { rows: '4', stil: 'width:100%;max-width:520px', 'aria-label': 'Hariç tutulacak icra dairesi ifadeleri, her satıra bir tane' });
-                alan.value = k.daireler.join('\n');
-                const mts = e('input', { type: 'checkbox' }); mts.checked = !!k.mts;
-                kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'color:var(--i-yazi)' }, [
-                    e('div', { metin: 'İcra dairesinin adında geçen ifade (her satıra bir tane; büyük / küçük harf ve Türkçe harf farkı gözetilmez):' }), alan,
-                    e('label', { stil: 'display:flex;gap:6px;align-items:center;margin-top:4px' }, [mts, e('span', { metin: 'MTS (Merkezi Takip Sistemi) dosyalarını alma' })]),
-                    e('div', { metin: 'Kural yalnız yeni eklemeyi engeller; büroda kayıtlı dosyalara dokunulmaz. Toplu "Yeni ve kapanan dosyalar" taramasında kurala uyan yeni dosya yazılmaz.' }),
-                    e('div', { sinif: 'i-eylem' }, [e('button', { sinif: 'i-d ana kucuk', type: 'button', metin: 'Kuralı kaydet', onclick: function() { araKuralKaydet(alan.value, mts.checked); } })])]));
-            }
-        }
+        if (a.cikan.size) kutu.appendChild(e('div', { sinif: 'i-gt-not', metin: 'Çıkardığınız ' + sayi(a.cikan.size) + ' icra dairesi büroya alınmaz: aramada listelenmez, "Yeni ve kapanan dosyalar" taramasında da yazılmaz (büroda zaten kayıtlı dosyalara dokunulmaz). Değiştirmek için icra daireleri düğmesine basın.' }));
         if (listeleniyor) { kutu.appendChild(e('div', { sinif: 'i-gt-not', metin: 'UYAP\'ta listeleniyor; ilerleme aşağıdaki toplu işlem kutusunda.' })); return kutu; }
         if (!a.sonuc) return kutu;
         // Sonuç tablosu
@@ -6983,26 +7050,93 @@
         kutu.appendChild(e('div', { stil: 'font-weight:600;margin:8px 0 4px', metin: sayi(l.length) + ' dosya bulundu: ' + sayi(l.length - yeniler) + ' büroda kayıtlı, ' + sayi(yeniler) + ' yeni'
             + (haric ? ' (' + sayi(haric) + ' tanesi hariç tutma kuralına uyuyor)' : '') + '.' }));
         if (!l.length) return kutu;
-        const tumu = e('input', { type: 'checkbox', 'aria-label': 'Büroda olmayanların tümünü seç', disabled: ekleniyor });
-        const secilebilir = l.map(function(x, i) { return i; }).filter(function(i) { return l[i].buro == null; });
+        // Süzgeç (05.12.2026, kullanıcı isteği: "gelen dosyaları da tıpkı sekmelerdeki gibi süzgeçle süzme, süzülenleri
+        // toplu olarak seçme ve seçimi kaldırma olsun"): başlığa basınca değerler onay kutularıyla (adetleriyle) açılır.
+        const SUT = [
+            { k: 'birim', ad: 'İcra dairesi', v: function(x) { return x.birimAdi || ''; } },
+            { k: 'no', ad: 'Dosya no', yazi: true, v: function(x) { return x.dosyaNo || ''; } },
+            { k: 'tur', ad: 'Tür', v: function(x) { return x.dosyaTur || ''; } },
+            { k: 'yil', ad: 'Açılış', suzAd: 'Açılış yılı', v: function(x) { const m = /(\d{4})/.exec(x.acilis || ''); return m ? m[1] : ''; } },
+            { k: 'durum', ad: 'Durum', v: function(x) { return x.buro != null ? 'Büroda kayıtlı' : x.haric ? 'Hariç tutulan' : 'Yeni'; } }
+        ];
+        const etkin = function(c) { const v = a.suz[c.k]; return c.yazi ? !!(v && v.trim()) : !!(v && v.size); };
+        const uyar = function(x, haric) {
+            return SUT.every(function(c) {
+                if (c === haric || !etkin(c)) return true;
+                return c.yazi ? trKucuk(c.v(x)).indexOf(trKucuk(a.suz[c.k].trim())) >= 0 : !a.suz[c.k].has(c.v(x));
+            });
+        };
+        const gorunen = l.map(function(x, i) { return i; }).filter(function(i) { return uyar(l[i]); });
+        const secilebilir = gorunen.filter(function(i) { return l[i].buro == null; });
+        const suzgecVar = SUT.some(etkin);
+        const kilit = !!ekleniyor;
+        const toplu = function(liste, sec) { liste.forEach(function(i) { if (sec) a.secim.add(i); else a.secim.delete(i); }); araCiz(); };
+        const kd = function(metin, title, fn, dis) { return e('button', { sinif: 'i-d kucuk', type: 'button', metin: metin, title: title || '', disabled: kilit || !!dis, onclick: fn }); };
+        const seciliToplam = Array.from(a.secim).filter(function(i) { return l[i] && l[i].buro == null; }).length;
+        const seciliGorunen = secilebilir.filter(function(i) { return a.secim.has(i); }).length;
+        kutu.appendChild(e('div', { stil: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:4px 0' }, [
+            e('span', { metin: (suzgecVar ? 'Süzgeçte ' + sayi(gorunen.length) + ' dosya (' + sayi(secilebilir.length) + ' yeni)' : sayi(l.length) + ' dosya') + ' · seçili ' + sayi(seciliToplam)
+                + (seciliToplam > seciliGorunen ? ' (' + sayi(seciliToplam - seciliGorunen) + ' tanesi süzgeç dışında)' : '') }),
+            kd((suzgecVar ? 'Süzülenlerin' : 'Yenilerin') + ' tümünü seç', 'Büroda olmayanları seçer', function() { toplu(secilebilir, true); }, !secilebilir.length),
+            kd((suzgecVar ? 'Süzülenlerin' : 'Bütün') + ' seçimini kaldır', '', function() { toplu(secilebilir, false); }, !seciliGorunen),
+            suzgecVar && seciliToplam > seciliGorunen ? kd('Bütün seçimi kaldır', 'Süzgeç dışındakiler de', function() { a.secim = new Set(); araCiz(); }) : null,
+            suzgecVar ? e('button', { sinif: 'i-dahasi', type: 'button', metin: 'Süzgeçleri kaldır', disabled: kilit, onclick: function() { a.suz = {}; a.suzAcik = null; araCiz(); } }) : null]));
+        // Açık süzgeç penceresi (tablonun üstünde)
+        const ac = SUT.find(function(c) { return c.k === a.suzAcik; });
+        if (ac) {
+            const govdesi = [];
+            if (ac.yazi) {
+                const g = e('input', { type: 'search', value: a.suz[ac.k] || '', placeholder: 'İçinde geçen (ör. 2026/)', 'aria-label': ac.ad + ' süzgeci', 'data-ara-suz': '1', stil: 'width:220px' });
+                g.addEventListener('input', function() {
+                    a.suz[ac.k] = g.value; const yer = g.selectionStart; araCiz();
+                    const y = govde.querySelector('.i-ara [data-ara-suz]'); if (y) { y.focus(); try { y.setSelectionRange(yer, yer); } catch (x) {} }
+                });
+                govdesi.push(g);
+            } else {
+                const adet = new Map();
+                l.forEach(function(x) { if (uyar(x, ac)) { const v = ac.v(x); adet.set(v, (adet.get(v) || 0) + 1); } });
+                (a.suz[ac.k] || new Set()).forEach(function(v) { if (!adet.has(v)) adet.set(v, 0); });
+                const degerler = Array.from(adet.keys()).sort(function(x, y) { return ac.k === 'yil' ? y.localeCompare(x) : trSirala.compare(x, y); });
+                const set = function(v, sec) { const h = a.suz[ac.k] = a.suz[ac.k] || new Set(); if (sec) h.delete(v); else h.add(v); };
+                govdesi.push(e('div', { stil: 'display:flex;gap:6px;margin-bottom:6px' }, [
+                    kd('Tümünü seç', '', function() { a.suz[ac.k] = new Set(); araCiz(); }),
+                    kd('Hiçbiri', '', function() { a.suz[ac.k] = new Set(degerler); araCiz(); })]));
+                govdesi.push(e('div', { stil: 'max-height:220px;overflow:auto;columns:2 260px;column-gap:16px' }, degerler.map(function(v) {
+                    const k = e('input', { type: 'checkbox', disabled: kapali });
+                    k.checked = !(a.suz[ac.k] && a.suz[ac.k].has(v));
+                    k.addEventListener('change', function() { set(v, k.checked); araCiz(); });
+                    return e('label', { stil: 'display:flex;gap:6px;align-items:center;padding:2px 4px' }, [k, e('span', { metin: (v || '(boş)') + ' (' + sayi(adet.get(v)) + ')' })]);
+                })));
+            }
+            kutu.appendChild(e('div', { stil: 'border:1px solid var(--i-cizgi,#ddd);border-radius:6px;padding:8px;margin:4px 0' }, [
+                e('div', { stil: 'display:flex;align-items:center;margin-bottom:6px' }, [e('b', { metin: (ac.suzAd || ac.ad) + ' süzgeci' }), e('div', { sinif: 'i-bosluk' }),
+                    kd('Kapat', '', function() { a.suzAcik = null; araCiz(); })])].concat(govdesi)));
+        }
+        const tumu = e('input', { type: 'checkbox', 'aria-label': 'Süzgeçteki yenilerin tümünü seç', disabled: ekleniyor || !secilebilir.length });
         tumu.checked = secilebilir.length > 0 && secilebilir.every(function(i) { return a.secim.has(i); });
-        tumu.addEventListener('change', function() { secilebilir.forEach(function(i) { if (tumu.checked) a.secim.add(i); else a.secim.delete(i); }); araCiz(); });
+        tumu.addEventListener('change', function() { toplu(secilebilir, tumu.checked); });
         const DURUM = { sirada: 'Sırada', calisiyor: 'Ekleniyor…', eklendi: '✔ Eklendi', hata: '✖ Eklenemedi' };
-        const satirlar = l.map(function(x, i) {
+        const satirlar = gorunen.map(function(i) {
+            const x = l[i];
             const kutucuk = e('input', { type: 'checkbox', 'aria-label': x.birimAdi + ' ' + x.dosyaNo, disabled: ekleniyor || x.buro != null });
             kutucuk.checked = a.secim.has(i);
             kutucuk.addEventListener('change', function() { if (kutucuk.checked) a.secim.add(i); else a.secim.delete(i); araCiz(); });
             const ed = ek && ek.durum[i];
             const durum = ed ? DURUM[ed] + (ed === 'calisiyor' || ed === 'hata' ? (ek.mesaj[i] ? ': ' + ek.mesaj[i] : '') : '')
                 : x.buro != null ? 'Büroda kayıtlı' : x.haric ? 'Hariç: ' + x.haric : 'Yeni';
-            const ac = x.buro != null && window.__cuDosyaPenceresi
+            const acD = x.buro != null && window.__cuDosyaPenceresi
                 ? e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Aç', title: 'Büro penceresini aç', onclick: function() { window.__cuDosyaPenceresi(x.buro); } }) : null;
             return e('tr', {}, [e('td', {}, [kutucuk]), e('td', { metin: x.birimAdi }), e('td', { metin: x.dosyaNo }), e('td', { metin: x.dosyaTur || '' }),
-                e('td', { metin: x.acilis || '' }), e('td', { stil: x.haric && !ed && x.buro == null ? 'opacity:.7' : '' }, [durum, ac ? ' ' : null, ac])]);
+                e('td', { metin: x.acilis || '' }), e('td', { stil: x.haric && !ed && x.buro == null ? 'opacity:.7' : '' }, [durum, acD ? ' ' : null, acD])]);
         });
+        const baslik = function(c) {
+            return e('th', {}, [e('button', { type: 'button', sinif: 'i-dahasi' + (etkin(c) ? ' dolu' : ''), 'aria-expanded': a.suzAcik === c.k ? 'true' : 'false',
+                title: c.ad + ': süzmek için tıklayın', stil: 'display:inline-flex;gap:4px;align-items:center;padding:0;font-weight:600',
+                onclick: function() { a.suzAcik = a.suzAcik === c.k ? null : c.k; araCiz(); } }, [e('span', { metin: c.ad }), etkin(c) ? e('span', { sinif: 'nokta', title: 'Süzgeç var' }) : null, huni()])]);
+        };
         kutu.appendChild(e('div', { stil: 'max-height:340px;overflow:auto;border:1px solid var(--i-cizgi,#ddd);border-radius:6px' }, [
-            e('table', { sinif: 'dp-tablo' }, [e('thead', {}, [e('tr', {}, [e('th', {}, [tumu]), e('th', { metin: 'İcra dairesi' }), e('th', { metin: 'Dosya no' }),
-                e('th', { metin: 'Tür' }), e('th', { metin: 'Açılış' }), e('th', { metin: 'Durum' })])]), e('tbody', {}, satirlar)])]));
+            e('table', { sinif: 'dp-tablo' }, [e('thead', {}, [e('tr', {}, [e('th', {}, [tumu])].concat(SUT.map(baslik)))]),
+                e('tbody', {}, satirlar.length ? satirlar : [e('tr', {}, [e('td', { colspan: '6', sinif: 'silik', stil: 'text-align:center;padding:16px', metin: 'Bu süzgece uyan dosya yok.' })])])])]));
         // Ekleme
         if (ekleniyor) {
             kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'color:var(--i-yazi);margin-top:6px', role: 'status',
@@ -7197,6 +7331,14 @@
                 return e('button', { type: 'button', sinif: f.durum === x[0] ? 'on' : '', 'aria-pressed': f.durum === x[0] ? 'true' : 'false', metin: x[1],
                     onclick: function() { f.durum = x[0]; yenile(); } });
             }))]),
+            alan('Büro durumu', [e('div', { sinif: 'i-seg', title: 'İşlemde: pasife alınmamış dosyalar (aktif ve beklemede). Seçim bu bilgisayarda hatırlanır.' }, DL_BURO.map(function(x) {
+                return e('button', { type: 'button', sinif: (f.buro || '') === x[0] ? 'on' : '', 'aria-pressed': (f.buro || '') === x[0] ? 'true' : 'false', metin: x[1],
+                    onclick: function() { f.buro = x[0]; dlYerelYaz('buro', x[0]); yenile(); } });
+            }))]),
+            alan('Özel durumlu', [e('div', { sinif: 'i-seg', title: 'Borçlusunda itiraz / dava, vefat, vasi, konkordato, iflas, tehir-i icra, tedbir ya da durdurma olan dosyalar. Seçim bu bilgisayarda hatırlanır.' }, DL_OZEL_G.map(function(x) {
+                return e('button', { type: 'button', sinif: (f.ozel_g || '') === x[0] ? 'on' : '', 'aria-pressed': (f.ozel_g || '') === x[0] ? 'true' : 'false', metin: x[1],
+                    onclick: function() { f.ozel_g = x[0]; dlYerelYaz('ozel_g', x[0]); yenile(); } });
+            }))]),
             alan('Açılış tarihi', [e('div', { sinif: 'i-dl-tarih' }, [tarih('acilis_bas', 'Açılış tarihi: başlangıç'), '–', tarih('acilis_son', 'Açılış tarihi: bitiş'),
                 yilAyDugmesi('acilis')])]),
             f.durum === 'kapali' ? alan('Kapanış tarihi', [e('div', { sinif: 'i-dl-tarih' },
@@ -7275,6 +7417,18 @@
                         e('span', { sinif: 'chip', stil: '--r:' + (DL_ROL_RENK[s.rol] || '#8a877e'), metin: s.rol_etiket }),
                         tr.length ? e('div', { sinif: 'rol-taraf' }, [tr[0], tr.length > 1 ? e('span', { sinif: 'fazla', metin: '+' + (tr.length - 1) }) : null]) : null
                     ]);
+                }
+                case 'buro_durum': {
+                    const ton = s.islem_durumu === 'pasif' ? 'kritik' : s.islem_durumu === 'beklemede' ? 'uyari' : 'iyi';
+                    const ad = s.islem_durumu === 'pasif' ? 'Pasif' : s.islem_durumu === 'beklemede' ? 'Beklemede' : 'Aktif';
+                    return e('td', { title: (s.islem_durumu_etiket || ad) + (s.islem_notu ? ': ' + s.islem_notu : '') },
+                        [e('span', { sinif: 'sg-hap', stil: 'background:var(--cu-d-' + ton + '-zemin);color:var(--cu-d-' + ton + '-yazi)', metin: ad })]);
+                }
+                case 'ozel': {
+                    const o = s.ozel || [];
+                    if (!o.length) return e('td', {}, [silik('—')]);
+                    const m = o.map(function(x) { return x.etiket; }).join(', ');
+                    return e('td', { sinif: 'tek', title: 'Borçlunun özel durumu: ' + m }, [e('span', { sinif: 'sg-hap', stil: 'background:var(--cu-d-uyari-zemin);color:var(--cu-d-uyari-yazi)', metin: m })]);
                 }
                 case 'takip_turu': return e('td', {}, [s.takip_turu || silik('—', 'Takip türü UYAP\'tan henüz alınmadı')]);
                 case 'takip_yolu': return e('td', { sinif: 'tek', title: s.takip_yolu }, [s.takip_yolu || silik('—', 'Takip yolu UYAP\'tan henüz alınmadı')]);
@@ -8404,7 +8558,7 @@
     d.hz = { gorunum: 'bekleyen', durumlar: {}, gorunumler: null, odak: null, odakGosterildi: true };
     // Görünümün açılış süzgeci (Durum sütunu). "Haciz konabilir" açılışta yalnız iş çıkaran varlıkları gösterir:
     // haciz konabilir ve yeniden haciz (düşmüş, kaldırılmış, reddedilmiş); öteki gruplar kartlarından açılır.
-    const HZ_ACILIS = { bekleyen: '!eski', varlik: 'konabilir\nyeniden' };
+    const HZ_ACILIS = { talep: '!eski', bekleyen: '!eski', varlik: 'konabilir\nyeniden' };
     function hzDurum(g) {
         if (!d.hz.durumlar[g]) {
             const st = { gorunum: g, liste: null, acik: null, yazi: '', cizimImzasi: '', turSutun: null };
@@ -8451,6 +8605,7 @@
                 onclick: function() { if (!on) hzGorunumSec(kod); } },
                 [e('span', { metin: ad }), adet[kod] != null ? e('small', { metin: sayi(adet[kod]) }) : null]);
         };
+        if (d.hz.gorunum === 'talep') return e('div', { sinif: 'sg-alt hz-gorunum' }, [e('b', { metin: 'Taleplerim', title: 'Gönderilmiş ama tensip zaptına bağlanmamış talepler' })]);
         return e('div', { sinif: 'sg-alt hz-gorunum', role: 'tablist', 'aria-label': 'Haciz görünümü' }, [
             dugme('bekleyen', 'Bekleyen süreler', 'Kararı, işlemi, tebligat çıkışı ya da cevabı beklenen haciz adımları ve düşmek üzere olan hacizler'),
             dugme('varlik', 'Haciz konabilir', 'Sorguda bulunan varlıklar: haczi olmayanlar, haczi düşmüş ya da kaldırılmış olanlar; önceki sorguyla karşılaştırma'),
@@ -8480,7 +8635,7 @@
     // Sayı, dosya seçimi ve kısa açıklama tek satırda. Seçim Süreçler ve Tebligatlar ile ortaktır (d.secim): toplu iş,
     // seçim varsa yalnız seçili dosyalara işler.
     function hzSecimSatiri(l, gorunum) {
-        const bekleyen = gorunum === 'bekleyen', varlik = gorunum === 'varlik';
+        const bekleyen = gorunum === 'bekleyen', varlik = gorunum === 'varlik', talep = gorunum === 'talep';
         const toplam = l ? l.dosya_sayisi : 0;
         const tumu = e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Süzgeçteki ' + sayi(toplam) + ' dosyayı seç', disabled: !toplam,
             title: 'Süzgeçteki bütün satırların dosyalarını seçer (bütün sayfalar); önceki seçime eklenir. Seçim varsa “Haciz durumu…” yalnız seçili dosyalara, yoksa süzgeçteki satırların dosyalarına işler.',
@@ -8490,7 +8645,9 @@
                 catch (x) { bildir(x.message, 'hata'); }
                 tumu.disabled = false;
             } });
-        const uzun = (bekleyen
+        const uzun = (talep
+            ? 'Gönderilmiş ama tensip zaptına bağlanmamış talepler: portal haciz talepleri, genel / tebligat talepleri ve programdan gönderilip UYAP evrak listesinde henüz görülmeyenler. Tensip ancak evrak listesi alınınca görünür: dosyaları seçip “Haciz durumu…” ile evrak listelerini alın. En eski talep üstte.'
+            : bekleyen
             ? 'Süresi beklenen haciz adımları: karar, işlem, tebligat çıkışı, cevap ve düşmek üzere olan hacizler. En çok geciken en üsttedir.'
             : varlik
             ? 'Her satır borçlu sorgusunda bulunan bir varlıktır (araç, taşınmaz hissesi, banka, işveren, alacaklı olduğu dosya). Durum üç kaynaktan çıkar: son sorgu, bir önceki sorgu ve dosyanın haciz adımları. Araç ve taşınmazda sorgunun gösterdiği haciz esas alınır; bankada ve maaşta tebligat kayıtları.'
@@ -8504,7 +8661,7 @@
                 title: 'Seçili dosyaların hepsini bırakır (öteki sekmelerde seçilenler dahil)', onclick: function() { d.secim.clear(); secimYaz(); } })),
             mEk(e('span', { sinif: 'i-secim-sayi alt', metin: d.secim.size ? d.secim.size + ' dosya seçili' : 'Seçili dosya yok' })),
             mEk(e('span', { sinif: 'alt hz-not', title: uzun,
-                metin: '· ' + (bekleyen ? 'En çok geciken üstte.' : varlik ? 'Satır: sorguda bulunan varlık.' : 'Satır: haciz talebi kalemi ya da işlemi.') + ' Liste UYAP\'a istek atmaz.' }))
+                metin: '· ' + (talep ? 'En eski talep üstte; tensip evrak listesi alınınca görünür.' : bekleyen ? 'En çok geciken üstte.' : varlik ? 'Satır: sorguda bulunan varlık.' : 'Satır: haciz talebi kalemi ya da işlemi.') + ' Liste UYAP\'a istek atmaz.' }))
         ]);
     }
     function hzCiz() {
@@ -8565,6 +8722,13 @@
             belirsiz: 'Kısmen kabul ya da kararı okunamayan tensip: kalemin kabul edildiği kesin değil; gecikme sayılmaz.',
             eski: 'Başlangıcı ' + eskiGun + ' günden eski, yanıtsız kalmış bekleyişler. Açılışta gösterilmez.'
         };
+        if (st.gorunum === 'talep') Object.assign(ipuclari, {
+            gecikti: 'Talepten sonra 3 iş günü geçti, tensip zaptı görünmüyor. Evrak listesini alın; yine yoksa daireyi arayın.',
+            bekliyor: 'Talep gönderildi; tensip için süre henüz dolmadı.',
+            gorulmedi: 'Programdan gönderildi ama dosyanın evrak listesinde henüz görülmedi: evrak listesini alın.',
+            belirsiz: 'Talepten sonra tensip zaptı var ama eki okunamadığı için bu talebe ait olup olmadığı bilinmiyor.',
+            eski: 'Talebi ' + eskiGun + ' günden eski kayıtlar. Açılışta gösterilmez.'
+        });
         // "Haciz konabilir" görünümünün grupları (varlık başına).
         if (varlik) Object.assign(ipuclari, {
             konabilir: 'Sorguda görünen ama haczimiz olmayan varlıklar. Araç ve taşınmazda sorgu haczimizi göstermiyor; bankada o bankaya ihbarname, maaşta o işverene yazı gitmemiş.',
@@ -8628,7 +8792,8 @@
         };
         if (!l || !l.satirlar.length) {
             tablo.appendChild(e('tbody', {}, [e('tr', {}, [e('td', { colspan: String(st.sutun.length + 1), sinif: 'silik', stil: 'text-align:center;padding:26px' },
-                [l ? (bekleyen && !herhangi ? 'Süresi beklenen haciz adımı yok. '
+                [l ? (st.gorunum === 'talep' && !herhangi ? 'Tensibe bağlanmamış talep yok. '
+                    : bekleyen && !herhangi ? 'Süresi beklenen haciz adımı yok. '
                     : varlik && !l.genel_toplam ? 'Sorgusu yapılmış borçlu yok: varlıklar Sorgu sekmesinden sorgulandıkça burada görünür. '
                     : 'Bu süzgece uyan kayıt yok. ') : 'Yükleniyor…',
                  l && herhangi ? e('button', { sinif: 'i-dahasi', type: 'button', metin: 'Süzgeçleri kaldır', onclick: dlTumunuTemizle }) : null])])]));

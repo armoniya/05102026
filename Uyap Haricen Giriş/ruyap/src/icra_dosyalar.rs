@@ -55,13 +55,48 @@ pub enum Sutun {
     AcilisAy,
     KapanisYil,
     KapanisAy,
+    /// Büronun iş işareti (`dosya.islem_durumu`): aktif | pasif | beklemede (05.12.2026).
+    BuroDurum,
+    /// Borçluların özel durumu (itiraz, vefat, vasi, konkordato, iflas, tehir-i icra, tedbir, durdurma; 05.12.2026).
+    Ozel,
+}
+
+/// Özel durum kodları ve adları (süzgeç sırası). Borçlunun kesinleşme durumundan ([`ozel_kodu`]).
+pub const OZEL_DURUMLAR: [(&str, &str); 8] = [
+    ("itiraz", "İtiraz / dava"),
+    ("vefat", "Vefat"),
+    ("vasi", "Vasi"),
+    ("konkordato", "Konkordato"),
+    ("iflas", "İflas"),
+    ("tehiri_icra", "Tehir-i icra"),
+    ("tedbir", "İhtiyati tedbir"),
+    ("durduruldu", "Durdurulmuş (diğer)"),
+];
+
+/// Borçlunun kesinleşme durumu kodundan özel durum kodu (yoksa None).
+pub fn ozel_kodu(kesinlesme: &str) -> Option<&'static str> {
+    Some(match kesinlesme {
+        "itiraz" | "durd_icra_mah_itiraz" | "durd_genel_mah_dava" => "itiraz",
+        "vefat" | "durd_borclu_olumu" => "vefat",
+        "vasi" => "vasi",
+        "konkordato" => "konkordato",
+        "durd_iflas" => "iflas",
+        "tehiri_icra" | "durd_tehiri_icra" => "tehiri_icra",
+        "durd_ihtiyati_tedbir" => "tedbir",
+        "durd_diger" | "durd_tanimsiz" => "durduruldu",
+        _ => return None,
+    })
+}
+
+pub fn ozel_etiketi(kod: &str) -> &'static str {
+    OZEL_DURUMLAR.iter().find(|x| x.0 == kod).map(|x| x.1).unwrap_or("(yok)")
 }
 
 /// Ay adları (süzgeç etiketi).
 pub const AYLAR: [&str; 12] = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"];
 
 impl Sutun {
-    pub const HEPSI: [Sutun; 14] = [
+    pub const HEPSI: [Sutun; 16] = [
         Sutun::Birim,
         Sutun::DosyaNo,
         Sutun::DosyaTur,
@@ -76,6 +111,8 @@ impl Sutun {
         Sutun::AcilisAy,
         Sutun::KapanisYil,
         Sutun::KapanisAy,
+        Sutun::BuroDurum,
+        Sutun::Ozel,
     ];
     pub fn anahtar(self) -> &'static str {
         match self {
@@ -93,6 +130,8 @@ impl Sutun {
             Sutun::AcilisAy => "acilis_ay",
             Sutun::KapanisYil => "kapanis_yil",
             Sutun::KapanisAy => "kapanis_ay",
+            Sutun::BuroDurum => "buro_durum",
+            Sutun::Ozel => "ozel",
         }
     }
     fn bul(anahtar: &str) -> Option<Sutun> {
@@ -100,7 +139,7 @@ impl Sutun {
     }
     /// Değer sabit bir koddur (yalnız listeden seçilir).
     fn kodlu(self) -> bool {
-        matches!(self, Sutun::Rol | Sutun::Yil | Sutun::AcilisYil | Sutun::AcilisAy | Sutun::KapanisYil | Sutun::KapanisAy)
+        matches!(self, Sutun::Rol | Sutun::Yil | Sutun::AcilisYil | Sutun::AcilisAy | Sutun::KapanisYil | Sutun::KapanisAy | Sutun::BuroDurum | Sutun::Ozel)
     }
     /// Yalnız kapalı dosyalarda anlamlı (kapanış günü).
     fn kapanis(self) -> bool {
@@ -112,6 +151,9 @@ impl Sutun {
     fn etiket(self, deger: &str) -> String {
         match (self, deger) {
             (Sutun::Rol, d) => rol_etiketi(d).to_string(),
+            (Sutun::BuroDurum, d) => veri::IslemDurumu::coz(d).map(|x| x.etiket().to_string()).unwrap_or_else(|| d.to_string()),
+            (Sutun::Ozel, "") => "(özel durum yok)".into(),
+            (Sutun::Ozel, d) => ozel_etiketi(d).to_string(),
             (Sutun::Tur | Sutun::Yol | Sutun::Sekil, "") => "(okunmadı)".into(),
             (Sutun::AcilisYil | Sutun::AcilisAy | Sutun::KapanisYil | Sutun::KapanisAy, "") => "(tarihsiz)".into(),
             (Sutun::AcilisAy | Sutun::KapanisAy, d) => {
@@ -139,6 +181,10 @@ pub fn rol_etiketi(kod: &str) -> &'static str {
 pub struct Filtre {
     /// "acik" | "kapali" | "" (hepsi)
     pub durum: String,
+    /// Büro durumu (05.12.2026): "aktif" (pasif olmayanlar: aktif + beklemede) | "pasif" | "" (hepsi).
+    pub buro: String,
+    /// Özel durumlu dosyalar: "" (göster) | "gizle" | "yalniz".
+    pub ozel_g: String,
     pub acilis: (Option<NaiveDate>, Option<NaiveDate>),
     /// Yalnız kapalı dosyalarda anlamlı.
     pub kapanis: (Option<NaiveDate>, Option<NaiveDate>),
@@ -185,6 +231,8 @@ impl Filtre {
             acilis: (gun("acilis_bas"), gun("acilis_son")),
             kapanis: (gun("kapanis_bas"), gun("kapanis_son")),
             durum,
+            buro: q.get("buro").cloned().unwrap_or_default(),
+            ozel_g: q.get("ozel_g").cloned().unwrap_or_default(),
             liste: crate::icra_listeler::liste_oku(q),
             guncelleme: q.get("guncelleme").and_then(|v| v.trim().parse().ok()).filter(|n: &i64| *n > 0),
             sutun,
@@ -438,6 +486,11 @@ pub struct Satir {
     pub takip_turu: String,
     pub takip_yolu: String,
     pub takip_sekli: String,
+    /// `dosya.islem_durumu` ve notu.
+    pub islem_durumu: String,
+    pub islem_notu: String,
+    /// Borçluların özel durumları (tekil kodlar, [`OZEL_DURUMLAR`] sırasıyla).
+    pub ozel: Vec<String>,
     /// Takip türü hiç okunmamış (talimat dosyası değil): "Takip türlerini güncelle" istek atar.
     pub takip_eksik: bool,
     /// Alacaklısı ya da borçlusu kayıtlı değil: "Tarafları güncelle" bütün tarafları ister (2 istek).
@@ -478,6 +531,8 @@ impl Satir {
             Sutun::AcilisAy => ay(self.acilis),
             Sutun::KapanisYil => yil(self.kapanis),
             Sutun::KapanisAy => ay(self.kapanis),
+            Sutun::BuroDurum => bir(&self.islem_durumu),
+            Sutun::Ozel => if self.ozel.is_empty() { vec![String::new()] } else { self.ozel.clone() },
         }
     }
 
@@ -490,6 +545,8 @@ impl Satir {
             "kapanis_sebebi": self.kapanis_sebebi, "alacaklilar": self.alacaklilar, "borclular": self.borclular,
             "rol": self.rol, "rol_etiket": if self.rol.is_empty() { "" } else { rol_etiketi(self.rol) }, "rol_taraflar": self.rol_taraflar,
             "takip_turu": self.takip_turu, "takip_yolu": self.takip_yolu, "takip_sekli": self.takip_sekli,
+            "islem_durumu": self.islem_durumu, "islem_durumu_etiket": veri::IslemDurumu::etiket_bul(&self.islem_durumu), "islem_notu": self.islem_notu,
+            "ozel": self.ozel.iter().map(|k| json!({"kod": k, "etiket": ozel_etiketi(k)})).collect::<Vec<_>>(),
         })
     }
 }
@@ -592,7 +649,11 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> 
                            AND tr.tckn IS NULL AND tr.mersis_no IS NULL AND tr.vergi_no = ''),
                 d.taraf_bilgisi_zamani IS NULL,
                 {mts},
-                {evrak}
+                {evrak},
+                d.islem_durumu, d.islem_durumu_notu,
+                ARRAY(SELECT DISTINCT x.kesinlesme_durumu FROM dosya_taraf x
+                       WHERE x.dosya_id = d.id AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL AND x.kesinlesme_durumu <> ''),
+                EXISTS (SELECT 1 FROM dosya_taraf x WHERE x.dosya_id = d.id AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL AND x.itiraz)
            FROM dosya d JOIN birim b ON b.id = d.birim_id
            LEFT JOIN icra_takip_detay i ON i.dosya_id = d.id
           WHERE d.yargi_turu = 2",
@@ -606,6 +667,11 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> 
         let (kapanis, kapanis_sebebi) = if acik { (None, String::new()) } else { kapanis_coz(&durum) };
         let (rol, rol_taraflar) = kayitli_rol(&s.get::<_, Vec<String>>(15));
         let (ornek, sekil): (String, String) = (s.get(14), s.get(13));
+        let mut ozel_kodlar: Vec<&'static str> = s.get::<_, Vec<String>>(24).iter().filter_map(|k| ozel_kodu(k)).collect();
+        if s.get::<_, bool>(25) {
+            ozel_kodlar.push("itiraz");
+        }
+        let ozel: Vec<String> = OZEL_DURUMLAR.iter().filter(|(k, _)| ozel_kodlar.contains(k)).map(|(k, _)| k.to_string()).collect();
         out.push(Satir {
             dosya: s.get(0),
             birim: s.get(1),
@@ -631,6 +697,9 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C) -> Result<Vec<Satir>, String> 
             taraf_kimliksiz: s.get(18),
             vekil_okunmamis: s.get(19),
             evrak_eksik: s.get(21),
+            islem_durumu: s.get(22),
+            islem_notu: s.get(23),
+            ozel,
         });
     }
     Ok(out)
@@ -659,12 +728,14 @@ fn sirala_anahtari(s: &Satir, alan: &str) -> Option<Anahtar> {
         "takip_sekli" => metin(&s.takip_sekli),
         "acilis" => s.acilis.map(Anahtar::Tarih),
         "kapanis" => s.kapanis.map(Anahtar::Tarih),
+        "buro_durum" => metin(&veri::IslemDurumu::etiket_bul(&s.islem_durumu)),
+        "ozel" => (!s.ozel.is_empty()).then(|| Anahtar::Metin(tr_sira_anahtari(&s.ozel.iter().map(|k| ozel_etiketi(k)).collect::<Vec<_>>().join(", ")))),
         _ => None,
     }
 }
 
-const SIRALANAN: [&str; 11] =
-    ["birim", "dosya_no", "dosya_tur", "alacakli", "borclu", "rol", "takip_turu", "takip_yolu", "takip_sekli", "acilis", "kapanis"];
+const SIRALANAN: [&str; 13] =
+    ["birim", "dosya_no", "dosya_tur", "alacakli", "borclu", "rol", "takip_turu", "takip_yolu", "takip_sekli", "acilis", "kapanis", "buro_durum", "ozel"];
 
 /// Seçilen sütuna göre (boşlar yönden bağımsız sonda); eşitlikte daire (alfabetik) ve dosya no. Varsayılan: daire.
 fn sirala(satirlar: &mut [Satir], alan: &str, azalan: bool) {
@@ -696,6 +767,12 @@ fn suz(satirlar: Vec<Satir>, f: &Filtre) -> (Vec<Satir>, HashMap<&'static str, H
     let mut gecen = Vec::new();
     for s in satirlar {
         if (f.durum == "acik" && !s.acik) || (f.durum == "kapali" && s.acik) {
+            continue;
+        }
+        if (f.buro == "aktif" && s.islem_durumu == "pasif") || (f.buro == "pasif" && s.islem_durumu != "pasif") {
+            continue;
+        }
+        if (f.ozel_g == "gizle" && !s.ozel.is_empty()) || (f.ozel_g == "yalniz" && s.ozel.is_empty()) {
             continue;
         }
         if !aralikta(s.acilis, f.acilis) {
@@ -1034,7 +1111,25 @@ mod tests {
             acik, acilis: None, kapanis: None, kapanis_sebebi: String::new(), alacaklilar: vec![], borclular: vec![], rol: "",
             rol_taraflar: vec![], takip_turu: String::new(), takip_yolu: String::new(), takip_sekli: String::new(),
             takip_eksik: takip, taraf_tum: tum, taraf_kimliksiz: kimliksiz, vekil_okunmamis: false, evrak_eksik: false,
+            islem_durumu: "aktif".into(), islem_notu: String::new(), ozel: vec![],
         }
+    }
+
+    #[test]
+    fn ozel_durum_ve_buro_suzgeci() {
+        assert_eq!((ozel_kodu("durd_borclu_olumu"), ozel_kodu("durd_genel_mah_dava"), ozel_kodu("kesinlesti")), (Some("vefat"), Some("itiraz"), None));
+        let mut a = satir(true, false, false, false);
+        let mut b = satir(true, false, false, false);
+        b.dosya = 2;
+        b.islem_durumu = "pasif".into();
+        a.ozel = vec!["vefat".into()];
+        let q = |p: &[(&str, &str)]| Filtre::oku(&p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        let say = |p: &[(&str, &str)]| suz(vec![a.clone(), b.clone()], &q(p)).0.iter().map(|s| s.dosya).collect::<Vec<_>>();
+        assert_eq!(say(&[("buro", "aktif")]), vec![1]);
+        assert_eq!(say(&[("buro", "pasif")]), vec![2]);
+        assert_eq!(say(&[("ozel_g", "gizle")]), vec![2]);
+        assert_eq!(say(&[("ozel_g", "yalniz")]), vec![1]);
+        assert_eq!(say(&[("ozel", "vefat")]), vec![1]);
     }
 
     #[test]

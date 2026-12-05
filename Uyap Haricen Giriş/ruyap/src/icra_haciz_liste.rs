@@ -177,6 +177,8 @@ pub enum Gorunum {
     Bekleyen,
     /// "Haciz konabilir": sorguda bulunan varlıklar ([`crate::icra_haciz_varlik`]).
     Varlik,
+    /// Taleplerim: gönderilmiş, tensibe bağlanmamış talepler ([`crate::icra_taleplerim`]; ayrı sekme).
+    Talep,
 }
 
 impl Gorunum {
@@ -184,6 +186,7 @@ impl Gorunum {
         match q.get("gorunum").map(String::as_str) {
             Some("bekleyen") => Gorunum::Bekleyen,
             Some("varlik") => Gorunum::Varlik,
+            Some("talep") => Gorunum::Talep,
             _ => Gorunum::Tumu,
         }
     }
@@ -192,6 +195,7 @@ impl Gorunum {
             Gorunum::Tumu => "tumu",
             Gorunum::Bekleyen => "bekleyen",
             Gorunum::Varlik => "varlik",
+            Gorunum::Talep => "talep",
         }
     }
     fn sutunlar(self) -> &'static [Sutun] {
@@ -199,6 +203,7 @@ impl Gorunum {
             Gorunum::Tumu => &TUMU,
             Gorunum::Bekleyen => &BEKLEYEN,
             Gorunum::Varlik => &crate::icra_haciz_varlik::SUTUNLAR,
+            Gorunum::Talep => &crate::icra_taleplerim::SUTUNLAR,
         }
     }
     /// Ekrandaki sütun sırası: ortak sütunlar (birim, dosya_no, borclu, alacakli, grup) ve görünümün sütunları. Önemli
@@ -208,6 +213,7 @@ impl Gorunum {
             Gorunum::Tumu => &["birim", "dosya_no", "borclu", "grup", "tur", "konu", "islem", "sonuc", "son_gun", "talep", "alacakli"],
             Gorunum::Bekleyen => &["birim", "dosya_no", "borclu", "grup", "tur", "beklenen", "kalan", "son", "konu", "baslangic", "kontrol", "alacakli"],
             Gorunum::Varlik => &crate::icra_haciz_varlik::DUZEN,
+            Gorunum::Talep => &crate::icra_taleplerim::DUZEN,
         }
     }
     fn gruplar(self) -> &'static [(&'static str, &'static str, &'static str)] {
@@ -215,6 +221,7 @@ impl Gorunum {
             Gorunum::Tumu => &GRUPLAR,
             Gorunum::Bekleyen => &BEK_GRUPLAR,
             Gorunum::Varlik => &crate::icra_haciz_varlik::GRUPLAR,
+            Gorunum::Talep => &crate::icra_taleplerim::GRUPLAR,
         }
     }
 }
@@ -978,6 +985,8 @@ pub struct Kapsam {
     pub bekleyen: Vec<Satir>,
     /// "Haciz konabilir": sorguda bulunan varlıklar (haciz adımı olmayan dosyalarınki dahil).
     pub varlik: Vec<Satir>,
+    /// Taleplerim: tensibe bağlanmamış talepler.
+    pub talep: Vec<Satir>,
     /// Rolümüzün bilinmediği ya da alacaklı vekili olmadığımız dosyalardaki zincirler (listede yok).
     pub rol_disi: usize,
 }
@@ -993,6 +1002,19 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
     let mut idler: HashSet<i64> = hamlar.iter().map(|h| h.dosya).collect();
     // Varlık görünümü: haciz adımı olmasa da sorgusu yapılmış dosyalar.
     for s in c.query(&format!("SELECT DISTINCT s.dosya_id FROM borclu_sorgu s JOIN dosya d ON d.id = s.dosya_id WHERE {UYGUN} AND s.sorgulama_zamani IS NOT NULL"), &[]).map_err(hata)? {
+        idler.insert(s.get(0));
+    }
+    // Taleplerim: programdan talep gönderilen ve portal genel talebi olan dosyalar.
+    for s in c
+        .query(
+            &format!(
+                "SELECT DISTINCT g.dosya_id FROM haciz_talebi_gonderim g JOIN dosya d ON d.id = g.dosya_id WHERE {UYGUN} AND g.sonuc IN ('gonderildi', 'belirsiz')
+                 UNION SELECT DISTINCT e.dosya_id FROM evrak e JOIN dosya d ON d.id = e.dosya_id WHERE {UYGUN} AND e.evrak_turu ILIKE 'Avukat Portal%'"
+            ),
+            &[],
+        )
+        .map_err(hata)?
+    {
         idler.insert(s.get(0));
     }
     let mut idler: Vec<i64> = idler.into_iter().collect();
@@ -1043,7 +1065,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
             },
         );
     }
-    let mut out = Kapsam { tumu: Vec::new(), bekleyen: Vec::new(), varlik: Vec::new(), rol_disi: 0 };
+    let mut out = Kapsam { tumu: Vec::new(), bekleyen: Vec::new(), varlik: Vec::new(), talep: Vec::new(), rol_disi: 0 };
     let mut ozetler: HashMap<i64, Vec<ZincirOzeti>> = HashMap::new();
     let yenilenen = {
         let mut kimlikler: Vec<i64> = hamlar.iter().filter(|h| matches!(h.kalem.as_str(), "arac" | "tasinmaz")).map(|h| h.dosya).collect();
@@ -1068,6 +1090,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
         out.bekleyen.extend(b);
     }
     out.varlik = crate::icra_haciz_varlik::satirlari_oku(c, &dosyalar, &ozetler, bugun)?;
+    out.talep = crate::icra_taleplerim::satirlar(c, &hamlar, &dosyalar, bugun)?;
     Ok(out)
 }
 
@@ -1232,7 +1255,13 @@ fn sirala(satirlar: &mut [Satir], alan: &str, azalan: bool, g: Gorunum) {
             .then(a.ilk_gun.cmp(&b.ilk_gun))
             .then(a.zincir.cmp(&b.zincir))
     };
-    let (alan, azalan) = if alan.is_empty() && g == Gorunum::Bekleyen { ("kalan", false) } else { (alan, azalan) };
+    let (alan, azalan) = if alan.is_empty() && g == Gorunum::Bekleyen {
+        ("kalan", false)
+    } else if alan.is_empty() && g == Gorunum::Talep {
+        ("gecen", true)
+    } else {
+        (alan, azalan)
+    };
     satirlar.sort_by(|a, b| {
         match (sirala_anahtari(a, alan, g), sirala_anahtari(b, alan, g)) {
             (Some(x), Some(y)) => {
@@ -1311,6 +1340,7 @@ fn etiket(g: Gorunum, k: &str, d: &str) -> String {
         }
         .to_string(),
         ("degisim", d) => crate::icra_haciz_varlik::degisim_etiketi(d).to_string(),
+        ("kaynak", d) if g == Gorunum::Talep => crate::icra_taleplerim::kaynak_etiketi(d).to_string(),
         ("uyari", d) => crate::icra_haciz_varlik::uyari_etiketi(d).to_string(),
         ("acilis_yil" | "acilis_ay", "") => "(tarihsiz)".into(),
         ("acilis_ay", d) => d.parse::<usize>().ok().and_then(|n| AYLAR.get(n.wrapping_sub(1))).map(|a| a.to_string()).unwrap_or_else(|| d.into()),
@@ -1328,6 +1358,7 @@ struct Suzulmus {
     genel_toplam: usize,
     /// Görünüm çubuğundaki sayılar: (tümü, bekleyen: eski bekleyişler hariç, haciz konabilir + yeniden konabilir varlık).
     adetler: (usize, usize, usize),
+    talep_adet: usize,
     rol_disi: usize,
 }
 
@@ -1338,6 +1369,8 @@ fn suzulmus<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: Nai
     k.tumu = crate::icra_listeler::suz(k.tumu, c, f.liste, |s| s.dosya)?;
     k.bekleyen = crate::icra_listeler::suz(k.bekleyen, c, f.liste, |s| s.dosya)?;
     k.varlik = crate::icra_listeler::suz(k.varlik, c, f.liste, |s| s.dosya)?;
+    k.talep = crate::icra_listeler::suz(k.talep, c, f.liste, |s| s.dosya)?;
+    let talep_adet = k.talep.iter().filter(|s| s.grup != "eski").count();
     let adetler = (
         k.tumu.len(),
         k.bekleyen.iter().filter(|s| s.grup != "eski").count(),
@@ -1347,10 +1380,11 @@ fn suzulmus<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: Nai
         Gorunum::Tumu => k.tumu,
         Gorunum::Bekleyen => k.bekleyen,
         Gorunum::Varlik => k.varlik,
+        Gorunum::Talep => k.talep,
     };
     let genel_toplam = hepsi.len();
     let (satirlar, sayim) = suz(hepsi, &f, g);
-    Ok(Suzulmus { g, f, satirlar, sayim, genel_toplam, adetler, rol_disi: k.rol_disi })
+    Ok(Suzulmus { g, f, satirlar, sayim, genel_toplam, adetler, talep_adet, rol_disi: k.rol_disi })
 }
 
 /// Süzgeçteki satırların dosyaları (listedeki sırayla, tekil): "Haciz durumu…" işinin kapsamı.
@@ -1360,7 +1394,7 @@ pub fn dosya_kimlikleri<C: GenericClient>(c: &mut C, q: &HashMap<String, String>
 }
 
 pub fn haciz_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: NaiveDate) -> Result<Value, String> {
-    let Suzulmus { g, f, satirlar, mut sayim, genel_toplam, adetler, rol_disi } = suzulmus(c, q, bugun)?;
+    let Suzulmus { g, f, satirlar, mut sayim, genel_toplam, adetler, talep_adet, rol_disi } = suzulmus(c, q, bugun)?;
     let sutunlar = g.sutunlar();
     let gruplar = g.gruplar();
     let toplam = satirlar.len();
@@ -1384,7 +1418,8 @@ pub fn haciz_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, b
         "kumeler": KUMELER.iter().map(|(kod, ad)| json!({"kod": kod, "etiket": ad})).collect::<Vec<_>>(),
         "gorunumler": [{"kod": "bekleyen", "etiket": "Bekleyen süreler", "adet": adetler.1},
                        {"kod": "varlik", "etiket": "Haciz konabilir", "adet": adetler.2, "acilis": crate::icra_haciz_varlik::ACILIS_GRUPLARI},
-                       {"kod": "tumu", "etiket": "Tümü", "adet": adetler.0}],
+                       {"kod": "tumu", "etiket": "Tümü", "adet": adetler.0},
+                       {"kod": "talep", "etiket": "Taleplerim", "adet": talep_adet}],
         "rol_disi": rol_disi, "uzere_gun": UZERE_GUN, "eski_gun": ESKI_BEKLEYIS_GUN, "bugun": bugun.to_string(),
     }))
 }

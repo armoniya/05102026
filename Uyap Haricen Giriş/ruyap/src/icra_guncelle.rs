@@ -320,6 +320,9 @@ pub struct Kapsam {
     pub haciz_kesinlesme: bool,
     /// Yalnız `Mod::Ara`: taraf bilgisiyle arama (UYAP `search_phrase_taraf_detayli`).
     pub taraf: Option<TarafArama>,
+    /// Yalnız `Mod::Ara` (05.12.2026, kullanıcı isteği: "tümünü seç deyip istemediğim daireleri çıkartırsam birimime ait
+    /// olmayan dosyaları hiç çekmemiş olurum"): seçilen icra daireleri (UYAP birim kimlikleri). Yok = daire süzgeci yok.
+    pub birimler: Option<Vec<String>>,
 }
 
 /// "Dosya ara ve ekle"de taraf ile arama (05.12.2026, kullanıcı isteği: "taraf (tckn, vergi numarası, isim) ile bile
@@ -401,7 +404,9 @@ impl Kapsam {
         if let Some(d) = &self.dosyalar {
             return format!("{} {} dosya", if self.suzgecten { "Süzgeçteki" } else { "Seçili" }, d.len());
         }
-        let mut m = if self.birim_id.is_some() {
+        let mut m = if let Some(b) = &self.birimler {
+            format!("Seçili {} icra dairesi", b.len())
+        } else if self.birim_id.is_some() {
             if self.birim_adi.is_empty() { format!("Birim {}", self.birim_id.as_deref().unwrap_or("")) } else { self.birim_adi.clone() }
         } else {
             "Bütün açık dosyalar".to_string()
@@ -1112,7 +1117,7 @@ fn ara_satiri(r: &Value, kural: &crate::icra_haric::Kural, mevcut: &HashMap<(Str
 
 /// `Mod::Ara`: daire / tarih kapsamındaki açık dosyalar listelenir; hiçbir şey kaydedilmez.
 async fn ara<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
-    let kayitlar = listele(t, u).await?;
+    let kayitlar = ara_listele(t, u).await?;
     t.mesaj_yaz(format!("{} dosya büroyla karşılaştırılıyor…", kayitlar.len()));
     let satirlar = vt(move |c| {
         let (kural, mevcut) = (crate::icra_haric::oku(c)?, buro_anahtarlari(c)?);
@@ -1132,6 +1137,42 @@ async fn ara<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
     ));
     g.ara_sonuc = Value::Array(satirlar);
     Ok(())
+}
+
+/// Seçili daireler bu kadar ya da daha azsa her biri ayrı listelenir (daire başına en az 1 istek); daha çoksa tek liste
+/// alınır ve seçilmeyen dairelerin dosyaları atılır (500 dosyada 1 istek; çok dairede daha az istek). İkisinde de hiçbir
+/// şey kaydedilmez.
+const ARA_DAIRE_TEK_TEK: usize = 3;
+
+async fn ara_listele<U: Uyap>(t: &Tarama, u: &U) -> Result<Vec<Value>, String> {
+    let birimler = t.inner.lock().unwrap().kapsam.birimler.clone();
+    let Some(birimler) = birimler else { return listele(t, u).await };
+    if birimler.len() <= ARA_DAIRE_TEK_TEK {
+        let (mut tum, mut gorulen) = (Vec::new(), HashSet::new());
+        for b in &birimler {
+            t.inner.lock().unwrap().kapsam.birim_id = Some(b.clone());
+            let parca = listele(t, u).await;
+            t.inner.lock().unwrap().kapsam.birim_id = None;
+            for r in parca? {
+                let did = teb::metin(&r, "dosyaId");
+                if did.is_empty() || gorulen.insert(did) {
+                    tum.push(r);
+                }
+            }
+        }
+        t.inner.lock().unwrap().alinan = tum.len();
+        return Ok(tum);
+    }
+    let secili: HashSet<&str> = birimler.iter().map(String::as_str).collect();
+    let tum = listele(t, u).await?;
+    let n = tum.len();
+    let kalan: Vec<Value> = tum.into_iter().filter(|r| secili.contains(teb::metin(r, "birimId").as_str())).collect();
+    let mut g = t.inner.lock().unwrap();
+    if n > kalan.len() {
+        g.rapor.push(format!("Seçilmeyen icra dairelerindeki {} dosya gösterilmedi.", n - kalan.len()));
+    }
+    g.alinan = kalan.len();
+    Ok(kalan)
 }
 
 /// "Dosya ara ve ekle" listesinde en çok gösterilen dosya.
@@ -3332,6 +3373,16 @@ pub fn baslatma_istegi(govde: &Value) -> Result<(Mod, Kapsam, bool), String> {
         }
     }
     let taraf = if mod_ == Mod::Ara { TarafArama::coz(govde.get("taraf").unwrap_or(&Value::Null))? } else { None };
+    let birimler = match govde.get("birimler") {
+        Some(Value::Array(a)) if mod_ == Mod::Ara => {
+            let l: Vec<String> = a.iter().filter_map(Value::as_str).map(str::trim).filter(|b| !b.is_empty()).map(String::from).collect();
+            if l.is_empty() || l.len() != a.len() || l.len() > 5000 || l.iter().any(|b| b.len() > 20 || !b.chars().all(|c| c.is_ascii_digit())) {
+                return Err("İcra dairesi seçimi geçersiz.".into());
+            }
+            Some(l)
+        }
+        _ => None,
+    };
     if mod_ == Mod::Ara && (govde.get("dosyalar").is_some_and(|v| !v.is_null()) || (birim_id.is_empty() && bas.is_none() && son.is_none() && taraf.is_none())) {
         return Err("Dosya aramak için icra dairesi, açılış tarihi ya da taraf bilgisi girin.".into());
     }
@@ -3381,6 +3432,7 @@ pub fn baslatma_istegi(govde: &Value) -> Result<(Mod, Kapsam, bool), String> {
             // Varsayılan AÇIK (kullanıcı kararı 29.11.2026: iş dosyayı UYAP'tan alırken kesinleşmeyi denetlesin).
             haciz_kesinlesme: mod_ == Mod::Haciz && govde.get("kesinlesme").and_then(Value::as_bool).unwrap_or(true),
             taraf,
+            birimler: birimler.filter(|_| !secili),
         },
         ptt,
     ))
@@ -3695,7 +3747,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
         })
     };
     let calistir = |mod_: Mod, eszamanli: bool, bas: Option<NaiveDate>| {
-        let kapsam = Kapsam { birim_id: Some("9009".into()), birim_adi: "İzmir 9. İcra Dairesi".into(), acilis_bas: bas, acilis_son: None, dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None };
+        let kapsam = Kapsam { birim_id: Some("9009".into()), birim_adi: "İzmir 9. İcra Dairesi".into(), acilis_bas: bas, acilis_son: None, dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None, birimler: None };
         let t = Tarama::new(mod_, kapsam);
         let mut t = Arc::try_unwrap(t).ok().unwrap();
         t.sayfa_boyu = 2;
@@ -3706,7 +3758,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     };
     let (barkod_1, barkod_2) = ("4007663523293", "5002864776768");
     let teb_calistir = |mod_: Mod, ptt: SahtePtt| {
-        let kapsam = Kapsam { birim_id: Some("9009".into()), birim_adi: "İzmir 9. İcra Dairesi".into(), acilis_bas: None, acilis_son: None, dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None };
+        let kapsam = Kapsam { birim_id: Some("9009".into()), birim_adi: "İzmir 9. İcra Dairesi".into(), acilis_bas: None, acilis_son: None, dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None, birimler: None };
         let mut t = Arc::try_unwrap(Tarama::new(mod_, kapsam)).ok().unwrap();
         t.sayfa_boyu = 2;
         t.mola_her = 1000;
@@ -3934,7 +3986,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     c.execute("UPDATE tebligat_barkod SET tebligat_turu = $2, evrak_aciklama = $3, ptt_durumu = 'DAĞITIMDA' WHERE dosya_id = $1 AND birim_evrak_no = 5", &[&a, &eski_tur, &eski_ac]).unwrap();
 
     // 10) Tebligat, yalnız UYAP: PTT'ye gidilmez, kayıtlı PTT durumu korunur
-    let kapsam = Kapsam { birim_id: Some("9009".into()), birim_adi: String::new(), acilis_bas: None, acilis_son: None, dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None };
+    let kapsam = Kapsam { birim_id: Some("9009".into()), birim_adi: String::new(), acilis_bas: None, acilis_son: None, dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None, birimler: None };
     let mut t = Arc::try_unwrap(Tarama::new(Mod::Tebligat, kapsam)).ok().unwrap();
     t.sayfa_boyu = 2;
     t.inner.lock().unwrap().ptt_sorgusu = false;
@@ -4282,7 +4334,7 @@ mod tests {
     #[test]
     fn liste_govdesi_ve_kapsam() {
         let k = Kapsam { birim_id: Some("9009".into()), birim_adi: "İzmir 9. İcra Dairesi".into(),
-                         acilis_bas: NaiveDate::from_ymd_opt(2026, 11, 1), acilis_son: NaiveDate::from_ymd_opt(2026, 11, 30), dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None };
+                         acilis_bas: NaiveDate::from_ymd_opt(2026, 11, 1), acilis_son: NaiveDate::from_ymd_opt(2026, 11, 30), dosyalar: None, hedefler: None, borclular: None, yeniden: false, suzgecten: false, banka_cevabi: false, haciz_konu: false, haciz_kesinlesme: false, taraf: None, birimler: None };
         let g = liste_govdesi(3, 500, &k);
         assert_eq!((g["pageNumber"].clone(), g["birimId"].clone(), g["birimTuru3"].clone()), (json!(3), json!("9009"), json!("2")));
         assert_eq!((g["dosyaAcilisTarihiStart"].clone(), g["dosyaAcilisTarihiEnd"].clone()), (json!("01.11.2026"), json!("30.11.2026")));
