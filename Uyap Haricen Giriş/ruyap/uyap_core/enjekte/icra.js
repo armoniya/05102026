@@ -4711,7 +4711,7 @@
                 f.dayanak_belge ? dpHap('Dayanak belge gerekir', 'uyari') : null]));
         });
         if (mts) { kap.appendChild(e('div', { sinif: 'dp-not', metin: 'MTS dosyasında UYAP bu talebi göstermez.' })); return kap; }
-        kap.appendChild(e('div', { sinif: 'dp-not', metin: 'Seçilen dosyalardaki alacağa haciz: hepsi tek talepte, tek e-imzayla; masraf dosya başına UYAP'+K+'ın o günkü tutarı (e-Barobirlik kartından). Sorgu bu program açıkken son 60 dakikada yapılmadıysa İcra Dosyası sorgusu yenilenir (1 sorgu hakkı; hak yoksa gönderilmez, ücretli sorguya girilmez). Gönderim geri alınamaz; önce "Önizle" ile UYAP'+K+'ın hazırladığı metni görün.' }));
+        kap.appendChild(e('div', { sinif: 'dp-not', metin: 'Seçilen dosyalardaki alacağa haciz: hepsi tek talepte, tek e-imzayla; masraf dosya başına UYAP\'ın o günkü tutarı (e-Barobirlik kartından). Sorgu bu program açıkken son 60 dakikada yapılmadıysa İcra Dosyası sorgusu yenilenir (1 sorgu hakkı; hak yoksa gönderilmez, ücretli sorguya girilmez). Gönderim geri alınamaz; önce "Önizle" ile UYAP\'ın hazırladığı metni görün.' }));
         const govde = function(onizleme) { return { taraf: false, tebligat: false, alacak_haczi: { bag: b.bag, dosyalar: secili.map(function(f) { return { birim: f.birim, dosya_no: f.dosya_no }; }), onizleme: onizleme } }; };
         kap.appendChild(e('div', { sinif: 'i-eylem' }, [
             e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Önizle (göndermeden)', disabled: calisiyor || !secili.length,
@@ -4720,7 +4720,7 @@
                 onclick: async function() {
                     if (!p.onay) { p.onay = true; aktifCiz(); return; }
                     p.onay = false; await dosyaGuncelle(k.id, govde(false)); aktifCiz(); } })]));
-        if (p.onay) kap.appendChild(e('div', { sinif: 'dp-nf-hata', role: 'alert', metin: secili.length + ' dosyaya alacak haczi talebi e-imzayla UYAP'+K+'a gönderilecek: ' + secili.map(function(f) { return f.birim + ' ' + f.dosya_no; }).join(', ') + '. Onaylıyorsanız "E-imzala ve gönder"e yeniden basın.' }));
+        if (p.onay) kap.appendChild(e('div', { sinif: 'dp-nf-hata', role: 'alert', metin: secili.length + ' dosyaya alacak haczi talebi e-imzayla UYAP\'a gönderilecek: ' + secili.map(function(f) { return f.birim + ' ' + f.dosya_no; }).join(', ') + '. Onaylıyorsanız "E-imzala ve gönder"e yeniden basın.' }));
         if (dp.isKarti === 'alacak') kap.appendChild(dosyaIsKutusu(k.id));
         return kap;
     }
@@ -6782,9 +6782,9 @@
             : [alan('adi', 'Ad'), alan('soyadi', 'Soyad'), alan('tckn', 'TC kimlik no (11 hane)', { inputmode: 'numeric', maxlength: 11 })])));
         const kaynak = a.daireYukleniyor ? 'İcra daireleri UYAP hesabınızdan alınıyor…'
             : a.daireKaynak === 'uyap' ? 'İcra dairesi listesi UYAP hesabınızdan: dosyanızın olduğu ' + sayi((a.birimler || []).length) + ' daire (büroda olmasa da).'
-            : 'İcra dairesi listesi UYAP'+BS+Q+'tan alınamadı' + (a.daireHata ? ' (' + a.daireHata + ')' : '') + '; şimdilik yalnız büroda dosyası olan daireler gösteriliyor.';
+            : 'İcra dairesi listesi UYAP\'tan alınamadı' + (a.daireHata ? ' (' + a.daireHata + ')' : '') + '; şimdilik yalnız büroda dosyası olan daireler gösteriliyor.';
         kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [e('span', { metin: kaynak + ' Daire, tarih ve tarafı birlikte de kullanabilirsiniz; hiçbirini seçmezseniz listelenmez ("Bütün icra daireleri" için tarih ya da taraf girin).' }),
-            e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Daireleri yenile', disabled: a.daireYukleniyor || kapali, title: 'UYAP'+BS+Q+'tan yeniden al (1 istek)', onclick: function() { araDaireleriAl(a, true); } })]));
+            e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Daireleri yenile', disabled: a.daireYukleniyor || kapali, title: 'UYAP\'tan yeniden al (1 istek)', onclick: function() { araDaireleriAl(a, true); } })]));
         // Hariç tutma kuralı
         const k = a.kural;
         if (k) {
