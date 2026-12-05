@@ -3875,6 +3875,8 @@
         // Banka haczi programdan gönderilir (01.12.2026): plan kutusu Sorgu sonuçlarının başında açılır.
         if (!r.talep.gonderildi && r.kalem === 'banka') dugmeler.push(e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Bankalara haciz gönder…', 'data-haciz-gonder': 'banka',
             title: 'Haciz gitmemiş bankaları gösterir; tek talep, tek e-imza. Önce plan kutusu (masraf ve istek sayısı).', onclick: function() { dpBankaPlaniAc(r.bag); } }));
+        else if (!r.talep.gonderildi && r.kalem === 'alacak') dugmeler.push(e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Dosya alacağına haciz gönder…', 'data-haciz-gonder': 'alacak',
+            title: 'Ne yapılacak sekmesinde plan kutusunu açar: dosyaları seçin, önizleyin, onaylayıp gönderin.', onclick: function() { dpAlacakPlaniAc(r.bag); } }));
         else if (!r.talep.gonderildi) dugmeler.push(e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Haciz talebi gönder', 'data-haciz-gonder': r.kalem,
             title: 'Henüz yazılmadı: haciz talebi şimdilik UYAP\'tan gönderilir. Gönderildikten sonra evrak listesi alınınca burada "gönderildi" görünür.',
             onclick: function() { bildir('Haciz talebi gönderme henüz yazılmadı. Talebi UYAP\'tan gönderin; evrak listesi alınınca burada "gönderildi" görünür.'); } }));
@@ -4692,6 +4694,14 @@
     // Dosya penceresi → Sorgu sonuçları → İcra Dosyası: bulunan dosyalar işaretlenir; hepsi tek talepte, tek e-imzayla
     // (UYAP talep kodu 7, portalın "Haciz Talebine Ekle"si). Bulunan dosyanın UYAP kimliği oturuma bağlı: sorgu bu
     // program açıkken son 60 dakikada yapılmadıysa sunucu sorguyu yeniler (1 sorgu hakkı; hak yoksa göndermez).
+    function dpAlacakPlaniAc(bag) {
+        const dp = d.dp;
+        if (!dp) return;
+        dp.alacakAcik = bag;
+        dp.sekme = 'yapilacak'; dp.kaydir = 0;
+        aktifCiz();
+        setTimeout(function() { const el = document.querySelector('#cu-dp [data-bolum="yapilacaklar"] .dp-alacak-plan'); if (el) el.scrollIntoView({ block: 'center' }); }, 0);
+    }
     function dpAlacakPlani(v, b, son) {
         const dp = d.dp, k = v.kunye;
         const anahtar = function(f) { return dpTrKucuk(f.birim).replace(/s+/g, ' ').trim() + '|' + dpTrKucuk(f.dosya_no).replace(/s+/g, '').trim(); };
@@ -4701,7 +4711,7 @@
         const secili = son.dosyalar.filter(function(f) { return p.secim[anahtar(f)]; });
         const calisiyor = dosyaIsSuruyor(k.id);
         const mts = /mts|merkezi takip/i.test(String(k.tur || k.dosya_tur || ''));
-        const kap = e('div', { sinif: 'sg-kutu', role: 'group', 'aria-label': 'Alacaklı olduğu dosyalar ve haciz talebi', stil: 'margin:6px 0' });
+        const kap = e('div', { sinif: 'sg-kutu dp-alacak-plan', role: 'group', 'aria-label': 'Alacaklı olduğu dosyalar ve haciz talebi', stil: 'margin:6px 0' });
         kap.appendChild(e('div', { stil: 'font-weight:600', metin: 'Alacaklı olduğu dosyalar (' + son.dosyalar.length + ') · haciz talebi' }));
         son.dosyalar.forEach(function(f) {
             const kutu = e('input', { type: 'checkbox', disabled: calisiyor || mts });
@@ -4928,17 +4938,26 @@
     function dpYapilacaklar(sayfa, s) {
         const v = s.veri, k = v.kunye, dp = d.dp;
         const l = [];
-        const madde = function(ton, baslik, alt, eylem) { l.push({ ton: ton, baslik: baslik, alt: alt, eylem: eylem }); };
+        const madde = function(ton, baslik, alt, eylem, ek) { l.push({ ton: ton, baslik: baslik, alt: alt, eylem: eylem, ek: ek || null }); };
         const goster = function(kod, ad) { return e('button', { sinif: 'i-d kucuk', type: 'button', metin: ad || 'Göster', onclick: function() { dpBolumeGit(kod); } }); };
         // 1. Olumlu sorguda haciz talebi gönderilmemiş.
         if (s.sorgu) dpSorguSatirlari(s).forEach(function(r) {
             if (!r.kalem || !r.talep || r.talep.gonderildi) return;
             const ad = DP_KALEM_ADI[r.kalem] || r.tur;
+            let ek = null;
+            if (r.kalem === 'alacak' && dp.alacakAcik === r.bag) {
+                const sb = ((s.sorgu && s.sorgu.borclular) || []).find(function(x) { return x.bag === r.bag; });
+                const son = sb && sb.son && sb.son.icra_dosyasi;
+                ek = son && (son.dosyalar || []).length ? dpAlacakPlani(v, { bag: r.bag }, son)
+                    : e('div', { sinif: 'dp-not', metin: 'Bu borçlunun kayıtlı İcra Dosyası sonucu okunamadı; Ne oldu → Sorgu sonuçlarından bakın.' });
+            }
             madde('uyari', r.borclu + ': ' + ad + ' haczi', r.tur + ' sorgusu olumlu (' + r.sonuc + (r.ayrinti ? ': ' + r.ayrinti : '') + ', ' + String(r.zaman || '').slice(0, 10) + '); haciz talebi gönderilmedi.',
                 r.kalem === 'banka' ? e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Bankalara haciz gönder…', onclick: function() { dpBankaPlaniAc(r.bag); } })
+                : r.kalem === 'alacak' ? e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: dp.alacakAcik === r.bag ? 'Planı kapat' : 'Dosya alacağına haciz gönder…',
+                    onclick: function() { if (dp.alacakAcik === r.bag) { dp.alacakAcik = null; aktifCiz(); } else dpAlacakPlaniAc(r.bag); } })
                 : r.kalem === 'maas' && (r.isverenler || []).some(function(x) { return x.durum !== 'gonderildi'; })
                     ? e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Maaş haczi gönder…', onclick: function() { maasPlaniAc(r.isverenler.find(function(x) { return x.durum !== 'gonderildi'; })); } })
-                    : goster('sorgu', 'Sorgu sonuçlarında göster'));
+                    : goster('sorgu', 'Sorgu sonuçlarında göster'), ek);
         });
         // 2. Kesinleşmemiş borçlular (talimat dosyası hariç): sıradaki aşama.
         const borclular = v.taraflar.filter(function(x) { return x.rol === 'borclu' && !x.uyapta_gorulmedi; });
@@ -4962,6 +4981,7 @@
             kart.appendChild(e('div', { sinif: 'dp-yp', stil: 'box-shadow:inset 3px 0 0 var(--cu-d-' + x.ton + ')' }, [
                 e('div', { sinif: 'dp-yp-metin' }, [e('b', { metin: x.baslik }), e('div', { sinif: 'alt', metin: x.alt })]),
                 x.eylem]));
+            if (x.ek) kart.appendChild(x.ek);
         });
         kart.appendChild(e('div', { sinif: 'dp-not', metin: 'Liste büro kayıtlarından hesaplanır; UYAP\'a istek gitmez. UYAP\'a giden düğmeler önce istek sayısını gösterir.' }));
         sayfa.appendChild(kart);
