@@ -3839,6 +3839,13 @@
         if (g.sonuc === 'gonderildi') return dpHap('Programdan gönderildi ' + gunMetni(g.gun), 'iyi');
         return dpHap('Son deneme ' + gunMetni(g.gun) + ': ' + ({ red: 'UYAP reddetti', engel: 'gönderilmedi', belirsiz: 'ulaştı mı bilinmiyor' }[g.sonuc] || g.sonuc), 'uyari');
     }
+    // Süren (düşmemiş, kaldırılmamış, reddedilmemiş) haciz zincirleri, yeniden eskiye; sorgu tarihinden bağımsız
+    // (05.12.2026 kullanıcı: haciz uygulanmış ve düşmemişse yeniden talep düğmesi yanıltır).
+    const DP_HZ_SUREN = { karar: 1, islem: 1, 'var': 1, uzere: 1 };
+    function dpSurenZincirler(kalem, hz) {
+        return ((hz && hz.zincirler) || []).filter(function(z) { return z.tur === kalem && DP_HZ_SUREN[z.grup]; })
+            .sort(function(a, b) { return String(b.talep_iso || '').localeCompare(String(a.talep_iso || '')); });
+    }
     // Kalemin seçilebilir kayıtlarının anahtarları (alacak: dosyalar; araç / taşınmaz / SGK: DP_VARLIK).
     function dpKalemAnahtarlari(kalem, son) {
         if (kalem === 'alacak') return (son.dosyalar || []).map(function(f) { return f.anahtar; }).filter(Boolean);
@@ -4352,6 +4359,29 @@
                             satir.adimlar = [{ anahtar: 'h-hz-tensip' }];
                         } else if (giden.length) satir.talep.metin = giden.length + ' / ' + anah.length + ' kayda programdan gönderildi';
                     }
+                    // Haczimiz sürüyorsa yeniden talep önerilmez (maaş işveren başına ayrıca hesaplanır).
+                    if (!satir.talep.gonderildi && kalem !== 'maas') {
+                        const zs = dpSurenZincirler(kalem, hz);
+                        const surenAdim = function(metin) {
+                            satir.talep = { gonderildi: true, z: zs[0] || null, suren: true, metin: metin };
+                            satir.adimlar = zs[0] ? dpHacizAdimlari(kalem, satir.talep, kamu) : [];
+                        };
+                        if (kalem === 'arac' || kalem === 'tasinmaz') {
+                            const c = DP_VARLIK[kalem], l = c.liste(son);
+                            const konular = zs.map(function(z) { return (z.konular || []).join(' '); }).join(' ');
+                            const konuDuz = dpVarlikAnahtar(konular);
+                            const kapsanan = l.filter(function(x) {
+                                if (!c.secili(x) || dpProgramGitti(dpProgramKaydi(son, c.anahtar(x)))) return true;
+                                const p = kalem === 'arac' ? dpVarlikAnahtar(x.plaka || '') : '';
+                                return !!p && p.indexOf('*') < 0 && konuDuz.indexOf(p) >= 0;
+                            });
+                            if (l.length && kapsanan.length === l.length) surenAdim('Haczimiz var (' + l.length + ' ' + c.ad + ')');
+                            else if (kapsanan.length) satir.talep.metin = kapsanan.length + ' / ' + l.length + ' ' + c.ad + ' üzerinde haczimiz var; kalanlara gönderilmedi';
+                        } else if (kalem === 'banka') {
+                            const bd = dpBankaDurumlari(s, b.bag);
+                            if (bd && bd.bankalar.length && bd.bankalar.every(function(k) { return k.durum !== 'gitmedi'; })) surenAdim('Bankalara haciz gitmiş');
+                        } else if (zs.length) surenAdim('Haczimiz sürüyor: talep ' + zs[0].talep_gunu + (zs[0].grup_etiket ? ' · ' + zs[0].grup_etiket : ''));
+                    }
                     if (kalem === 'maas') {
                         // İşveren başına: güncel işverenler (yoksa hepsi); talep "gönderildi" ancak hepsine gittiyse.
                         const isv = maasIsverenleri(s.maas).filter(function(x) { return x.bag === b.bag; });
@@ -4658,7 +4688,7 @@
         const son = b && b.son && b.son.banka;
         if (!son || son.durum !== 'var') return null;
         const sorguIso = dpIsoYap(son.zaman);
-        const zincirler = ((s.haciz && s.haciz.zincirler) || []).filter(function(z) { return z.tur === 'banka' && z.talep_iso && (!sorguIso || z.talep_iso >= sorguIso); });
+        const zincirler = ((s.haciz && s.haciz.zincirler) || []).filter(function(z) { return z.tur === 'banka' && z.talep_iso && (!sorguIso || z.talep_iso >= sorguIso || DP_HZ_SUREN[z.grup]); });
         const bilinen = {};
         zincirler.forEach(function(z) {
             (z.konular || []).concat((z.tebligatlar || []).map(function(t) { return t.muhatap; })).forEach(function(a) { if (a) bilinen[dpBankaAnahtari(a)] = z.talep_gunu; });
@@ -4815,6 +4845,8 @@
         // Talep UYAP'ın evrak listesinde sorgudan sonra görülüyorsa ya da her dosyaya programdan gittiyse plan gösterilmez.
         const hz = d.secili && d.secili.haciz;
         const uyapta = dpHacizTalebi('alacak', dpIsoYap(son.zaman), hz);
+        const suren = dpSurenZincirler('alacak', hz)[0];
+        if (!uyapta.gonderildi && suren) { uyapta.gonderildi = true; uyapta.metin = 'Haczimiz sürüyor: talep ' + suren.talep_gunu + (suren.grup_etiket ? ' · ' + suren.grup_etiket : ''); }
         if (uyapta.gonderildi || (son.dosyalar.length && son.dosyalar.every(gitti))) {
             const g = son.dosyalar.map(function(f) { return dpProgramKaydi(son, anahtar(f)); }).filter(dpProgramGitti).map(function(x) { return x.gun; }).sort().pop();
             return e('div', { sinif: 'sg-kutu dp-alacak-plan', stil: 'margin:6px 0' }, [e('div', { stil: 'font-weight:600', metin: 'Alacaklı olduğu dosyalar (' + son.dosyalar.length + ') · haciz talebi ' + (uyapta.gonderildi ? uyapta.metin.toLocaleLowerCase('tr-TR') : 'programdan gönderildi ' + gunMetni(g)) })]
