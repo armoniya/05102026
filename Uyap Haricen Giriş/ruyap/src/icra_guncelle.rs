@@ -2748,7 +2748,7 @@ async fn rapor_yaz(t: &Tarama, durduruldu: bool) -> Result<(), String> {
     }
     if g.haric_atlanan > 0 {
         satirlar.push(format!(
-            "{} yeni dosya büroya alınmadı: hariç tutma kuralına uyuyor (MTS ya da icra dairesi adı; Dosya ara ve ekle → Kurallar).",
+            "{} yeni dosya büroya alınmadı: hariç tutma kuralına uyuyor (MTS ya da çıkarılan icra dairesi; Dosya ara ve ekle → İcra daireleri).",
             g.haric_atlanan
         ));
     }
