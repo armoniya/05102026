@@ -1176,7 +1176,7 @@ async fn ara_listele<U: Uyap>(t: &Tarama, u: &U) -> Result<Vec<Value>, String> {
 }
 
 /// "Dosya ara ve ekle" listesinde en çok gösterilen dosya.
-const ARA_EN_COK: usize = 5000;
+const ARA_EN_COK: usize = 30_000;
 
 // ── Günün dosya listesi (1.12.2026, kullanıcı kararı: "günlük dosya listesi güncellemesine bağlı kalalım") ──
 // Bütün açık dosyaların UYAP listesi (ham kayıtlar, UYAP dosya kimlikleriyle) o gün için saklanır: belleğe ve

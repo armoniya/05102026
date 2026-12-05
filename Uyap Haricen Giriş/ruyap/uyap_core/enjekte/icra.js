@@ -7067,6 +7067,8 @@
             });
         };
         const gorunen = l.map(function(x, i) { return i; }).filter(function(i) { return uyar(l[i]); });
+        const suzImza = SUT.map(function(c) { const v = a.suz[c.k]; return c.yazi ? (v || '') : Array.from(v || []).sort().join('|'); }).join('¦');
+        if (a.suzImza !== suzImza) { a.suzImza = suzImza; a.sayfa = 0; }
         const secilebilir = gorunen.filter(function(i) { return l[i].buro == null; });
         const suzgecVar = SUT.some(etkin);
         const kilit = !!ekleniyor;
@@ -7112,11 +7114,18 @@
                 e('div', { stil: 'display:flex;align-items:center;margin-bottom:6px' }, [e('b', { metin: (ac.suzAd || ac.ad) + ' süzgeci' }), e('div', { sinif: 'i-bosluk' }),
                     kd('Kapat', '', function() { a.suzAcik = null; araCiz(); })])].concat(govdesi)));
         }
-        const tumu = e('input', { type: 'checkbox', 'aria-label': 'Süzgeçteki yenilerin tümünü seç', disabled: ekleniyor || !secilebilir.length });
-        tumu.checked = secilebilir.length > 0 && secilebilir.every(function(i) { return a.secim.has(i); });
-        tumu.addEventListener('change', function() { toplu(secilebilir, tumu.checked); });
+        // Başlıktaki kutu: bu sayfadaki yeniler (bütün süzgeç için üstteki "Süzülenlerin tümünü seç").
+        const sayfaSec = (function() { const n = Math.max(1, Math.ceil(gorunen.length / 200)), sy = (a.sayfa >= 0 && a.sayfa < n) ? a.sayfa : 0;
+            return gorunen.slice(sy * 200, (sy + 1) * 200).filter(function(i) { return l[i].buro == null; }); })();
+        const tumu = e('input', { type: 'checkbox', 'aria-label': 'Bu sayfadaki yenilerin tümünü seç', title: 'Bu sayfadaki yeniler', disabled: ekleniyor || !sayfaSec.length });
+        tumu.checked = sayfaSec.length > 0 && sayfaSec.every(function(i) { return a.secim.has(i); });
+        tumu.addEventListener('change', function() { toplu(sayfaSec, tumu.checked); });
         const DURUM = { sirada: 'Sırada', calisiyor: 'Ekleniyor…', eklendi: '✔ Eklendi', hata: '✖ Eklenemedi' };
-        const satirlar = gorunen.map(function(i) {
+        const ARA_SAYFA = 200;
+        const sayfaSayisi = Math.max(1, Math.ceil(gorunen.length / ARA_SAYFA));
+        if (!(a.sayfa >= 0) || a.sayfa >= sayfaSayisi) a.sayfa = 0;
+        const sayfadaki = gorunen.slice(a.sayfa * ARA_SAYFA, (a.sayfa + 1) * ARA_SAYFA);
+        const satirlar = sayfadaki.map(function(i) {
             const x = l[i];
             const kutucuk = e('input', { type: 'checkbox', 'aria-label': x.birimAdi + ' ' + x.dosyaNo, disabled: ekleniyor || x.buro != null });
             kutucuk.checked = a.secim.has(i);
@@ -7132,11 +7141,20 @@
         const baslik = function(c) {
             return e('th', {}, [e('button', { type: 'button', sinif: 'i-dahasi' + (etkin(c) ? ' dolu' : ''), 'aria-expanded': a.suzAcik === c.k ? 'true' : 'false',
                 title: c.ad + ': süzmek için tıklayın', stil: 'display:inline-flex;gap:4px;align-items:center;padding:0;font-weight:600',
-                onclick: function() { a.suzAcik = a.suzAcik === c.k ? null : c.k; araCiz(); } }, [e('span', { metin: c.ad }), etkin(c) ? e('span', { sinif: 'nokta', title: 'Süzgeç var' }) : null, huni()])]);
+                onclick: function(ev) { ev.preventDefault(); ev.stopPropagation(); a.suzAcik = a.suzAcik === c.k ? null : c.k;
+                    try { araCiz(); } catch (x) { a.suzAcik = null; bildir('Süzgeç açılamadı: ' + x.message, 'hata'); } } }, [e('span', { metin: c.ad }), etkin(c) ? e('span', { sinif: 'nokta', title: 'Süzgeç var' }) : null, huni()])]);
         };
         kutu.appendChild(e('div', { stil: 'max-height:340px;overflow:auto;border:1px solid var(--i-cizgi,#ddd);border-radius:6px' }, [
             e('table', { sinif: 'dp-tablo' }, [e('thead', {}, [e('tr', {}, [e('th', {}, [tumu])].concat(SUT.map(baslik)))]),
                 e('tbody', {}, satirlar.length ? satirlar : [e('tr', {}, [e('td', { colspan: '6', sinif: 'silik', stil: 'text-align:center;padding:16px', metin: 'Bu süzgece uyan dosya yok.' })])])])]));
+        if (sayfaSayisi > 1) {
+            const git = function(n) { a.sayfa = n; araCiz(); };
+            kutu.appendChild(e('div', { stil: 'display:flex;gap:6px;align-items:center;justify-content:flex-end;margin-top:4px' }, [
+                e('span', { metin: sayi(a.sayfa * ARA_SAYFA + 1) + '–' + sayi(Math.min(gorunen.length, (a.sayfa + 1) * ARA_SAYFA)) + ' / ' + sayi(gorunen.length) }),
+                e('button', { sinif: 'i-d kucuk', type: 'button', metin: '‹ Önceki', disabled: a.sayfa === 0, onclick: function() { git(a.sayfa - 1); } }),
+                e('span', { metin: 'Sayfa ' + (a.sayfa + 1) + ' / ' + sayfaSayisi }),
+                e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Sonraki ›', disabled: a.sayfa >= sayfaSayisi - 1, onclick: function() { git(a.sayfa + 1); } })]));
+        }
         // Ekleme
         if (ekleniyor) {
             kutu.appendChild(e('div', { sinif: 'i-gt-not', stil: 'color:var(--i-yazi);margin-top:6px', role: 'status',
