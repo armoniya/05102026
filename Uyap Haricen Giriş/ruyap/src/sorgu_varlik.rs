@@ -857,7 +857,7 @@ pub fn tapu_sonuclari<C: GenericClient>(c: &mut C, sorgu: i64) -> Result<Value, 
                 "icra_dusmus": h.get::<_, i32>(14), "ihtiyati": h.get::<_, i32>(15), "ipotek": h.get::<_, i32>(16), "tedbir": h.get::<_, bool>(17),
                 "kamulastirma": h.get::<_, bool>(18), "bagli": h.get::<_, bool>(19), "ayrinti_hatasi": h.get::<_, String>(20), "serhler": serhler}));
         }
-        out.push(json!({"id": id, "il": t.get::<_, String>(2), "ilce": t.get::<_, String>(3), "mahalle": t.get::<_, String>(4), "mevkii": t.get::<_, String>(5),
+        out.push(json!({"id": id, "tasinmaz_id": t.get::<_, Option<i64>>(1), "il": t.get::<_, String>(2), "ilce": t.get::<_, String>(3), "mahalle": t.get::<_, String>(4), "mevkii": t.get::<_, String>(5),
             "nitelik": t.get::<_, String>(6), "ada": t.get::<_, String>(7), "parsel": t.get::<_, String>(8), "yuzolcum": t.get::<_, Option<f64>>(9),
             "tapu_mudurlugu": t.get::<_, String>(10), "cilt": t.get::<_, String>(11), "sayfa": t.get::<_, String>(12), "tesis": t.get::<_, String>(13),
             "ayrinti_hatasi": t.get::<_, String>(14), "ortak_borclular": ortak, "hisseler": hisse_out}));

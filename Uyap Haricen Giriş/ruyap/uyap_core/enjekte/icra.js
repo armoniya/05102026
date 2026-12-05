@@ -2788,11 +2788,11 @@
         // (ör. "Banka sorgula" sürerken "Araç sorgula": araç sorgusu hiç yapılmazdı).
         if (dosyaIsSuruyor(id)) { bildir('Bu dosyada süren bir işlem var; bitince yeniden deneyin.'); return; }
         // İşin ilerleme / sonuç kutusu yalnız işi başlatan kartta görünür (dosya penceresi; 01.12.2026).
-        if (d.dp && d.dp.id === id) d.dp.isKarti = govde.talep || govde.talep_turleri ? 'talep' : govde.odeme || govde.odeme_listesi ? 'odeme' : govde.banka_haczi ? 'banka' : govde.alacak_haczi ? 'alacak' : null;
+        if (d.dp && d.dp.id === id) d.dp.isKarti = govde.talep || govde.talep_turleri ? 'talep' : govde.odeme || govde.odeme_listesi ? 'odeme' : govde.banka_haczi ? 'banka' : govde.alacak_haczi ? 'alacak' : govde.varlik_haczi ? 'varlik' : null;
         try {
             const t = await gtIstek('/dosya', Object.assign({ dosya: id }, govde));
             d.dosyaIs = { dosya: id, t: t,
-                baslik: govde.maas_haczi ? 'Maaş haczi talebi gönderiliyor…' : govde.alacak_haczi ? (govde.alacak_haczi.onizleme ? 'Alacak haczi talebi hazırlanıyor (göndermeden)…' : 'Alacak haczi talebi gönderiliyor…') : govde.sorgu ? 'Borçlu sorgusu yapılıyor…' : govde.mali ? 'Dosya hesabı ve tahsilatlar UYAP\'tan alınıyor…' : govde.taraf ? 'Dosya UYAP\'tan alınıyor…' : 'Tebligatlar UYAP\'tan alınıyor…' };
+                baslik: govde.maas_haczi ? 'Maaş haczi talebi gönderiliyor…' : govde.varlik_haczi ? (govde.varlik_haczi.onizleme ? 'Haciz talebi hazırlanıyor (göndermeden)…' : 'Haciz talebi gönderiliyor…') : govde.alacak_haczi ? (govde.alacak_haczi.onizleme ? 'Alacak haczi talebi hazırlanıyor (göndermeden)…' : 'Alacak haczi talebi gönderiliyor…') : govde.sorgu ? 'Borçlu sorgusu yapılıyor…' : govde.mali ? 'Dosya hesabı ve tahsilatlar UYAP\'tan alınıyor…' : govde.taraf ? 'Dosya UYAP\'tan alınıyor…' : 'Tebligatlar UYAP\'tan alınıyor…' };
             dosyaIsCizYerinde();
             dosyaIsYokla();
         } catch (x) { bildir(x.message, 'hata'); }
@@ -3875,6 +3875,8 @@
         // Banka haczi programdan gönderilir (01.12.2026): plan kutusu Sorgu sonuçlarının başında açılır.
         if (!r.talep.gonderildi && r.kalem === 'banka') dugmeler.push(e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Bankalara haciz gönder…', 'data-haciz-gonder': 'banka',
             title: 'Haciz gitmemiş bankaları gösterir; tek talep, tek e-imza. Önce plan kutusu (masraf ve istek sayısı).', onclick: function() { dpBankaPlaniAc(r.bag); } }));
+        else if (!r.talep.gonderildi && DP_VARLIK[r.kalem]) dugmeler.push(e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: DP_VARLIK[r.kalem].dugme + '…', 'data-haciz-gonder': r.kalem,
+            title: 'Ne yapılacak sekmesinde plan kutusunu açar: seçin, önizleyin, onaylayıp gönderin.', onclick: function() { dpVarlikPlaniAc(r.kalem, r.bag); } }));
         else if (!r.talep.gonderildi && r.kalem === 'alacak') dugmeler.push(e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Dosya alacağına haciz gönder…', 'data-haciz-gonder': 'alacak',
             title: 'Ne yapılacak sekmesinde plan kutusunu açar: dosyaları seçin, önizleyin, onaylayıp gönderin.', onclick: function() { dpAlacakPlaniAc(r.bag); } }));
         else if (!r.talep.gonderildi) dugmeler.push(e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Haciz talebi gönder', 'data-haciz-gonder': r.kalem,
@@ -4694,6 +4696,72 @@
     // Dosya penceresi → Sorgu sonuçları → İcra Dosyası: bulunan dosyalar işaretlenir; hepsi tek talepte, tek e-imzayla
     // (UYAP talep kodu 7, portalın "Haciz Talebine Ekle"si). Bulunan dosyanın UYAP kimliği oturuma bağlı: sorgu bu
     // program açıkken son 60 dakikada yapılmadıysa sunucu sorguyu yeniler (1 sorgu hakkı; hak yoksa göndermez).
+    // ── Sorguda bulunan varlığa haciz (05.12.2026; varlik_haczi_gonder.rs): araç (taşınmaz ve SGK sırada). Seçilenler tek
+    // talepte, tek e-imzayla. Anahtar sunucudaki ile aynı (araç: maskeli plaka | marka | model yılı).
+    const dpVarlikAnahtar = function(x) {   // teb::tr_kucuk ile aynı: Türkçe harfler sadeleşir, boşluk atılır
+        return String(x == null ? '' : x).replace(/[İIı]/g, 'i').replace(/[Şş]/g, 's').replace(/[Ğğ]/g, 'g').replace(/[Üü]/g, 'u')
+            .replace(/[Öö]/g, 'o').replace(/[Çç]/g, 'c').toLowerCase().replace(/\s+/g, '');
+    };
+    const DP_VARLIK = {
+        arac: { sorgu: 'arac', ad: 'araç', dugme: 'Araçlara haciz gönder',
+            liste: function(son) { return son.araclar || []; },
+            anahtar: function(x) { return dpVarlikAnahtar(x.plaka_maskeli) + '|' + dpVarlikAnahtar(x.marka) + '|' + dpVarlikAnahtar(x.model_yili); },
+            metin: function(x) { return [x.plaka || x.plaka_maskeli, [x.marka, x.ticari_ad, x.model_yili].filter(Boolean).join(' '), x.cins].filter(Boolean).join(' · '); },
+            secili: function(x) { return !x.bizim_haciz || x.bizim_dustu; },
+            hap: function(x) { return x.bizim_haciz ? (x.bizim_dustu ? dpHap('Haczimiz düşmüş (' + x.bizim_haciz + ')', 'uyari') : dpHap('Haczimiz var ' + x.bizim_haciz, 'iyi')) : null; },
+            not: 'Haczimiz olmayan ya da düşmüş araçlar işaretli. Şerh tipi "Haciz"; araç haczi talebi UYAP\'ta masrafsız.' },
+        tasinmaz: { sorgu: 'tapu', ad: 'taşınmaz', dugme: 'Taşınmazlara haciz gönder',
+            liste: function(son) { return (son.tasinmazlar || []).filter(function(x) { return x.tasinmaz_id != null; }); },
+            anahtar: function(x) { return String(x.tasinmaz_id); },
+            metin: function(x) { return [x.il + '/' + x.ilce, x.mahalle, x.ada + ' ada ' + x.parsel + ' parsel', x.nitelik].filter(Boolean).join(' · '); },
+            secili: function(x) { return !(x.hisseler || []).some(function(h) { return h.bizim_haciz && !h.bizim_dustu; }); },
+            hap: function(x) { const h = (x.hisseler || []).find(function(h) { return h.bizim_haciz; }); return h ? (h.bizim_dustu ? dpHap('Haczimiz düşmüş (' + h.bizim_haciz + ')', 'uyari') : dpHap('Haczimiz var ' + h.bizim_haciz, 'iyi')) : null; },
+            not: 'Haczimiz olmayan ya da düşmüş taşınmazlar işaretli. Masraf taşınmaz başına UYAP\'ın o günkü tutarı (e-Barobirlik kartından).' },
+        sgk: { sorgu: 'sgk_haciz', ad: 'SGK kaydı', dugme: 'SGK haczi gönder',
+            liste: function(son) { return (son.kayitlar || []).filter(function(x) { return x.talep; }); },
+            anahtar: function(x) { return dpVarlikAnahtar(x.tur); },
+            metin: function(x) { return x.tur; },
+            secili: function() { return true; },
+            hap: function() { return null; },
+            not: 'Yalnız UYAP\'ın "talep eklenebilir" dediği kayıtlar listelenir. UYAP\'ın uyarısı: SGK\'daki maaş kaydı için Maaş haczi kullanılır; bu talep hastane, eczane, optik gibi hak edişler içindir.' }
+    };
+    function dpVarlikPlaniAc(kalem, bag) {
+        const dp = d.dp;
+        if (!dp) return;
+        dp.varlikAcik = kalem + ':' + bag;
+        dp.sekme = 'yapilacak'; dp.kaydir = 0;
+        aktifCiz();
+        setTimeout(function() { const el = document.querySelector('#cu-dp [data-bolum="yapilacaklar"] .dp-varlik-plan'); if (el) el.scrollIntoView({ block: 'center' }); }, 0);
+    }
+    function dpVarlikPlani(v, bag, kalem, son) {
+        const dp = d.dp, k = v.kunye, c = DP_VARLIK[kalem];
+        const st = (dp.varlik || (dp.varlik = {}));
+        const p = st[kalem + ':' + bag] || (st[kalem + ':' + bag] = { secim: null, onay: false });
+        const l = c.liste(son);
+        if (!p.secim) { p.secim = {}; l.forEach(function(x) { if (c.secili(x)) p.secim[c.anahtar(x)] = true; }); }
+        const secili = l.filter(function(x) { return p.secim[c.anahtar(x)]; });
+        const calisiyor = dosyaIsSuruyor(k.id);
+        const kap = e('div', { sinif: 'sg-kutu dp-varlik-plan', role: 'group', 'aria-label': c.ad + ' haczi talebi', stil: 'margin:6px 0' });
+        kap.appendChild(e('div', { stil: 'font-weight:600', metin: c.dugme.replace(' gönder', '') + ' talebi · ' + l.length + ' kayıt (sorgu ' + (son.zaman || '') + ')' }));
+        l.forEach(function(x) {
+            const kutu = e('input', { type: 'checkbox', disabled: calisiyor });
+            kutu.checked = !!p.secim[c.anahtar(x)];
+            kutu.addEventListener('change', function() { p.secim[c.anahtar(x)] = kutu.checked; p.onay = false; aktifCiz(); });
+            kap.appendChild(e('label', { sinif: 'dp-banka-satir' }, [kutu, e('span', { metin: c.metin(x) }), c.hap(x)]));
+        });
+        kap.appendChild(e('div', { sinif: 'dp-not', metin: c.not + ' Hepsi tek talepte, tek e-imzayla.' + (kalem === 'arac' ? ' Sorgu bu program açıkken son 60 dakikada yapılmadıysa araç sorgusu yenilenir (1 sorgu hakkı; hak yoksa gönderilmez, ücretli sorguya girilmez).' : '') + ' Gönderim geri alınamaz; önce "Önizle" ile UYAP\'ın hazırladığı metni görün.' }));
+        const govde = function(onizleme) { return { taraf: false, tebligat: false, varlik_haczi: { kalem: kalem, bag: bag, secim: secili.map(c.anahtar), onizleme: onizleme } }; };
+        kap.appendChild(e('div', { sinif: 'i-eylem' }, [
+            e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Önizle (göndermeden)', disabled: calisiyor || !secili.length,
+                onclick: async function() { p.onay = false; await dosyaGuncelle(k.id, govde(true)); aktifCiz(); } }),
+            e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'E-imzala ve gönder (' + secili.length + ')', disabled: calisiyor || !secili.length,
+                onclick: async function() {
+                    if (!p.onay) { p.onay = true; aktifCiz(); return; }
+                    p.onay = false; await dosyaGuncelle(k.id, govde(false)); aktifCiz(); } })]));
+        if (p.onay) kap.appendChild(e('div', { sinif: 'dp-nf-hata', role: 'alert', metin: secili.length + ' ' + c.ad + ' için haciz talebi e-imzayla UYAP\'a gönderilecek: ' + secili.map(c.metin).join('; ') + '. Onaylıyorsanız "E-imzala ve gönder"e yeniden basın.' }));
+        if (dp.isKarti === 'varlik') kap.appendChild(dosyaIsKutusu(k.id));
+        return kap;
+    }
     function dpAlacakPlaniAc(bag) {
         const dp = d.dp;
         if (!dp) return;
@@ -4945,6 +5013,11 @@
             if (!r.kalem || !r.talep || r.talep.gonderildi) return;
             const ad = DP_KALEM_ADI[r.kalem] || r.tur;
             let ek = null;
+            if (DP_VARLIK[r.kalem] && dp.varlikAcik === r.kalem + ':' + r.bag) {
+                const sb = ((s.sorgu && s.sorgu.borclular) || []).find(function(x) { return x.bag === r.bag; });
+                const son = sb && sb.son && sb.son[DP_VARLIK[r.kalem].sorgu];
+                ek = son ? dpVarlikPlani(v, r.bag, r.kalem, son) : e('div', { sinif: 'dp-not', metin: 'Bu borçlunun kayıtlı sorgu sonucu okunamadı; Ne oldu → Sorgu sonuçlarından bakın.' });
+            }
             if (r.kalem === 'alacak' && dp.alacakAcik === r.bag) {
                 const sb = ((s.sorgu && s.sorgu.borclular) || []).find(function(x) { return x.bag === r.bag; });
                 const son = sb && sb.son && sb.son.icra_dosyasi;
@@ -4953,6 +5026,8 @@
             }
             madde('uyari', r.borclu + ': ' + ad + ' haczi', r.tur + ' sorgusu olumlu (' + r.sonuc + (r.ayrinti ? ': ' + r.ayrinti : '') + ', ' + String(r.zaman || '').slice(0, 10) + '); haciz talebi gönderilmedi.',
                 r.kalem === 'banka' ? e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Bankalara haciz gönder…', onclick: function() { dpBankaPlaniAc(r.bag); } })
+                : DP_VARLIK[r.kalem] ? e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: dp.varlikAcik === r.kalem + ':' + r.bag ? 'Planı kapat' : DP_VARLIK[r.kalem].dugme + '…',
+                    onclick: function() { if (dp.varlikAcik === r.kalem + ':' + r.bag) { dp.varlikAcik = null; aktifCiz(); } else dpVarlikPlaniAc(r.kalem, r.bag); } })
                 : r.kalem === 'alacak' ? e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: dp.alacakAcik === r.bag ? 'Planı kapat' : 'Dosya alacağına haciz gönder…',
                     onclick: function() { if (dp.alacakAcik === r.bag) { dp.alacakAcik = null; aktifCiz(); } else dpAlacakPlaniAc(r.bag); } })
                 : r.kalem === 'maas' && (r.isverenler || []).some(function(x) { return x.durum !== 'gonderildi'; })

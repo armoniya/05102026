@@ -1303,6 +1303,10 @@ pub(crate) async fn sorgu_adimi<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id:
                 };
                 let (tur_s, hm) = (tur.clone(), hata_metni.clone());
                 vt(move |c| sorgu_kaydet(c, dosya, bag, &tur_s, durum, &hm, (once, sonra), &yanit, &ayrinti)).await?;
+                if durum == "var" {
+                    // Varlığın UYAP kimlikleri (şifreli plaka …) bu oturumda geçerli: haciz talebi sorguyu yenilemeden kullanır.
+                    crate::varlik_haczi_gonder::sorgu_yapildi(dosya, bag, &tur);
+                }
                 banka_sorgulandi |= tur == "banka" && durum == "var";
                 let hak = match (once, sonra) {
                     (Some(o), Some(s)) => format!(" (kalan hak {o}→{s})"),

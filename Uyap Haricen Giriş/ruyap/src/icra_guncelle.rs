@@ -514,6 +514,8 @@ pub struct TaramaInner {
     pub dosya_banka: Option<crate::banka_haczi_gonder::BankaIstegi>,
     /// Tek dosya işinde alacaklı olduğu dosyaya haciz talebi (`alacak_haczi_gonder`, 05.12.2026). Sonuç `maas_sonuc`ta.
     pub dosya_alacak: Option<crate::alacak_haczi_gonder::AlacakIstegi>,
+    /// Tek dosya işinde sorguda bulunan varlığa haciz talebi (`varlik_haczi_gonder`, 05.12.2026). Sonuç `maas_sonuc`ta.
+    pub dosya_varlik: Option<crate::varlik_haczi_gonder::VarlikIstegi>,
     /// Tek dosya işinde talep türleri / talep gönderimi / ödeme listesi / ödeme (`talep_gonder`, 01.12.2026).
     pub dosya_pencere: crate::talep_gonder::PencereIsi,
     /// Talep türleri okumasının sonucu (arayüz pencerede tutar).
@@ -2339,10 +2341,10 @@ async fn secili_kayitlar<U: Uyap>(t: &Tarama, u: &U, idler: Vec<i64>) -> Result<
 /// Tek dosya: UYAP'ta numarasıyla bulunur (önce kayıtlı durumuna göre açık ya da kapalı listede, yoksa ötekinde),
 /// künyesi yazılır (dosya no / durum güncellenir); istenirse tarafları ve tebligatları (tümü ya da seçilenler) alınır.
 async fn tek_dosya<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
-    let (dosya, taraf, tebligat, secim, bilinen, sorgu, mali, maas, safahat, banka, pencere, belge, alacak) = {
+    let (dosya, taraf, tebligat, secim, bilinen, sorgu, mali, maas, safahat, banka, pencere, belge, alacak, varlik) = {
         let g = t.inner.lock().unwrap();
         (g.dosya.ok_or("Dosya seçilmedi.")?, g.dosya_taraf, g.dosya_tebligat, g.evrak_secimi.clone(), g.uyap_id.clone(), g.dosya_sorgu.clone(), g.dosya_mali,
-         g.dosya_maas.clone(), g.dosya_safahat, g.dosya_banka.clone(), g.dosya_pencere.clone(), g.dosya_belge.clone(), g.dosya_alacak.clone())
+         g.dosya_maas.clone(), g.dosya_safahat, g.dosya_banka.clone(), g.dosya_pencere.clone(), g.dosya_belge.clone(), g.dosya_alacak.clone(), g.dosya_varlik.clone())
     };
     let a = aranan_dosyalar(vec![dosya]).await?.into_iter().next().ok_or("Dosya veritabanında yok ya da icra dosyası değil.")?;
     let etiket = a.etiket();
@@ -2406,6 +2408,9 @@ async fn tek_dosya<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
     }
     if let Some(a) = alacak {
         crate::alacak_haczi_gonder::adim(t, u, dosya, &mut uid, &etiket, &a).await?;
+    }
+    if let Some(a) = varlik {
+        crate::varlik_haczi_gonder::adim(t, u, dosya, &mut uid, &etiket, &a).await?;
     }
     if pencere.var() {
         crate::talep_gonder::adim(t, u, dosya, &mut uid, &etiket, &pencere).await?;
@@ -3038,7 +3043,7 @@ async fn calistir_ic(t: Arc<Tarama>, mod_: Mod, gid: Option<i64>) {
                 Mod::Dosya if t.inner.lock().unwrap().dosya_belge.is_some() && !t.inner.lock().unwrap().belge_sonuc.is_null() => {
                     crate::evrak_belge::bitis_mesaji(&t.inner.lock().unwrap().belge_sonuc)
                 }
-                Mod::Dosya if (t.inner.lock().unwrap().dosya_maas.is_some() || t.inner.lock().unwrap().dosya_banka.is_some() || t.inner.lock().unwrap().dosya_alacak.is_some() || t.inner.lock().unwrap().dosya_pencere.var()) && !t.inner.lock().unwrap().maas_sonuc.is_empty() => {
+                Mod::Dosya if (t.inner.lock().unwrap().dosya_maas.is_some() || t.inner.lock().unwrap().dosya_banka.is_some() || t.inner.lock().unwrap().dosya_alacak.is_some() || t.inner.lock().unwrap().dosya_varlik.is_some() || t.inner.lock().unwrap().dosya_pencere.var()) && !t.inner.lock().unwrap().maas_sonuc.is_empty() => {
                     t.inner.lock().unwrap().maas_sonuc.clone()
                 }
                 Mod::Dosya if g_mali_yalniz(&t) && !t.inner.lock().unwrap().dosya_mali => {
@@ -3184,6 +3189,8 @@ pub struct DosyaIstegi {
     pub banka: Option<crate::banka_haczi_gonder::BankaIstegi>,
     /// Alacaklı olduğu dosyaya haciz talebi (`"alacak_haczi": {bag, dosyalar, onizleme}`; dosya penceresi).
     pub alacak: Option<crate::alacak_haczi_gonder::AlacakIstegi>,
+    /// Sorguda bulunan varlığa haciz talebi (`"varlik_haczi": {kalem, bag, secim, onizleme}`; dosya penceresi).
+    pub varlik: Option<crate::varlik_haczi_gonder::VarlikIstegi>,
     /// Talep / ödeme işleri (`talep_turleri`, `talep`, `odeme_listesi`, `odeme`; dosya penceresi).
     pub pencere: crate::talep_gonder::PencereIsi,
     /// İşe bağlı belge / talebin tensibi (`"belge": {evrak_no?, talep_no?, kalem?, tensip?}`; İş Listesi, dosya penceresi).
@@ -3228,12 +3235,13 @@ pub fn dosya_istegi(govde: &Value) -> Result<DosyaIstegi, String> {
     let safahat = uyap_id.is_none() && govde.get("safahat").and_then(Value::as_bool).unwrap_or(false);
     let maas = crate::maas_haczi_gonder::istek_coz(govde.get("maas_haczi").unwrap_or(&Value::Null))?;
     let banka = if uyap_id.is_none() { crate::banka_haczi_gonder::istek_coz(govde.get("banka_haczi").unwrap_or(&Value::Null))? } else { None };
+    let varlik = if uyap_id.is_none() { crate::varlik_haczi_gonder::istek_coz(govde.get("varlik_haczi").unwrap_or(&Value::Null))? } else { None };
     let alacak = if uyap_id.is_none() { crate::alacak_haczi_gonder::istek_coz(govde.get("alacak_haczi").unwrap_or(&Value::Null))? } else { None };
     let pencere = if uyap_id.is_none() { crate::talep_gonder::istek_coz(govde)? } else { Default::default() };
     if maas.is_some() && uyap_id.is_some() {
         return Err("Maaş haczi talebi dosya içinden başlatılamaz.".into());
     }
-    Ok(DosyaIstegi { dosya, taraf, tebligat, evraklar, ptt: b("ptt"), kesinlesme, uyap_id, kunye, sorgu, haciz, mali, safahat, banka_cevabi, konu, maas, banka, alacak, pencere, belge })
+    Ok(DosyaIstegi { dosya, taraf, tebligat, evraklar, ptt: b("ptt"), kesinlesme, uyap_id, kunye, sorgu, haciz, mali, safahat, banka_cevabi, konu, maas, banka, alacak, varlik, pencere, belge })
 }
 
 /// Dosya içinden gelen istekte veritabanındaki icra dosyası: önce birim + dosya numarası (+ tür kodu), bulunamazsa
@@ -3291,6 +3299,7 @@ pub fn dosya_baslat(i: DosyaIstegi) -> Arc<Tarama> {
         g.dosya_maas = i.maas;
         g.dosya_banka = i.banka;
         g.dosya_alacak = i.alacak;
+        g.dosya_varlik = i.varlik;
         g.dosya_pencere = i.pencere;
         g.dosya_belge = i.belge;
         g.kapsam.banka_cevabi = i.banka_cevabi;
@@ -3956,7 +3965,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
         let r = rt.block_on(akis(&t, &u));
         (t, u, r)
     };
-    let (t, u, r) = tek(DosyaIstegi { dosya: a, taraf: true, tebligat: true, evraklar: vec![5], ptt: true, kesinlesme: false, uyap_id: None, kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, pencere: Default::default(), belge: None }, ptt_durumu("TESLİM EDİLDİ", "20261110"));
+    let (t, u, r) = tek(DosyaIstegi { dosya: a, taraf: true, tebligat: true, evraklar: vec![5], ptt: true, kesinlesme: false, uyap_id: None, kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, varlik: None, pencere: Default::default(), belge: None }, ptt_durumu("TESLİM EDİLDİ", "20261110"));
     r.unwrap();
     assert_eq!((u.say(BORCLU_LISTESI), u.say(TARAF_BILGILERI), u.say("PTT")), (1, 1, 1), "{:?}", u.cagrilar.lock().unwrap());
     assert_eq!(u.say(DOSYA_AYRINTI), 1, "tek dosyada takip türü her seferinde yeniden okunur");
@@ -3975,7 +3984,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     // 11b) Dosya içinden "Dosyaya tebligat ekle": UYAP kimliği bilinir; arama, künye ve takip türü atlanır
     let uid: String = c.query_one("SELECT dosya_id FROM dosya WHERE id = $1", &[&a]).unwrap().get(0);
     c.execute("UPDATE tebligat_barkod SET ptt_durumu = '' WHERE dosya_id = $1 AND birim_evrak_no = 5", &[&a]).unwrap();
-    let (t, u, r) = tek(DosyaIstegi { dosya: a, taraf: false, tebligat: true, evraklar: vec![5], ptt: true, kesinlesme: false, uyap_id: Some(uid), kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, pencere: Default::default(), belge: None },
+    let (t, u, r) = tek(DosyaIstegi { dosya: a, taraf: false, tebligat: true, evraklar: vec![5], ptt: true, kesinlesme: false, uyap_id: Some(uid), kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, varlik: None, pencere: Default::default(), belge: None },
                         ptt_durumu("TESLİM EDİLDİ", "20261110"));
     r.unwrap();
     assert_eq!((u.say(ARAMA), u.say(DOSYA_AYRINTI), u.say(BORCLU_LISTESI), u.say("PTT")), (0, 0, 0, 1), "{:?}", u.cagrilar.lock().unwrap());
@@ -4040,7 +4049,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     // 12) Borçlu listesi boş dönen dosya (G, kapalı listede): borçlu taraf bilgilerinden yazılır
     let (gd, _) = dosya_kunyesi_kaydet(c, &kunye("2026/30", 0, "eski-g"), Some(YargiTuru::Icra.kod())).unwrap();
     kayit::dosya_taraf_kaydet(c, gd, &[json!({"adi": "Z BANKASI A.Ş.", "rol": "Alacaklı", "kisiKurum": "Kurum"})], &sessiz).unwrap();
-    let (t, u, r) = tek(DosyaIstegi { dosya: gd, taraf: true, tebligat: false, evraklar: vec![], ptt: true, kesinlesme: false, uyap_id: None, kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, pencere: Default::default(), belge: None }, Box::new(|_: &str| Err("yok".into())));
+    let (t, u, r) = tek(DosyaIstegi { dosya: gd, taraf: true, tebligat: false, evraklar: vec![], ptt: true, kesinlesme: false, uyap_id: None, kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, varlik: None, pencere: Default::default(), belge: None }, Box::new(|_: &str| Err("yok".into())));
     r.unwrap();
     assert!(u.cagrilar.lock().unwrap().iter().any(|(uc, g)| uc == ARAMA && g["dosyaDurumKod"] == 1), "açıkta bulunamayınca kapalıda aranır");
     let g = t.inner.lock().unwrap();
@@ -4308,7 +4317,7 @@ mod tests {
     fn dosya_istegi_govdesi() {
         assert_eq!(
             dosya_istegi(&json!({"dosya": 42})),
-            Ok(DosyaIstegi { dosya: 42, taraf: true, tebligat: true, evraklar: vec![], ptt: true, kesinlesme: false, uyap_id: None, kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, pencere: Default::default(), belge: None })
+            Ok(DosyaIstegi { dosya: 42, taraf: true, tebligat: true, evraklar: vec![], ptt: true, kesinlesme: false, uyap_id: None, kunye: None, sorgu: None, haciz: false, mali: false, safahat: false, banka_cevabi: false, konu: false, maas: None, banka: None, alacak: None, varlik: None, pencere: Default::default(), belge: None })
         );
         let i = dosya_istegi(&json!({"dosya": 42, "taraf": false, "tebligat": false, "evraklar": [5, 7], "ptt": false})).unwrap();
         assert_eq!((i.taraf, i.tebligat, i.evraklar, i.ptt), (false, true, vec![5, 7], false), "seçim varsa tebligat istenmiş sayılır");
