@@ -1,0 +1,4 @@
+pdfjs-dist 6.5.438 (npm, Mozilla, Apache-2.0)
+sha512-vg8Pw1x+AFKy4AMDvhuWl5cOYV8d698UoEANoFFhc79hqXDnZQqnOXoxw3HG907WHOg1JYOvLhP756boddFxpA==
+legacy/build/pdf.min.mjs -> pdf.min.js, legacy/build/pdf.worker.min.mjs -> pdf.worker.min.js, wasm/* -> wasm/
+Adlar .js: yazi_sunucu yalniz bilinen uzantilari sunar. Telefonda belge penceresi (icra.js bpPdfCiz).

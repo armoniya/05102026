@@ -3351,6 +3351,246 @@ pub fn dosya_baslat(i: DosyaIstegi) -> Arc<Tarama> {
     t
 }
 
+/// Tek dosya işini istek gövdesinden başlatır ("Büroya ekle" kartı da): HTTP ucu ve ekleme kuyruğu ortak.
+async fn dosya_isi_govdeden(mut govde: Value) -> Result<Arc<Tarama>, (u16, String)> {
+    // "Büroya ekle" (UYAP dosya kartı, 05.12.2026): dosya büro veritabanında yoksa künyesi kartın kendi verisinden
+    // yazılır (UYAP'a istek atılmaz); seçilen parçalar sonra her tek dosya işi gibi çekilir.
+    if govde.get("ekle").and_then(Value::as_bool) == Some(true) {
+        let kart = karttan_kunye(govde.get("kart").unwrap_or(&Value::Null)).map_err(|e| (400, e))?;
+        let (id, _) = vt(move |c| veri::dosya_kunyesi_kaydet(c, &kart, Some(YargiTuru::Icra.kod()))).await.map_err(|e| (500, e))?;
+        govde["dosya"] = json!(id);
+    }
+    let mut i = dosya_istegi(&govde).map_err(|e| (400, e))?;
+    if let Some(uid) = i.uyap_id.clone() {
+        i.dosya = uyap_kimliginden_dosya(uid, i.kunye.clone()).await.map_err(|e| (404, e))?;
+    }
+    Ok(dosya_baslat(i))
+}
+
+// ── Büroya ekleme kuyruğu (06.12.2026, kullanıcı: "işlemin server tarafındaki bilgisayara bilgi indirme olmasına
+// rağmen telefonumu ve ekranı açık tutmam gerekiyor") ──
+// "Dosya ara ve ekle"de seçilen dosyalar sunucuda sırayla eklenir; sayfa ya da telefon kapansa da sürer. Her dosya bir
+// tek dosya işidir, biri bitmeden öteki başlamaz. UYAP güvenlik doğrulaması 15 dk yanıtsız kalırsa (iş iptal olur)
+// kuyruk duraklar: sonraki dosyalar da doğrulama isteyecektir. "Devam et" kalanlarla sürdürür.
+const KUYRUK_EN_COK: usize = 30_000;
+const KUYRUK_SIRADA: &str = "sirada";
+
+#[derive(Default)]
+struct KuyrukInner {
+    id: String,
+    isler: Vec<Value>,
+    /// Sonuç satırıyla eşleşme: "birimId|dosyaNo".
+    anahtar: Vec<String>,
+    durum: Vec<&'static str>,
+    mesaj: Vec<String>,
+    dosya: Vec<Option<i64>>,
+    is_: Option<Arc<Tarama>>,
+    dur: bool,
+    calisiyor: bool,
+    duraklama: String,
+    baslangic: f64,
+    bitis: Option<f64>,
+}
+
+type Kuyruk = Arc<StdMutex<KuyrukInner>>;
+static KUYRUK: Lazy<StdMutex<Option<Kuyruk>>> = Lazy::new(|| StdMutex::new(None));
+
+fn kuyruk_sozluk(k: &KuyrukInner, tam: bool) -> Value {
+    let say = |d: &str| k.durum.iter().filter(|x| **x == d).count();
+    let (is_id, captcha) = match &k.is_ {
+        Some(t) => {
+            let g = t.ind.inner.lock().unwrap();
+            (json!(g.id.clone()), g.captcha.clone())
+        }
+        None => (Value::Null, None),
+    };
+    let suren = k.durum.iter().position(|d| *d == "calisiyor");
+    let oge = |i: usize| json!({"anahtar": k.anahtar[i], "durum": k.durum[i], "mesaj": k.mesaj[i], "dosya": k.dosya[i]});
+    let mut v = json!({
+        "id": k.id, "calisiyor": k.calisiyor, "dur": k.dur, "duraklama": k.duraklama,
+        "toplam": k.durum.len(), "eklendi": say("eklendi"), "hata": say("hata"), "sirada": say(KUYRUK_SIRADA),
+        "suren": suren.map(|i| oge(i)), "is_id": is_id, "captcha": captcha, "baslangic": k.baslangic, "bitis": k.bitis,
+    });
+    if tam {
+        v["ogeler"] = Value::Array((0..k.durum.len()).map(oge).collect());
+    }
+    v
+}
+
+async fn kuyruk_calis(k: Kuyruk) {
+    loop {
+        let (i, govde) = {
+            let mut g = k.lock().unwrap();
+            let sira = if g.dur { None } else { g.durum.iter().position(|d| *d == KUYRUK_SIRADA) };
+            match sira {
+                Some(i) => {
+                    g.durum[i] = "calisiyor";
+                    g.mesaj[i] = "Başlıyor…".into();
+                    (i, g.isler[i].clone())
+                }
+                None => {
+                    g.calisiyor = false;
+                    g.is_ = None;
+                    g.bitis = Some(now_secs());
+                    return;
+                }
+            }
+        };
+        match dosya_isi_govdeden(govde).await {
+            Err((_, e)) => {
+                let mut g = k.lock().unwrap();
+                g.durum[i] = "hata";
+                g.mesaj[i] = e;
+            }
+            Ok(t) => {
+                {
+                    let mut g = k.lock().unwrap();
+                    g.dosya[i] = t.inner.lock().unwrap().dosya;
+                    g.is_ = Some(t.clone());
+                }
+                while !t.bitti_mi() {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let m = t.ind.inner.lock().unwrap().mesaj.clone();
+                    let mut g = k.lock().unwrap();
+                    g.mesaj[i] = m;
+                    // Doğrulama beklerken "Durdur": beklemeyi bırak (dosya sıraya döner).
+                    if g.dur && t.durum() == CAPTCHA {
+                        t.ind.iptal_et();
+                    }
+                }
+                let (durum, mesaj) = (t.durum(), t.ind.inner.lock().unwrap().mesaj.clone());
+                let mut g = k.lock().unwrap();
+                g.is_ = None;
+                if durum == BITTI {
+                    g.durum[i] = "eklendi";
+                    g.mesaj[i] = mesaj;
+                } else if durum == IPTAL {
+                    g.durum[i] = KUYRUK_SIRADA;
+                    g.mesaj[i] = String::new();
+                    if !g.dur {
+                        g.dur = true;
+                        g.duraklama = "UYAP güvenlik doğrulaması 15 dakika yanıtsız kaldı; ekleme durakladı. Kalanlar için \"Devam et\"e basın.".into();
+                    }
+                } else {
+                    g.durum[i] = "hata";
+                    g.mesaj[i] = mesaj;
+                }
+            }
+        }
+    }
+}
+
+/// `GET …/kuyruk[?tam=1]`, `POST …/kuyruk {secenek, kartlar}`, `POST …/kuyruk/ekle {id, secenek, kartlar}`,
+/// `POST …/kuyruk/durdur`, `POST …/kuyruk/devam`.
+fn kuyruk_http(method: &str, eylem: &str, qp: &HashMap<String, String>, govde: &Value) -> (u16, HashMap<String, String>, Vec<u8>) {
+    let mevcut = KUYRUK.lock().unwrap().clone();
+    match (eylem, method) {
+        ("", "GET") => {
+            let tam = qp.get("tam").map(String::as_str) == Some("1");
+            json_resp(200, json!({"kuyruk": mevcut.map(|k| kuyruk_sozluk(&k.lock().unwrap(), tam))}))
+        }
+        ("", "POST") => {
+            if mevcut.as_ref().is_some_and(|k| k.lock().unwrap().calisiyor) {
+                return json_resp(409, json!({"error": "Süren bir büroya ekleme var; bitince ya da durdurunca yeniden deneyin."}));
+            }
+            let mut k = KuyrukInner { id: uuid_benzeri(), calisiyor: true, baslangic: now_secs(), ..Default::default() };
+            if let Err(e) = kuyruga_ekle(&mut k, govde) {
+                return json_resp(400, json!({"error": e}));
+            }
+            let k: Kuyruk = Arc::new(StdMutex::new(k));
+            *KUYRUK.lock().unwrap() = Some(k.clone());
+            let v = kuyruk_sozluk(&k.lock().unwrap(), false);
+            tokio::spawn(kuyruk_calis(k));
+            json_resp(201, json!({"kuyruk": v}))
+        }
+        // Uzun liste parça parça gelir (telefon bağlantısında büyük istek takılmasın): süren kuyruğa eklenir.
+        ("ekle", "POST") => {
+            let Some(k) = mevcut.filter(|k| k.lock().unwrap().id == teb::metin(govde, "id")) else {
+                return json_resp(404, json!({"error": "Eklenecek büroya ekleme bulunamadı."}));
+            };
+            let yeniden = {
+                let mut g = k.lock().unwrap();
+                if let Err(e) = kuyruga_ekle(&mut g, govde) {
+                    return json_resp(400, json!({"error": e}));
+                }
+                let y = !g.calisiyor && !g.dur;
+                if y {
+                    g.calisiyor = true;
+                    g.bitis = None;
+                }
+                y
+            };
+            let v = kuyruk_sozluk(&k.lock().unwrap(), false);
+            if yeniden {
+                tokio::spawn(kuyruk_calis(k));
+            }
+            json_resp(200, json!({"kuyruk": v}))
+        }
+        ("durdur", "POST") => {
+            let Some(k) = mevcut else { return json_resp(404, json!({"error": "Süren büroya ekleme yok."})) };
+            let mut g = k.lock().unwrap();
+            g.dur = true;
+            g.duraklama = "Durduruldu: süren dosya bitince duracak.".into();
+            json_resp(200, json!({"kuyruk": kuyruk_sozluk(&g, false)}))
+        }
+        ("devam", "POST") => {
+            let Some(k) = mevcut else { return json_resp(404, json!({"error": "Sürdürülecek büroya ekleme yok."})) };
+            {
+                let mut g = k.lock().unwrap();
+                if g.calisiyor {
+                    g.dur = false;
+                    g.duraklama.clear();
+                    return json_resp(200, json!({"kuyruk": kuyruk_sozluk(&g, false)}));
+                }
+                if !g.durum.contains(&KUYRUK_SIRADA) {
+                    return json_resp(400, json!({"error": "Sırada bekleyen dosya kalmadı."}));
+                }
+                g.dur = false;
+                g.duraklama.clear();
+                g.calisiyor = true;
+                g.bitis = None;
+            }
+            let v = kuyruk_sozluk(&k.lock().unwrap(), false);
+            tokio::spawn(kuyruk_calis(k));
+            json_resp(200, json!({"kuyruk": v}))
+        }
+        _ => json_resp(405, json!({"error": "Yöntem/eylem desteklenmiyor."})),
+    }
+}
+
+/// `{secenek: {taraf, tebligat, …}, kartlar: [UYAP dosya kartı]}` → kuyruğa her kart için tek dosya "Büroya ekle"
+/// gövdesi. Geçersiz kart "hata" olarak yazılır (öbürleri sürer).
+const KUYRUK_PARCA_EN_COK: usize = 2000;
+fn kuyruga_ekle(k: &mut KuyrukInner, govde: &Value) -> Result<(), String> {
+    let kartlar = govde.get("kartlar").and_then(Value::as_array).filter(|a| !a.is_empty() && a.len() <= KUYRUK_PARCA_EN_COK)
+        .ok_or(format!("Eklenecek dosya listesi geçersiz (bir istekte 1–{KUYRUK_PARCA_EN_COK} dosya)."))?;
+    if k.durum.len() + kartlar.len() > KUYRUK_EN_COK {
+        return Err(format!("Bir seferde en çok {KUYRUK_EN_COK} dosya eklenebilir."));
+    }
+    let secenek = govde.get("secenek").filter(|v| v.is_object()).ok_or("Ekleme seçenekleri gelmedi.")?;
+    for kart in kartlar {
+        let mut is_ = secenek.clone();
+        is_["ekle"] = json!(true);
+        is_["kart"] = kart.clone();
+        let (anahtar, hata) = match karttan_kunye(kart) {
+            Ok(kn) => (format!("{}|{}", teb::metin(&kn, "birimId"), teb::metin(&kn, "dosyaNo")), None),
+            Err(e) => (String::new(), Some(e)),
+        };
+        k.isler.push(is_);
+        k.anahtar.push(anahtar);
+        k.durum.push(if hata.is_some() { "hata" } else { KUYRUK_SIRADA });
+        k.mesaj.push(hata.unwrap_or_default());
+        k.dosya.push(None);
+    }
+    Ok(())
+}
+
+/// Kuyruk kimliği: zaman + sayaç (tahmin edilmesi bir şey açmaz; yalnız sayfanın yeni kuyruğu ayırt etmesi için).
+fn uuid_benzeri() -> String {
+    static SAYAC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("k{}-{}", (now_secs() * 1000.0) as u64, SAYAC.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Başlatma gövdesi → (tür, kapsam, PTT de sorulsun mu). Tarihler GG.AA.YYYY ya da YYYY-AA-GG.
 pub fn baslatma_istegi(govde: &Value) -> Result<(Mod, Kapsam, bool), String> {
     let mod_ = Mod::coz(&teb::metin(govde, "mod")).ok_or("Güncelleme türü geçersiz.")?;
@@ -3480,7 +3720,7 @@ pub fn karttan_kunye(kart: &Value) -> Result<Value, String> {
     }))
 }
 
-pub async fn handle_http(method: &str, path: &str, _qp: &HashMap<String, String>, body: &[u8]) -> (u16, HashMap<String, String>, Vec<u8>) {
+pub async fn handle_http(method: &str, path: &str, qp: &HashMap<String, String>, body: &[u8]) -> (u16, HashMap<String, String>, Vec<u8>) {
     let rest = path.trim_start_matches('/').strip_prefix(ON_EK.trim_start_matches('/')).unwrap_or("").trim_matches('/');
     let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let mut govde = Value::Null;
@@ -3501,35 +3741,17 @@ pub async fn handle_http(method: &str, path: &str, _qp: &HashMap<String, String>
             _ => json_resp(405, json!({"error": "Yöntem desteklenmiyor."})),
         };
     }
+    if parts[0] == "kuyruk" {
+        return kuyruk_http(method, parts.get(1).copied().unwrap_or(""), qp, &govde);
+    }
     // Tek dosya: POST …/dosya {dosya, …} başlatır; …/dosya/<id>[/iptal|/captcha] toplu taramayla aynı.
     let (harita, parts): (&Lazy<StdMutex<HashMap<String, Arc<Tarama>>>>, &[&str]) =
         if parts[0] == "dosya" { (&DOSYA_ISLERI, &parts[1..]) } else { (&KAYITLAR, &parts[..]) };
     if parts.is_empty() {
-        // "Büroya ekle" (UYAP dosya kartı, 05.12.2026): dosya büro veritabanında yoksa künyesi kartın kendi verisinden
-        // yazılır (UYAP'a istek atılmaz); seçilen parçalar sonra her tek dosya işi gibi çekilir.
-        let mut govde = govde;
-        if method == "POST" && govde.get("ekle").and_then(Value::as_bool) == Some(true) {
-            let kart = match karttan_kunye(govde.get("kart").unwrap_or(&Value::Null)) {
-                Ok(k) => k,
-                Err(e) => return json_resp(400, json!({"error": e})),
-            };
-            match vt(move |c| veri::dosya_kunyesi_kaydet(c, &kart, Some(YargiTuru::Icra.kod()))).await {
-                Ok((id, _)) => govde["dosya"] = json!(id),
-                Err(e) => return json_resp(500, json!({"error": e})),
-            }
-        }
         return match method {
-            "POST" => match dosya_istegi(&govde) {
-                Ok(mut i) => {
-                    if let Some(uid) = i.uyap_id.clone() {
-                        match uyap_kimliginden_dosya(uid, i.kunye.clone()).await {
-                            Ok(d) => i.dosya = d,
-                            Err(e) => return json_resp(404, json!({"error": e})),
-                        }
-                    }
-                    json_resp(201, json!({"tarama": dosya_baslat(i).sozluk()}))
-                }
-                Err(e) => json_resp(400, json!({"error": e})),
+            "POST" => match dosya_isi_govdeden(govde).await {
+                Ok(t) => json_resp(201, json!({"tarama": t.sozluk()})),
+                Err((kod, e)) => json_resp(kod, json!({"error": e})),
             },
             _ => json_resp(405, json!({"error": "Yöntem desteklenmiyor."})),
         };
@@ -4329,6 +4551,20 @@ mod tests {
         assert!(!sayim_satiri("İcra", 4, None, true).1);
         assert!(!fren_asildi(50, 0) && fren_asildi(51, 0));
         assert!(!fren_asildi(300, 6000) && fren_asildi(6001, 6000));
+    }
+
+    #[test]
+    fn kuyruga_ekle_secenek_ve_kart() {
+        let mut k = KuyrukInner::default();
+        let kart = json!({"birimId": "1031616", "birimAdi": "İzmir 24. İcra Dairesi", "dosyaNo": "2025/8792", "dosyaId": "x", "dosyaTurKod": 35});
+        let g = json!({"secenek": {"taraf": true, "tebligat": false}, "kartlar": [kart, {"birimId": "", "dosyaNo": "1"}]});
+        kuyruga_ekle(&mut k, &g).unwrap();
+        assert_eq!(k.durum, vec![KUYRUK_SIRADA, "hata"]);
+        assert_eq!(k.anahtar[0], "1031616|2025/8792");
+        assert_eq!((k.isler[0]["ekle"].clone(), k.isler[0]["taraf"].clone(), k.isler[0]["kart"]["dosyaNo"].clone()), (json!(true), json!(true), json!("2025/8792")));
+        assert!(dosya_istegi(&json!({"dosya": 5, "taraf": true, "tebligat": false})).is_ok());
+        assert!(kuyruga_ekle(&mut k, &json!({"kartlar": [], "secenek": {}})).is_err());
+        assert!(kuyruga_ekle(&mut k, &json!({"kartlar": [{"birimId": "1"}]})).is_err(), "seçeneksiz olmaz");
     }
 
     #[test]
