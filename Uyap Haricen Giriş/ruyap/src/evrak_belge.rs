@@ -230,11 +230,17 @@ pub fn kaydet_ek<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16, bayt
         .unwrap_or_default();
     let (b, metin) = (bicim(bayt), metin_cikar(bayt));
     let alan = crate::kimlik::ofis_hesabi().unwrap_or_default().chars().take(120).collect::<String>();
+    // İçerik SHA-256 özetiyle bir kez saklanır (şema 0044): aynı belge başka evrak numarasıyla geldiyse yeniden yazılmaz.
+    use sha2::Digest;
+    let ozet: Vec<u8> = sha2::Sha256::digest(bayt).to_vec();
+    let boyut = bayt.len() as i32;
+    c.execute("INSERT INTO belge_icerik (ozet, veri, boyut) VALUES ($1, $2, $3) ON CONFLICT (ozet) DO NOTHING", &[&ozet, &bayt, &boyut])
+        .map_err(hata)?;
     c.execute(
-        "INSERT INTO evrak_belge (dosya_id, birim_evrak_no, ek_sira, tur, bicim, veri, metin, alan) VALUES ($1, $2, $8, $3, $4, $5, $6, $7)
-         ON CONFLICT (dosya_id, birim_evrak_no, ek_sira) DO UPDATE SET tur = EXCLUDED.tur, bicim = EXCLUDED.bicim, veri = EXCLUDED.veri,
+        "INSERT INTO evrak_belge (dosya_id, birim_evrak_no, ek_sira, tur, bicim, ozet, metin, alan) VALUES ($1, $2, $8, $3, $4, $5, $6, $7)
+         ON CONFLICT (dosya_id, birim_evrak_no, ek_sira) DO UPDATE SET tur = EXCLUDED.tur, bicim = EXCLUDED.bicim, ozet = EXCLUDED.ozet,
              metin = EXCLUDED.metin, alan = EXCLUDED.alan, alim = now()",
-        &[&dosya, &no, &tur, &b, &bayt, &metin, &alan, &ek],
+        &[&dosya, &no, &tur, &b, &ozet, &metin, &alan, &ek],
     )
     .map_err(hata)?;
     Ok(())
@@ -247,7 +253,8 @@ pub fn veri_oku<C: GenericClient>(c: &mut C, dosya: i64, no: i32) -> Result<Opti
 
 /// Kayıtlı belgenin ya da ekinin aslı; kayıtlı değilse `None`.
 pub fn veri_oku_ek<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16) -> Result<Option<Vec<u8>>, String> {
-    Ok(c.query_opt("SELECT veri FROM evrak_belge WHERE dosya_id = $1 AND birim_evrak_no = $2 AND ek_sira = $3", &[&dosya, &no, &ek])
+    Ok(c.query_opt("SELECT b.veri FROM evrak_belge e JOIN belge_icerik b ON b.ozet = e.ozet
+                     WHERE e.dosya_id = $1 AND e.birim_evrak_no = $2 AND e.ek_sira = $3", &[&dosya, &no, &ek])
         .map_err(hata)?
         .map(|s| s.get(0)))
 }
@@ -289,7 +296,7 @@ pub fn oku_ek<C: GenericClient>(c: &mut C, dosya: i64, no: i32, ek: i16) -> Resu
         }) };
     let s = c
         .query_opt(
-            "SELECT tur, bicim, metin, to_char(alim, 'DD.MM.YYYY HH24:MI'), octet_length(veri), alan FROM evrak_belge
+            "SELECT tur, bicim, metin, to_char(alim, 'DD.MM.YYYY HH24:MI'), (SELECT b.boyut FROM belge_icerik b WHERE b.ozet = evrak_belge.ozet), alan FROM evrak_belge
               WHERE dosya_id = $1 AND birim_evrak_no = $2 AND ek_sira = $3",
             &[&dosya, &no, &ek],
         )
