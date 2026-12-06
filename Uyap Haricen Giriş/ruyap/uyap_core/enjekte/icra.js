@@ -113,19 +113,39 @@
     function bildir(m, tur) { if (window.__uyapBildirim) window.__uyapBildirim(m, tur); }
     const dar = function() { return !!(window.__cuDar && window.__cuDar()); };
 
+    // Uzak cihazda istekler tünelden gider (webapp/sw.js). Tünel kopunca ya da ofis geç yanıt verince yanıt JSON değil,
+    // "Tünel hatası: …" metnidir (06.12.2026: telefonda tebligat taranırken "beklenmeyen yanıt (502). Program güncel
+    // olmayabilir" görüldü; program güncelmiş). Okuma (GET) isteği bir kez yeniden denenir; yazma isteği yinelenmez.
+    async function cuFetch(url, opt) {
+        const r = await fetch(url, opt);
+        if ((r.status === 502 || r.status === 503) && !(opt && opt.method && opt.method !== 'GET')) {
+            const t = await r.clone().text().catch(function() { return ''; });
+            if (/^Tünel/.test(t)) {
+                await new Promise(function(c) { setTimeout(c, 2000); });
+                return fetch(url, opt);
+            }
+        }
+        return r;
+    }
+    async function cuJson(r) {
+        const t = await r.text().catch(function() { return ''; });
+        try { const j = JSON.parse(t); if (j) return j; } catch (x) {}
+        if (/^Tünel/.test(t) || r.status === 502 || r.status === 503)
+            throw new Error('Ofis bilgisayarıyla bağlantı kurulamadı ya da yanıt gecikti (' + r.status + (t ? ': ' + t.slice(0, 120) : '') + '). Ofisteki program çalışıyorsa "Yeniden dene"ye basın.');
+        throw new Error('Ofis bilgisayarından beklenmeyen yanıt (' + r.status + '). Program güncel olmayabilir.');
+    }
+
     async function istek(uc, govde) {
         let r;
         try {
-            r = await fetch(UC + uc, govde === undefined
+            r = await cuFetch(UC + uc, govde === undefined
                 ? { cache: 'no-store', credentials: 'same-origin' }
                 : { method: 'POST', cache: 'no-store', credentials: 'same-origin',
                     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(govde) });
         } catch (x) {
             throw new Error('Ofis bilgisayarına ulaşılamadı.');
         }
-        let j = null;
-        try { j = await r.json(); } catch (x) {}
-        if (!j) throw new Error('Ofis bilgisayarından beklenmeyen yanıt (' + r.status + '). Program güncel olmayabilir.');
+        const j = await cuJson(r);
         if (!j.ok) {
             if (j.kod === 'E-402') throw new Error('Büro veritabanı hazır değil (E-402). Ofis bilgisayarında program açık ve paylaşım başlamış olmalı.');
             throw new Error(j.error || 'İşlem yapılamadı.');
@@ -2387,14 +2407,12 @@
     async function gtIstek(yol, govde) {
         let r;
         try {
-            r = await fetch(GT_UC + yol, govde === undefined
+            r = await cuFetch(GT_UC + yol, govde === undefined
                 ? { cache: 'no-store', credentials: 'same-origin' }
                 : { method: 'POST', cache: 'no-store', credentials: 'same-origin',
                     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(govde) });
         } catch (x) { throw new Error('Ofis bilgisayarına ulaşılamadı.'); }
-        let j = null;
-        try { j = await r.json(); } catch (x) {}
-        if (!j) throw new Error('Ofis bilgisayarından beklenmeyen yanıt (' + r.status + '). Program güncel olmayabilir.');
+        const j = await cuJson(r);
         if (j.error || j.ok === false) throw new Error(j.error || 'İşlem yapılamadı.');
         return j.tarama || null;
     }
@@ -7069,12 +7087,10 @@
     async function kuyrukIstek(yol, govde) {
         let r;
         try {
-            r = await fetch(GT_UC + '/kuyruk' + yol, govde === undefined ? { cache: 'no-store', credentials: 'same-origin' }
+            r = await cuFetch(GT_UC + '/kuyruk' + yol, govde === undefined ? { cache: 'no-store', credentials: 'same-origin' }
                 : { method: 'POST', cache: 'no-store', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(govde) });
         } catch (x) { throw new Error('Ofis bilgisayarına ulaşılamadı.'); }
-        let j = null;
-        try { j = await r.json(); } catch (x) {}
-        if (!j) throw new Error('Ofis bilgisayarından beklenmeyen yanıt (' + r.status + '). Program güncel olmayabilir.');
+        const j = await cuJson(r);
         if (j.error) throw new Error(j.error);
         return j.kuyruk || null;
     }
