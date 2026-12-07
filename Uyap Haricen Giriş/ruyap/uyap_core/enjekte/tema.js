@@ -102,7 +102,8 @@
         uyapModu(t === 'koyu');
         // UYAP modu bir sonraki çizimde değişir; tema hemen ve kısa süre sonra yeniden uygulanır.
         uygula();
-        setTimeout(uygula, 150);
+        udeUyumla();
+        setTimeout(function() { uygula(); udeUyumla(); }, 150);
         menuKapat();
     }
 
@@ -455,8 +456,32 @@
         });
     }
 
+    // ── Belge görüntüleyicisi (UYAP'ın UDF / PDF görüntüleyicisi, [data-ude-mode]; 07.12.2026, kullanıcı bulgusu: "belge
+    // siyah, yazılar beyaz çıkıyor … hangi temayı seçersem seçeyim karanlık modda"). Görüntüleyicinin kendi teması
+    // seçilmemişken Windows'un koyu moduna uyuyor ve kâğıdı tersine çeviriyor (dark / dim: invert). Temamız Koyu
+    // değilken görüntüleyici açık moda alınır (bilinmeyen değer → görüntüleyicinin açık varsayılanları); Koyu
+    // temaya geçilince görüntüleyicinin kendi değeri geri verilir. Sepya vb. öteki seçimlere dokunulmaz.
+    const UDE_KOYU = '[data-ude-mode="dark"],[data-ude-mode="dim"]';
+    function udeUyumla() {
+        if (secim() === 'koyu') {
+            document.querySelectorAll('[data-cu-ude-asil]').forEach(function(e) {
+                e.setAttribute('data-ude-mode', e.getAttribute('data-cu-ude-asil'));
+                e.removeAttribute('data-cu-ude-asil');
+            });
+            return;
+        }
+        document.querySelectorAll(UDE_KOYU).forEach(function(e) {
+            e.setAttribute('data-cu-ude-asil', e.getAttribute('data-ude-mode'));
+            e.setAttribute('data-ude-mode', 'light');
+        });
+    }
+    // Görüntüleyici modunu sonradan değiştirirse (öznitelik değişikliği childList izleyicisine düşmez).
+    new MutationObserver(function() { udeUyumla(); })
+        .observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['data-ude-mode'] });
+
     function tur() {
         uygula();
+        udeUyumla();
         logoKur();
         temaDugmemiziKur();
         avatarKur();
