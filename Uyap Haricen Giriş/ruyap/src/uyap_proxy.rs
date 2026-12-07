@@ -8300,6 +8300,11 @@ async fn proxy_handler(
         .unwrap_or("")
         .to_string();
     _ekleri_ogren(&full_path, status, &resp_bytes);
+    // Portaldan gönderilen talep Taleplerim'e düşer (07.12.2026; UYAP'a ek istek atılmaz, bkz. portal_talep).
+    {
+        let istek_turu = req_headers_axum.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+        crate::portal_talep::yakala(&full_path, method.as_str(), status, istek_turu, &body, &resp_bytes, hesap.clone());
+    }
     // KEP kabuğu: cevabı taşıyan ek ayrıca istenir (kullanıcının eke elle tıklamasıyla aynı tek istek).
     let ek = match _kabuk_eki_sorgusu(&full_path, &query, status, &orig_ctype, &resp_bytes) {
         Some(sorgu) => _forward_with_relogin(&gw, &req_method, &format!("{}/{}?{}", UYAP_BASE, full_path, sorgu), &fwd_headers, &body)

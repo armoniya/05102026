@@ -3287,7 +3287,7 @@ pub fn dosya_istegi(govde: &Value) -> Result<DosyaIstegi, String> {
 
 /// Dosya içinden gelen istekte veritabanındaki icra dosyası: önce birim + dosya numarası (+ tür kodu), bulunamazsa
 /// kayıtlı UYAP dosya kimliği.
-async fn uyap_kimliginden_dosya(uyap_id: String, kunye: Option<(String, String, i32)>) -> Result<i64, String> {
+pub(crate) async fn uyap_kimliginden_dosya(uyap_id: String, kunye: Option<(String, String, i32)>) -> Result<i64, String> {
     vt(move |c| {
         let hata = |e: postgres::Error| format!("veritabanı: {e}");
         if let Some((birim, no, tur)) = &kunye {

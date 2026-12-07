@@ -43,6 +43,14 @@ const ICRA_DOSYASI_SAYFA: usize = 100;
 const ICRA_DOSYASI_EN_COK_SAYFA: i64 = 20;
 pub const FIRMA: &str = "borclu_bilgileri_goruntule_firma.ajx";
 pub const POSTA_CEKI: &str = "borclu_bilgileri_goruntule_posta_ceki.ajx";
+/// Takibin kesinleşmesini gerektirmeyen sorgular (kullanıcı 07.12.2026: "mernis … için kesinleşme gerekmiyor"). Kimlik
+/// kesinleşen borçlu listesinde yoksa dosyanın borçlu listesinden alınır (Kesinleştirme sekmesinin MERNİS akışı gibi).
+pub const KESINLESME_GEREKMEZ: &[&str] = &["mernis"];
+
+fn kesinlesme_gerekir(tur: &str) -> bool {
+    !KESINLESME_GEREKMEZ.contains(&tur)
+}
+
 /// UYAP'ın "takip kesinleştirilmediği için sorgulama yapamazsınız" kodu.
 pub const KESINLESMEMIS_KODU: &str = "PRTL_AVKT_10104";
 /// Haciz talebi ayarları (`buro_ayar`).
@@ -1187,10 +1195,45 @@ pub(crate) async fn sorgu_adimi<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id:
         rapor("Kesinleşme ve UYAP kimliği kayıtlı: kesinleşen borçlu listesi yeniden okunmadı (1 istek az).".into());
         kayitli
     };
+    // Kesinleşen borçlu listesinde çıkmayan borçlu (07.12.2026, kullanıcı: "Uyapta kesinleştirilmiş ise kesinleşmiştir"):
+    // liste bazı kesinleşmiş borçluları göstermiyor. Böyle borçlu UYAP'ın borçlu bazındaki denetimiyle sorulur (borçlu
+    // listesi 1 istek + borçlu başına 1 istek; hak düşmez). Kesinleşmişse sorgu yapılır. Kesinleşmemişse yalnız
+    // kesinleşme gerektirmeyen sorgular (MERNİS) yapılır; öteki kalemleri aşağıda "kesinleşmiş görünmüyor" diye atlanır.
+    let eksik: Vec<Aday> = adaylar.iter().filter(|a| !kimlikler.contains_key(&a.borclu.bag)).cloned().collect();
+    let mut serbest: HashMap<i64, i64> = HashMap::new();
+    if !eksik.is_empty() {
+        t.mesaj_yaz(format!("{etiket}: kesinleşen listede görünmeyen borçlunun kesinleşmesi UYAP'ta denetleniyor…"));
+        match crate::icra_kesinlestirme::borclu_listesi(t, u, dosya, uyap_id).await? {
+            Ok(bl) => {
+                for a in &eksik {
+                    match crate::icra_kesinlestirme::kesinlesme_denetle(t, u, dosya, uyap_id, &bl, &a.borclu).await? {
+                        crate::icra_kesinlestirme::Denetim::Kesin(k) => {
+                            rapor(format!("{}: kesinleşen borçlu listesinde yok ama UYAP'ın kesinleşme denetimi kesinleşmiş diyor; sorgulanıyor.", a.borclu.ad));
+                            kimlikler.insert(a.borclu.bag, k);
+                        }
+                        crate::icra_kesinlestirme::Denetim::Degil(k) => {
+                            serbest.insert(a.borclu.bag, k);
+                        }
+                        crate::icra_kesinlestirme::Denetim::Bilinmiyor(n) => rapor(format!("{}: {n}.", a.borclu.ad)),
+                    }
+                }
+            }
+            Err(n) => rapor(format!("{n}; kesinleşme borçlu bazında denetlenemedi.")),
+        }
+    }
     adaylar.retain(|a| {
         let var = kimlikler.contains_key(&a.borclu.bag);
         if !var {
-            rapor(format!("{}: UYAP'ta takibi kesinleşmiş görünmüyor, sorgulanmadı (hak harcanmadı).", a.borclu.ad));
+            let gerekenler: Vec<&str> = isler.iter().filter(|(b, tur)| *b == a.borclu.bag && kesinlesme_gerekir(tur)).map(|(_, tur)| tur.as_str()).collect();
+            if !gerekenler.is_empty() {
+                rapor(format!("{}: UYAP'ta takibi kesinleşmiş görünmüyor, {} sorgulanmadı (hak harcanmadı).", a.borclu.ad, gerekenler.join(", ")));
+            }
+            if serbest.contains_key(&a.borclu.bag) {
+                for tur in gerekenler {
+                    sonuc.atlanan.push((a.borclu.bag, tur.to_string(), "UYAP'ta takibi kesinleşmiş görünmüyor".into()));
+                }
+                return true;
+            }
             sonuc.atlanan.push((a.borclu.bag, String::new(), "UYAP'ta takibi kesinleşmiş görünmüyor".into()));
         }
         var
@@ -1206,7 +1249,17 @@ pub(crate) async fn sorgu_adimi<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id:
             sira += 1;
             // Aktif olmayan ya da takibi kesinleşmemiş borçlunun kalemleri yukarıda raporlandı.
             let Some(a) = adaylar.iter().find(|a| a.borclu.bag == *bag).cloned() else { continue };
-            let Some(&kisi) = kimlikler.get(&a.borclu.bag) else { continue };
+            let kisi = match kimlikler.get(&a.borclu.bag) {
+                Some(k) => Some(*k),
+                None if !kesinlesme_gerekir(tur) => serbest.get(&a.borclu.bag).copied(),
+                None => None,
+            };
+            let Some(kisi) = kisi else {
+                if !toplu {
+                    t.ilerle();
+                }
+                continue;
+            };
             t.ind.iptal_kontrol()?;
             let (bag, tur_s) = (a.borclu.bag, tur.clone());
             if tur == "icra_dosyasi" {
@@ -1341,6 +1394,18 @@ pub(crate) async fn sorgu_adimi<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id:
             // (adım başına en çok bir kez): kesinleşmesi kalkan borçlunun kalan kalemleri atlanır; kimliği değişen
             // borçlunun bu sorgusu yeni kimlikle bir kez yeniden denenir. Hak zinciri bozulmaz: her yol sorgudan sonra
             // kalan hakkı okumuştur.
+            // UYAP "kesinleşmemiş" diye reddettiyse borçlu bazındaki denetimin işareti kalkar (şema 0046).
+            if basarisiz {
+                let _ = vt(move |c| {
+                    c.execute(
+                        "UPDATE dosya_taraf SET uyap_kesinlesme_denetim = NULL WHERE id = $1 AND uyap_kesinlesme_denetim IS TRUE
+                            AND EXISTS (SELECT 1 FROM borclu_sorgu s WHERE s.borclu_id = $1 AND s.durum = 'reddedildi' AND s.sorgulama_zamani > now() - interval '1 minute')",
+                        &[&bag],
+                    )
+                    .map_err(hata)
+                })
+                .await;
+            }
             if basarisiz && !liste_okundu {
                 liste_okundu = true;
                 t.mesaj_yaz(format!("{etiket}: sorgu yapılamadı; takibi kesinleşen borçlular UYAP'tan okunuyor…"));
@@ -1423,10 +1488,17 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     // Sahte UYAP: Ayşe takibi kesinleşmiş (kisiKurumId 111), Mehmet değil; hak her banka sorgusunda 1 düşer.
     let hak = Arc::new(AtomicI64::new(5));
     let h2 = hak.clone();
+    // Borçlu bazındaki kesinleşme denetiminin yanıtı (Mehmet listede yok; denetim önce "değil", sonra "kesinleşmiş").
+    let denetim_kesin = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dk2 = denetim_kesin.clone();
     let yeni_uyap = move || {
         let h = h2.clone();
+        let dk = dk2.clone();
         SahteUyap::yeni(Box::new(move |uc: &str, _g: &Value| {
             let _g = _g.clone();
+            if uc == crate::icra_kesinlestirme::KESINLESME_DENETIMI {
+                return Ok(Some(json!({"islemSonucu": "", "basarilimi": _g["kisiKurumId"] == 222 && dk.load(Ordering::SeqCst)})));
+            }
             Ok(Some(match uc {
                 u if u == crate::icra_kesinlestirme::KESINLESEN_LISTESI => json!([{"guncelKisiKurumId": 111, "tarafAdi": "AYŞE SORGU",
                     "kisiKurumBilgileriDVO": {"kisiTumDVO": {"adi": "AYŞE", "soyadi": "SORGU", "tcKimlikNo": "22222222220"}}}]),
@@ -1488,6 +1560,9 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
                         {"kimlikNo": 22222222220u64, "ad": "AYŞE", "soyad": "SORGU", "hesapSubeAd": "KONAK", "hesapBakiye": 1250.5,
                          "hacizKoyan": "İzmir 9. İcra Dairesi", "hacizTarih": 20260301, "hacizTutar": 900.0}]})
                 }
+                // Dosyanın borçlu listesi (kesinleşme gerektirmeyen MERNİS için; Mehmet kesinleşmemiş, kimliği 222).
+                crate::icra_guncelle::BORCLU_LISTESI => json!([{"kisiKurumId": 111, "kisiTumDVO": {"adi": "AYŞE", "soyadi": "SORGU", "tcKimlikNo": "22222222220"}},
+                                                             {"kisiKurumId": 222, "kisiTumDVO": {"adi": "MEHMET", "soyadi": "SORGU"}}]),
                 u if u == crate::icra_mernis::MERNIS_SORGUSU => json!({"sorguSonucu": true, "sorguSonucDVO": {"mernisAdres": {"adresler": [
                     {"mahalle": "Ataşehir", "csbm": "8213 Sk.", "disKapiNo": "19", "icKapiNo": "3", "ilce": "Çiğli", "il": "İzmir", "beyanTarihi": "01.02.2024"}]}}}),
                 ICRA_DOSYASI => {
@@ -1891,6 +1966,35 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     r.unwrap();
     let s = c.query_one("SELECT uyap_kesinlesti, uyap_kisi_kurum_id FROM dosya_taraf WHERE id = $1", &[&ayse]).unwrap();
     assert_eq!((s.get::<_, Option<bool>>(0), s.get::<_, Option<i64>>(1)), (Some(true), Some(111)));
+
+    // 07.12.2026: MERNİS kesinleşme gerektirmez. Kesinleşmemiş Mehmet'in kimliği dosyanın borçlu listesinden alınır,
+    // MERNİS sorulur; aynı istekteki banka kalemi "kesinleşmiş görünmüyor" diye atlanır (istek atılmaz).
+    hak.store(5, Ordering::SeqCst);
+    let (u, r, rapor) = calistir(SorguIstegi { borclular: vec![mehmet], turler: vec!["mernis".into(), "banka".into()], tekrar: true, ..Default::default() });
+    let adim = r.unwrap();
+    let cagri = u.cagrilar.lock().unwrap().clone();
+    assert_eq!((u.say(crate::icra_guncelle::BORCLU_LISTESI), u.say(crate::icra_mernis::MERNIS_SORGUSU), u.say(BANKA)), (1, 1, 0), "{cagri:?}");
+    assert!(cagri.iter().any(|(uc, g)| uc == crate::icra_mernis::MERNIS_SORGUSU && g["kisiKurumId"] == 222), "{cagri:?}");
+    assert!(adim.atlanan.iter().any(|a| a.0 == mehmet && a.1 == "banka"), "{adim:?}");
+    assert!(rapor.iter().any(|x| x.contains("MEHMET SORGU") && x.contains("kesinleşmiş görünmüyor, banka sorgulanmadı")), "{rapor:?}");
+    let durum: String = c.query_one("SELECT durum FROM borclu_sorgu WHERE borclu_id = $1 AND sorgu_turu = 'mernis' ORDER BY id DESC LIMIT 1", &[&mehmet]).unwrap().get(0);
+    assert_eq!(durum, "var");
+
+    // 07.12.2026: kesinleşen listede yok ama borçlu bazındaki denetim "kesinleşmiş" diyor → sorgu yapılır; borçluya
+    // kesinleşme, kimlik ve denetim işareti yazılır. Sonraki liste okuması onu "kesinleşmedi"ye çevirmez.
+    denetim_kesin.store(true, Ordering::SeqCst);
+    hak.store(5, Ordering::SeqCst);
+    let (u, r, rapor) = calistir(SorguIstegi { borclular: vec![mehmet], turler: vec!["banka".into()], tekrar: true, ..Default::default() });
+    r.unwrap();
+    let cagri = u.cagrilar.lock().unwrap().clone();
+    assert!(cagri.iter().any(|(uc, g)| uc == BANKA && g["kisiKurumId"] == 222), "{cagri:?}");
+    assert!(rapor.iter().any(|x| x.contains("MEHMET SORGU") && x.contains("kesinleşme denetimi kesinleşmiş diyor")), "{rapor:?}");
+    let s = c.query_one("SELECT uyap_kesinlesti, uyap_kisi_kurum_id, uyap_kesinlesme_denetim FROM dosya_taraf WHERE id = $1", &[&mehmet]).unwrap();
+    assert_eq!((s.get::<_, Option<bool>>(0), s.get::<_, Option<i64>>(1), s.get::<_, Option<bool>>(2)), (Some(true), Some(222), Some(true)));
+    let liste = vec![json!({"guncelKisiKurumId": 111, "tarafAdi": "AYŞE SORGU", "kisiKurumBilgileriDVO": {"kisiTumDVO": {"adi": "AYŞE", "soyadi": "SORGU", "tcKimlikNo": "22222222220"}}})];
+    crate::icra_kesinlestirme::uyap_kesinlesmesini_yaz(c, d, &liste, chrono::Local::now().date_naive()).unwrap();
+    let uk: Option<bool> = c.query_one("SELECT uyap_kesinlesti FROM dosya_taraf WHERE id = $1", &[&mehmet]).unwrap().get(0);
+    assert_eq!(uk, Some(true), "denetimle kesinleşen borçlu liste okumasında geri dönmez");
 }
 
 /// İcra Dosyası sorgusu: 100'erlik sayfalar. İlk sayfa 1 hak; sonraki sayfaların hak düşürüp düşürmediği bilinmediği için

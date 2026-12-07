@@ -243,11 +243,18 @@ pub fn uyap_kesinlesmesini_yaz<C: GenericClient>(
 ) -> Result<(usize, usize, Vec<String>), String> {
     let borclular = dosya_borclulari(c, dosya)?;
     let kayitlar: Vec<&Value> = liste.iter().filter(|x| x.is_object()).collect();
+    // Borçlu bazındaki denetimle (şema 0046) kesinleşmiş bilinen borçlu, listede çıkmasa da kesinleşmiş kalır.
+    let denetimli: HashSet<i64> = c
+        .query("SELECT id FROM dosya_taraf WHERE dosya_id = $1 AND uyap_kesinlesme_denetim IS TRUE", &[&dosya])
+        .map_err(hata)?
+        .iter()
+        .map(|s| s.get(0))
+        .collect();
     let (mut kesinlesen, mut kapanan) = (0, 0);
     let mut eslesen: HashSet<usize> = HashSet::new();
     for b in &borclular {
         let bulunan: Vec<usize> = kayitlar.iter().enumerate().filter(|(_, r)| eslesir(b, r)).map(|(i, _)| i).collect();
-        let k = !bulunan.is_empty();
+        let k = !bulunan.is_empty() || denetimli.contains(&b.bag);
         if let Some(id) = bulunan.iter().find_map(|&i| kisi_kurum_id(kayitlar[i])) {
             c.execute("UPDATE dosya_taraf SET uyap_kisi_kurum_id = $2 WHERE id = $1 AND uyap_kisi_kurum_id IS DISTINCT FROM $2", &[&b.bag, &id])
                 .map_err(hata)?;
@@ -296,6 +303,74 @@ pub(crate) fn neden(v: &Option<Value>) -> String {
     sayfa_gecersiz(v).unwrap_or_else(|| "beklenmeyen yanıt".into())
 }
 
+/// Borçlu bazında kesinleşme denetiminin sonucu.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Denetim {
+    /// UYAP kesinleşmiş diyor (kişi / kurum kimliğiyle).
+    Kesin(i64),
+    /// UYAP kesinleşmemiş diyor.
+    Degil(i64),
+    /// Kimlik bulunamadı ya da yanıt okunamadı.
+    Bilinmiyor(String),
+}
+
+/// Dosyanın UYAP borçlu listesi (1 istek, hak düşmez).
+pub(crate) async fn borclu_listesi<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut String) -> Result<Result<Vec<Value>, String>, String> {
+    Ok(match dosya_istegi_at(t, u, BORCLU_LISTESI, dosya, uyap_id, json!({})).await? {
+        Some(Value::Array(a)) => Ok(a),
+        v => Err(format!("UYAP borçlu listesi alınamadı ({})", neden(&v))),
+    })
+}
+
+/// Borçlu bazında kesinleşme denetimi (07.12.2026, kullanıcı: "Uyapta kesinleştirilmiş ise kesinleşmiştir"). Kesinleşen
+/// borçlu listesinde çıkmayan borçlu `dosya_icra_kesinlesme.ajx` ile sorulur (portalın kesinleştirme talebini
+/// engellediği denetim; hak düşmez). Kesinleşmişse borçluya yazılır (kimlik, kesinleşme, denetim işareti; işler kapanır).
+/// `liste`: dosyanın UYAP borçlu listesi ([`borclu_listesi`]).
+pub(crate) async fn kesinlesme_denetle<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut String, liste: &[Value], b: &BizimBorclu) -> Result<Denetim, String> {
+    let adaylar: Vec<&Value> = liste.iter().filter(|r| r.is_object() && eslesir(b, r)).collect();
+    let kkid = match adaylar.as_slice() {
+        [r] => match kisi_kurum_id(r) {
+            Some(k) => k,
+            None => return Ok(Denetim::Bilinmiyor("UYAP borçlu kaydında kişi / kurum kimliği yok".into())),
+        },
+        [] => return Ok(Denetim::Bilinmiyor("borçlu UYAP'ın borçlu listesinde eşleşmedi (ad ya da kimlik farklı)".into())),
+        _ => return Ok(Denetim::Bilinmiyor("UYAP'ın borçlu listesinde bu borçluya birden çok kayıt uyuyor".into())),
+    };
+    let v = dosya_istegi_at(t, u, KESINLESME_DENETIMI, dosya, uyap_id, json!({"kisiKurumId": kkid})).await?;
+    match v.as_ref().and_then(|v| v.get("basarilimi")).and_then(Value::as_bool) {
+        Some(true) => {
+            let (bag, bugun) = (b.bag, chrono::Local::now().date_naive());
+            vt(move |c| {
+                c.execute("UPDATE dosya_taraf SET uyap_kisi_kurum_id = $2, uyap_kesinlesme_denetim = true WHERE id = $1", &[&bag, &kkid])
+                    .map_err(hata)?;
+                kesinlesme_isaretle(c, bag, true, bugun)
+            })
+            .await?;
+            Ok(Denetim::Kesin(kkid))
+        }
+        Some(false) => Ok(Denetim::Degil(kkid)),
+        None => Ok(Denetim::Bilinmiyor(format!("kesinleşme denetlenemedi ({})", neden(&v)))),
+    }
+}
+
+/// Listede çıkmayan ama programın hesabıyla kesinleşmiş borçlular (borçlu bazında denetlenecekler).
+fn denetlenecekler<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Vec<BizimBorclu>, String> {
+    let idler: HashSet<i64> = c
+        .query(
+            "SELECT id FROM dosya_taraf WHERE dosya_id = $1 AND rol = 'borclu' AND uyapta_gorulmedi IS NULL
+                AND uyap_kesinlesti IS FALSE AND kesinlesme_durumu = $2",
+            &[&dosya, &KesinlesmeDurumu::Kesinlesti.kod()],
+        )
+        .map_err(hata)?
+        .iter()
+        .map(|s| s.get(0))
+        .collect();
+    if idler.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(dosya_borclulari(c, dosya)?.into_iter().filter(|b| idler.contains(&b.bag)).collect())
+}
+
 /// `Mod::Kesinlesme`: her dosyada UYAP'ın kesinleşen borçlu listesi (1 istek) → borçlulara yazılır.
 pub(crate) async fn kesinlesme_oku<U: Uyap>(t: &Tarama, u: &U, dosyalar: Vec<YazilanDosya>) -> Result<(), String> {
     let dosyalar: Vec<YazilanDosya> = dosyalar.into_iter().filter(|x| !x.1.is_empty()).collect();
@@ -313,9 +388,26 @@ pub(crate) async fn kesinlesme_oku<U: Uyap>(t: &Tarama, u: &U, dosyalar: Vec<Yaz
             Ok(Some(Value::Array(liste))) => {
                 (ardisik, ret) = (0, 0);
                 let (n, kapanan, eslesmeyen) = vt(move |c| uyap_kesinlesmesini_yaz(c, dosya, &liste, bugun)).await?;
+                // Listede çıkmayan ama programın hesabıyla kesinleşmiş borçlu tek tek sorulur (07.12.2026).
+                let sorulacak = vt(move |c| denetlenecekler(c, dosya)).await?;
+                let mut ek = 0;
+                if !sorulacak.is_empty() {
+                    match borclu_listesi(t, u, dosya, &mut uyap_id).await? {
+                        Ok(bl) => {
+                            for b in &sorulacak {
+                                match kesinlesme_denetle(t, u, dosya, &mut uyap_id, &bl, b).await? {
+                                    Denetim::Kesin(_) => ek += 1,
+                                    Denetim::Degil(_) => {}
+                                    Denetim::Bilinmiyor(n) => t.uyari(format!("{etiket}: {}: {n}", b.ad)),
+                                }
+                            }
+                        }
+                        Err(n) => t.uyari(format!("{etiket}: {n}; borçlu bazında kesinleşme denetlenemedi")),
+                    }
+                }
                 let mut g = t.inner.lock().unwrap();
                 g.kes_dosya += 1;
-                g.kes_kesinlesen += n;
+                g.kes_kesinlesen += n + ek;
                 g.kes_kapanan_is += kapanan;
                 for a in eslesmeyen {
                     g.uyarilar.push(format!("{etiket}: UYAP'ta kesinleşmiş görünen “{a}” veritabanındaki borçlularla eşleşmedi"));
@@ -1489,8 +1581,9 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
         assert!(g.rapor.iter().any(|x| x.contains("onayınız bekleniyor")), "{:?}", g.rapor);
     }
     assert_eq!((u.say(KESINLESEN_LISTESI), u.say(TALEP_GONDER), u.say("IMZA")), (1, 0, 0));
-    // 5b) UYAP'ta kesinleşmiş görünür → aday yok.
-    let (t, u, r) = panel(json!([{"tarafAdi": "VİVEN GRUP İNŞAAT LTD. ŞTİ.", "dosyaKisiDVO": {"tarafTC": "6120406157"}, "guncelKisiKurumId": 501}]));
+    // 5b) UYAP'ta kesinleşmiş görünür (iki borçlu da) → aday yok.
+    let (t, u, r) = panel(json!([{"tarafAdi": "VİVEN GRUP İNŞAAT LTD. ŞTİ.", "dosyaKisiDVO": {"tarafTC": "6120406157"}, "guncelKisiKurumId": 501},
+                                 {"tarafAdi": "AYŞE KAYA", "dosyaKisiDVO": {"tarafTC": "12345678901"}, "guncelKisiKurumId": 502}]));
     r.unwrap();
     assert!(t.inner.lock().unwrap().talep_adaylari.is_empty());
     assert_eq!(u.say(KESINLESEN_LISTESI), 1);

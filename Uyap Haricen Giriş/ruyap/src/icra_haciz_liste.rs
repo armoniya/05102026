@@ -1588,6 +1588,20 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     assert_eq!(dosya_kimlikleri(c, &q(&[]), bugun).unwrap(), vec![d1, d2]);
     assert_eq!(dosya_kimlikleri(c, &q(&[("grup", "red")]), bugun).unwrap(), vec![d2]);
     assert_eq!(dosya_kimlikleri(c, &q(&[("gorunum", "bekleyen"), ("grup", "!eski")]), bugun).unwrap(), vec![d1]);
+    // Portaldan gönderilen talep (vekil sunucuda yakalanır, 07.12.2026): evrak listesi alınmadan Taleplerim'de görünür.
+    let g = crate::portal_talep::Gonderim {
+        uyap_dosya_id: "hl-2026/901".into(),
+        kisi_kurum_id: None,
+        grup: "1".into(),
+        konu: "Tebligat Masrafının Yatırılması".into(),
+        mesaj: "Evrak gönderildi.".into(),
+    };
+    crate::portal_talep::kaydet(c, d1, &g, "deneme").unwrap();
+    let t = haciz_listesi(c, &q(&[("gorunum", "talep"), ("kaynak", "portal")]), bugun).unwrap();
+    assert_eq!(t["toplam"], 1, "{t}");
+    let metin = t["satirlar"][0].to_string();
+    assert!(metin.contains("Tebligat talebi") && metin.contains("Tebligat Masrafının Yatırılması") && metin.contains("2026/901"), "{metin}");
+    c.execute("DELETE FROM haciz_talebi_gonderim WHERE kalem = 'portal'", &[]).unwrap();
 }
 
 #[cfg(test)]

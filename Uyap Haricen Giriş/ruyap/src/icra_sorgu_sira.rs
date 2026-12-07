@@ -916,6 +916,9 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
             ARAMA => json!([[], 0]),
             KESINLESEN_LISTESI if did == "ss-2026/801" => json!([{"guncelKisiKurumId": 801, "tarafAdi": "HASAN SIRA"}]),
             KESINLESEN_LISTESI => json!([{"guncelKisiKurumId": 802, "tarafAdi": "ZEHRA SIRA"}]),
+            // Kesinleşen listesinde çıkmayan borçlu borçlu bazında denetlenir (07.12.2026): UYAP "kesinleşmedi" der.
+            crate::icra_guncelle::BORCLU_LISTESI => json!([{"kisiKurumId": 803, "kisiTumDVO": {"adi": "KESİNLEŞMEMİŞ", "soyadi": "SIRA"}}]),
+            crate::icra_kesinlestirme::KESINLESME_DENETIMI => json!({"islemSonucu": "", "basarilimi": false}),
             BAKIYE => json!({"sorguKalanIslemSayisi": hak.map(|h| h.load(Ordering::SeqCst)).unwrap_or(0), "ucretsizSorguLimit": 5}),
             BANKA => {
                 dus();
