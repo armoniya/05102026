@@ -335,6 +335,8 @@ pub struct Satir {
     /// Görünümün sütunları sırasıyla.
     pub alan: Vec<Hucre>,
     pub(crate) ilk_gun: Option<NaiveDate>,
+    /// Taleplerim satırının kalıcı kimliği (elle "Tamamlandı" işareti için; [`crate::icra_taleplerim`]). Öteki görünümlerde boş.
+    pub anahtar: String,
 }
 
 pub(crate) fn gy(g: NaiveDate) -> String {
@@ -710,6 +712,7 @@ pub fn satir_kur(h: &Ham, d: &DosyaBilgi, bugun: NaiveDate) -> (Satir, Option<Sa
         grup,
         alan,
         ilk_gun: h.ilk_gun,
+        anahtar: String::new(),
     };
 
     // Bekleyen süreler: zincirin beklediği adım ya da düşmek üzere olan haciz.
@@ -1122,6 +1125,7 @@ impl Satir {
             "borclular": self.borclular, "kume": self.kume, "tur": self.tur, "tg": self.tg, "grup": self.grup,
             "grup_etiket": grup_etiketi(gruplar, self.grup), "istek": self.istek,
             "alan": self.alan.iter().map(|a| json!({"m": a.metin, "ek": a.ek, "ton": a.ton})).collect::<Vec<_>>(),
+            "a": self.anahtar,
         })
     }
 }
@@ -1370,7 +1374,7 @@ fn suzulmus<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: Nai
     k.bekleyen = crate::icra_listeler::suz(k.bekleyen, c, f.liste, |s| s.dosya)?;
     k.varlik = crate::icra_listeler::suz(k.varlik, c, f.liste, |s| s.dosya)?;
     k.talep = crate::icra_listeler::suz(k.talep, c, f.liste, |s| s.dosya)?;
-    let talep_adet = k.talep.iter().filter(|s| s.grup != "eski").count();
+    let talep_adet = k.talep.iter().filter(|s| s.grup != "eski" && s.grup != "tamam").count();
     let adetler = (
         k.tumu.len(),
         k.bekleyen.iter().filter(|s| s.grup != "eski").count(),

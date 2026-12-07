@@ -78,6 +78,7 @@ pub static SEMALAR: &[(i32, &str, &str)] = &[
     (42, "evrak_belge", include_str!("sema/0042_evrak_belge.sql")),
     (43, "evrak_belge_ek", include_str!("sema/0043_evrak_belge_ek.sql")),
     (44, "belge_icerik", include_str!("sema/0044_belge_icerik.sql")),
+    (45, "talep_tamam", include_str!("sema/0045_talep_tamam.sql")),
 ];
 
 pub type Gunluk = Arc<dyn Fn(&str) + Send + Sync>;

@@ -1732,6 +1732,8 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
         // Haciz sekmesi (`icra_haciz_liste`): zincirlerin listesi (Tümü / Bekleyen süreler) ve süzgeçteki dosyalar.
         ("GET", "haciz_listesi") => crate::icra_haciz_liste::haciz_listesi(c, q, bugun)?,
         ("GET", "haciz_dosya_kimlikleri") => json!(crate::icra_haciz_liste::dosya_kimlikleri(c, q, bugun)?),
+        // Taleplerim: elle "Tamamlandı" işareti ve geri alma (`icra_taleplerim::tamam_yaz`).
+        ("POST", "talep_tamam") => crate::icra_taleplerim::tamam_yaz(c, &teb::metin(g, "anahtar"), tam(g, "dosya")?, g.get("geri").and_then(Value::as_bool).unwrap_or(false))?,
         ("GET", "haciz_dosya") => crate::icra_haciz_liste::dosya_ayrintisi(c, sorgu_tam(q, "dosya")?, bugun)?,
         ("GET", "maas_haczi") => crate::maas_haczi::dosya_maas(c, sorgu_tam(q, "dosya")?, bugun)?,
         // Dosya penceresi: kayıtlı dosya hesabı ve tahsilat / reddiyat (`icra_mali`); UYAP'a gitmez.

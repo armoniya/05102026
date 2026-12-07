@@ -11,11 +11,15 @@
 //!
 //! Karar süresi 3 iş günü (haciz zinciriyle aynı eşik; zincir satırında zincirin kendi son günü kullanılır, ötekilerde
 //! hafta sonu atlanarak sayılır). Talebi [`ESKI_BEKLEYIS_GUN`] günden eski satırlar "Eski kayıt" grubundadır (açılışta gizli).
+//!
+//! Elle "Tamamlandı" (07.12.2026, kullanıcı isteği): kabule ilişkin tensip bulunmayan ama işi yapılmış talep işaretlenir
+//! (`talep_tamam`, şema 0045); satır "Elle tamamlandı" grubuna geçer (açılışta gizli), oradan geri alınabilir.
 
 use std::collections::HashMap;
 
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use postgres::GenericClient;
+use serde_json::{json, Value};
 
 use crate::icra_haciz_liste::{genis, kod, sayi, tarih, tur_adi, tur_grubu, DosyaBilgi, Ham, Hucre, Satir, Sutun, ESKI_BEKLEYIS_GUN};
 use crate::icra_sorgu_liste::kume_bul;
@@ -27,13 +31,33 @@ fn hata(e: impl std::fmt::Display) -> String {
 /// Karar (tensip) için beklenen süre: iş günü.
 pub const KARAR_IS_GUNU: i64 = 3;
 
-pub const GRUPLAR: [(&str, &str, &str); 5] = [
+pub const GRUPLAR: [(&str, &str, &str); 6] = [
     ("gecikti", "Karar gecikti", "kritik"),
     ("bekliyor", "Karar bekleniyor", "bilgi"),
     ("gorulmedi", "UYAP'ta görülmedi", "uyari"),
     ("belirsiz", "Tensip okunamadı", "notr"),
     ("eski", "Eski kayıt", "notr"),
+    ("tamam", "Elle tamamlandı", "iyi"),
 ];
+
+/// Anahtar biçimi geçerli mi (`z:` / `e:` / `g:`; bkz. şema 0045).
+fn anahtar_gecerli(a: &str) -> bool {
+    a.len() <= 120 && matches!(a.split(':').next(), Some("z" | "e" | "g")) && a.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-'))
+}
+
+/// Elle "Tamamlandı" işaretini yazar ya da (`geri`) kaldırır. Yalnız büro veritabanı.
+pub fn tamam_yaz<C: GenericClient>(c: &mut C, anahtar: &str, dosya: i64, geri: bool) -> Result<Value, String> {
+    let anahtar = anahtar.trim();
+    if !anahtar_gecerli(anahtar) {
+        return Err("Talep kimliği geçersiz.".into());
+    }
+    let n = if geri {
+        c.execute("DELETE FROM talep_tamam WHERE anahtar = $1", &[&anahtar]).map_err(hata)?
+    } else {
+        c.execute("INSERT INTO talep_tamam (anahtar, dosya_id) VALUES ($1, $2) ON CONFLICT (anahtar) DO NOTHING", &[&anahtar, &dosya]).map_err(hata)?
+    };
+    Ok(json!({"degisen": n}))
+}
 
 pub static SUTUNLAR: [Sutun; 7] = [
     kod("tur", "Talep"),
@@ -95,6 +119,7 @@ fn satir_yap(
     kaynak: (&str, Hucre),
     grup: &'static str,
     bugun: NaiveDate,
+    anahtar: String,
 ) -> Satir {
     let gecen = match talep {
         Some(t) => {
@@ -124,12 +149,21 @@ fn satir_yap(
         grup,
         alan: vec![Hucre::kodlu(tur_metni, kalem), konu, Hucre::tarih(talep), gecen, son_h, k, kontrol],
         ilk_gun: talep,
+        anahtar,
     }
 }
 
 /// Taleplerim satırları. `hamlar`: kapsamdaki haciz zincirleri; `dosyalar`: listede gösterilebilen dosyalar.
 pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<i64, DosyaBilgi>, bugun: NaiveDate) -> Result<Vec<Satir>, String> {
     let mut out = Vec::new();
+    let idler: Vec<i64> = dosyalar.keys().copied().collect();
+    let tamamlar: std::collections::HashSet<String> = if idler.is_empty() {
+        Default::default()
+    } else {
+        c.query("SELECT anahtar FROM talep_tamam WHERE dosya_id = ANY($1)", &[&idler]).map_err(hata)?.iter().map(|r| r.get(0)).collect()
+    };
+    // Elle tamamlanan talep "tamam" grubuna geçer (eski olsa da: geri alınabilsin diye ayrı görünür).
+    let tamam_mi = |a: &str, g: &'static str| if tamamlar.contains(a) { "tamam" } else { g };
     // 1) Portal haciz talebi zincirleri.
     for h in hamlar.iter().filter(|h| h.kaynak == "portal" && (h.karar.is_none() || h.karar.as_deref() == Some("belirsiz"))) {
         let Some(d) = dosyalar.get(&h.dosya) else { continue };
@@ -137,16 +171,16 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
         let konu = if konular.is_empty() { Hucre::default().ek("Talebin konusu okunmadı.") } else { Hucre::metin(konular.join(" · ")).ek(konular.join("\n")) };
         let son = if h.bekleme.as_deref() == Some("karar") { h.bek_son } else { h.talep.map(|t| is_gunu_ekle(t, KARAR_IS_GUNU)) };
         let belirsiz = h.karar.is_some();
-        let grup = grup_bul(h.talep, son, belirsiz.then_some("belirsiz"), bugun);
+        let anahtar = format!("z:{}:{}:{}", h.dosya, h.talep_no.unwrap_or(0), h.kalem);
+        let grup = tamam_mi(&anahtar, grup_bul(h.talep, son, belirsiz.then_some("belirsiz"), bugun));
         let kaynak = Hucre::metin(kaynak_etiketi("uyap")).ek(if belirsiz {
             "Talepten sonra bir tensip zaptı var ama eki okunamadığı için bu talebe ait olup olmadığı bilinmiyor."
         } else {
             "Portal haciz talebi evrak listesinde; tensip zaptı henüz yok."
         });
-        out.push(satir_yap(h.dosya, d, h.id, &h.kalem, format!("{} haczi", tur_adi(&h.kalem)), konu, h.talep, son, ("uyap", kaynak), grup, bugun));
+        out.push(satir_yap(h.dosya, d, h.id, &h.kalem, format!("{} haczi", tur_adi(&h.kalem)), konu, h.talep, son, ("uyap", kaynak), grup, bugun, anahtar));
     }
 
-    let idler: Vec<i64> = dosyalar.keys().copied().collect();
     if idler.is_empty() {
         return Ok(out);
     }
@@ -175,7 +209,7 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
     }
     for r in c
         .query(
-            "SELECT dosya_id, evrak_turu, aciklama, evrak_tarihi::date FROM evrak
+            "SELECT dosya_id, evrak_turu, aciklama, evrak_tarihi::date, birim_evrak_no FROM evrak
               WHERE dosya_id = ANY($1) AND evrak_turu ILIKE 'Avukat Portal%' AND evrak_turu NOT ILIKE '%haciz%' AND evrak_tarihi IS NOT NULL
               ORDER BY evrak_tarihi, birim_evrak_no",
             &[&idler],
@@ -183,6 +217,7 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
         .map_err(hata)?
     {
         let (dosya, tur, aciklama, gun): (i64, String, String, NaiveDate) = (r.get(0), r.get(1), r.get(2), r.get(3));
+        let anahtar = format!("e:{dosya}:{}", r.get::<_, i32>(4));
         let Some(d) = dosyalar.get(&dosya) else { continue };
         if let Some(t) = tensipler.get_mut(&dosya).and_then(|l| l.iter_mut().find(|(g, kullanildi)| !kullanildi && *g >= gun)) {
             t.1 = true;
@@ -191,16 +226,16 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
         let ad = tur.trim().trim_start_matches("Avukat Portal").trim().to_string();
         let ad = if ad.is_empty() { "Genel talep".to_string() } else { ad };
         let son = Some(is_gunu_ekle(gun, KARAR_IS_GUNU));
-        let grup = grup_bul(Some(gun), son, None, bugun);
+        let grup = tamam_mi(&anahtar, grup_bul(Some(gun), son, None, bugun));
         let konu = if aciklama.trim().is_empty() { Hucre::default() } else { Hucre::metin(aciklama.trim()).ek(aciklama.trim()) };
         let kaynak = Hucre::metin(kaynak_etiketi("uyap")).ek("Portal talebi evrak listesinde; sonrasında bağlanabilecek bir tensip zaptı yok.");
-        out.push(satir_yap(dosya, d, 0, "genel", ad, konu, Some(gun), son, ("uyap", kaynak), grup, bugun));
+        out.push(satir_yap(dosya, d, 0, "genel", ad, konu, Some(gun), son, ("uyap", kaynak), grup, bugun, anahtar));
     }
 
     // 3) Programdan gönderilen, UYAP evrak listesinde henüz görülmeyen talepler.
     for r in c
         .query(
-            "SELECT dosya_id, kalem, konu, (zaman AT TIME ZONE 'Europe/Istanbul')::date, sonuc, mesaj FROM haciz_talebi_gonderim
+            "SELECT dosya_id, kalem, konu, (zaman AT TIME ZONE 'Europe/Istanbul')::date, sonuc, mesaj, id FROM haciz_talebi_gonderim
               WHERE dosya_id = ANY($1) AND sonuc IN ('gonderildi', 'belirsiz') ORDER BY zaman",
             &[&idler],
         )
@@ -208,6 +243,7 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
     {
         let (dosya, kalem, konu, gun, sonuc, mesaj): (i64, String, String, NaiveDate, String, String) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
         let Some(d) = dosyalar.get(&dosya) else { continue };
+        let anahtar = format!("g:{}", r.get::<_, i64>(6));
         if talep_gunleri.get(&dosya).is_some_and(|l| l.iter().any(|g| *g >= gun)) {
             continue;
         }
@@ -223,8 +259,8 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
             "Evrak listesi gönderimden sonra alınmadı: “Haciz durumu…” ya da dosya penceresinde “Dosyayı UYAP'tan al”."
         };
         let son = Some(is_gunu_ekle(gun, KARAR_IS_GUNU));
-        let grup = grup_bul(Some(gun), son, Some("gorulmedi"), bugun);
-        out.push(satir_yap(dosya, d, 0, &kalem, tur_metni, konu_h, Some(gun), son, ("program", Hucre::metin(kaynak_etiketi("program")).ek(ek)), grup, bugun));
+        let grup = tamam_mi(&anahtar, grup_bul(Some(gun), son, Some("gorulmedi"), bugun));
+        out.push(satir_yap(dosya, d, 0, &kalem, tur_metni, konu_h, Some(gun), son, ("program", Hucre::metin(kaynak_etiketi("program")).ek(ek)), grup, bugun, anahtar));
     }
     Ok(out)
 }
@@ -243,5 +279,15 @@ mod tests {
         assert_eq!(grup_bul(Some(g(2026, 12, 9)), Some(g(2026, 12, 14)), None, bugun), "bekliyor");
         assert_eq!(grup_bul(Some(g(2026, 12, 9)), None, Some("gorulmedi"), bugun), "gorulmedi");
         assert_eq!(grup_bul(Some(g(2026, 9, 1)), None, Some("gorulmedi"), bugun), "eski");
+    }
+
+    #[test]
+    fn anahtar_bicimi() {
+        assert!(anahtar_gecerli("z:12:345:maas"));
+        assert!(anahtar_gecerli("e:12:9876"));
+        assert!(anahtar_gecerli("g:77"));
+        assert!(!anahtar_gecerli("x:1"));
+        assert!(!anahtar_gecerli("z:1'; DROP"));
+        assert!(!anahtar_gecerli(""));
     }
 }

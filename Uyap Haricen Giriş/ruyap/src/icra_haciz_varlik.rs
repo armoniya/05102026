@@ -609,6 +609,7 @@ pub fn satir_kur(dosya: i64, d: &DosyaBilgi, borclu: &str, v: &Varlik, k: &Karar
             Hucre::tarih(Some(v.sorgu_gunu)).ek("Bu varlığın görüldüğü son sorgunun günü."),
         ],
         ilk_gun: Some(v.sorgu_gunu),
+        anahtar: String::new(),
     }
 }
 

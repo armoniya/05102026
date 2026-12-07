@@ -8744,7 +8744,8 @@
     d.hz = { gorunum: 'bekleyen', durumlar: {}, gorunumler: null, odak: null, odakGosterildi: true };
     // Görünümün açılış süzgeci (Durum sütunu). "Haciz konabilir" açılışta yalnız iş çıkaran varlıkları gösterir:
     // haciz konabilir ve yeniden haciz (düşmüş, kaldırılmış, reddedilmiş); öteki gruplar kartlarından açılır.
-    const HZ_ACILIS = { talep: '!eski', bekleyen: '!eski', varlik: 'konabilir\nyeniden' };
+    // Taleplerim'de elle tamamlananlar da açılışta gizli ("Elle tamamlandı" kartından açılır, oradan geri alınır).
+    const HZ_ACILIS = { talep: '!eski\ntamam', bekleyen: '!eski', varlik: 'konabilir\nyeniden' };
     function hzDurum(g) {
         if (!d.hz.durumlar[g]) {
             const st = { gorunum: g, liste: null, acik: null, yazi: '', cizimImzasi: '', turSutun: null };
@@ -8850,6 +8851,25 @@
                 metin: '· ' + (talep ? 'En eski talep üstte; tensip evrak listesi alınınca görünür.' : bekleyen ? 'En çok geciken üstte.' : varlik ? 'Satır: sorguda bulunan varlık.' : 'Satır: haciz talebi kalemi ya da işlemi.') + ' Liste UYAP\'a istek atmaz.' }))
         ]);
     }
+    // Taleplerim (07.12.2026, kullanıcı isteği): kabule ilişkin tensip bulunmayan ama işi yapılmış talep elle
+    // "Tamamlandı" işaretlenir; satır "Elle tamamlandı" grubuna geçer (açılışta gizli), oradan "Geri al" ile döner.
+    // Yalnız büro veritabanına yazar; UYAP'a istek atmaz.
+    function talepTamamDugmesi(s) {
+        const geri = s.grup === 'tamam';
+        const b = e('button', { sinif: 'i-d kucuk', type: 'button', stil: 'margin-left:6px', metin: geri ? 'Geri al' : '✓ Tamamlandı',
+            title: geri ? 'Elle tamamlandı işaretini kaldırır; talep yeniden bekleyen talepler arasında görünür.'
+                : 'Tensip görünmese de bu talebin işi yapıldıysa işaretleyin: satır “Elle tamamlandı” grubuna geçer (açılışta gizli). Geri alınabilir. UYAP\'a istek atmaz.',
+            onclick: async function(ev) {
+                ev.stopPropagation();
+                b.disabled = true;
+                try {
+                    await istek('talep_tamam', { anahtar: s.a, dosya: s.dosya, geri: geri });
+                    bildir(geri ? 'İşaret kaldırıldı: ' + s.dosya_no : 'Tamamlandı olarak işaretlendi: ' + s.dosya_no + ' (“Elle tamamlandı” kartında)', 'tamam');
+                    yukle();
+                } catch (x) { bildir(x.message, 'hata'); b.disabled = false; }
+            } });
+        return b;
+    }
     function hzCiz() {
         const st = hzDurum(d.hz.gorunum);
         const odakVardi = !!(document.activeElement && document.activeElement.closest && document.activeElement.closest('.i-dlp'));
@@ -8913,7 +8933,8 @@
             bekliyor: 'Talep gönderildi; tensip için süre henüz dolmadı.',
             gorulmedi: 'Programdan gönderildi ama dosyanın evrak listesinde henüz görülmedi: evrak listesini alın.',
             belirsiz: 'Talepten sonra tensip zaptı var ama eki okunamadığı için bu talebe ait olup olmadığı bilinmiyor.',
-            eski: 'Talebi ' + eskiGun + ' günden eski kayıtlar. Açılışta gösterilmez.'
+            eski: 'Talebi ' + eskiGun + ' günden eski kayıtlar. Açılışta gösterilmez.',
+            tamam: 'Tensip görünmese de işi yapıldığı için elle “Tamamlandı” işaretlenen talepler. Açılışta gösterilmez; satırdaki “Geri al” ile işaret kaldırılır.'
         });
         // "Haciz konabilir" görünümünün grupları (varlık başına).
         if (varlik) Object.assign(ipuclari, {
@@ -8971,7 +8992,8 @@
                 case 'borclu': return e('td', { sinif: ilk ? '' : 'tekrar', title: s.borclular.join('\n') }, coklu(s.borclular));
                 case 'grup': {
                     const ton = tonlar[s.grup] || 'notr';
-                    return e('td', {}, [e('span', { sinif: 'sg-hap', stil: 'background:var(--cu-d-' + ton + '-zemin);color:var(--cu-d-' + ton + '-yazi)', metin: s.grup_etiket })]);
+                    return e('td', {}, [e('span', { sinif: 'sg-hap', stil: 'background:var(--cu-d-' + ton + '-zemin);color:var(--cu-d-' + ton + '-yazi)', metin: s.grup_etiket }),
+                        st.gorunum === 'talep' && s.a ? talepTamamDugmesi(s) : null]);
                 }
             }
             return e('td', {});
