@@ -1862,6 +1862,8 @@
             } else if (d.sekme === 'haciz') {
                 // Haciz adımlarının listesi (yalnız veritabanından); görünüme özgü sütunlar sunucudan gelir.
                 const st = D();
+                // Taleplerim: imza listeden ÖNCE alınır; arada gelen talep bir sonraki denetimde yakalanır.
+                if (d.hz.gorunum === 'talep') { try { talepImza = (await istek('talep_imza')).imza; } catch (x) { talepImza = null; } }
                 st.liste = await istek('haciz_listesi?' + hzSorgusu());
                 hzSutunlariKur(st, st.liste);
                 if (st.liste && st.liste.gorunumler) d.hz.gorunumler = st.liste.gorunumler;
@@ -8797,6 +8799,31 @@
         st.filtre.sayfa = 1;
         yukle();
     }
+    // Taleplerim kendiliğinden yenilenir (08.12.2026, kullanıcı: "Uyap penceresinde talep gönderdiğimde hala otomatik
+    // olarak taleplerime düşmüyor"): kayıt sunucuda anında oluşuyordu ama açık liste yeniden yüklenmiyordu. Liste
+    // öndeyken birkaç saniyede bir değişiklik imzası sorulur (yalnız büro veritabanı, UYAP'a istek yok); değiştiyse,
+    // ayrıca dosya kartı kapanınca ya da pencereye dönülünce liste yenilenir. Kullanıcı bir süzgeç penceresinde ya da
+    // kutuda yazıyorken yenilenmez.
+    let talepImza = null, talepImzaSoruluyor = false;
+    function talepGorunuyor() { return !!govde && onde() && !document.hidden && d.sekme === 'haciz' && d.hz.gorunum === 'talep'; }
+    function talepMesgul() {
+        const a = document.activeElement;
+        return !!(hzDurum('talep').acik || d.tebPlan || (a && a.closest && a.closest('#cu-icra') && a.matches('input,select,textarea')));
+    }
+    async function talepImzaDenetle(zorla) {
+        if (talepImzaSoruluyor || !talepGorunuyor()) return;
+        talepImzaSoruluyor = true;
+        try {
+            const r = await istek('talep_imza');
+            const degisti = talepImza !== null && r.imza !== talepImza;
+            talepImza = r.imza;
+            if ((degisti || zorla) && talepGorunuyor() && !talepMesgul()) yukle();
+        } catch (x) { /* sessiz: bir sonraki denemede yeniden sorulur */ }
+        talepImzaSoruluyor = false;
+    }
+    setInterval(function() { talepImzaDenetle(false); }, 5000);
+    window.addEventListener('focus', function() { talepImzaDenetle(false); });
+    document.addEventListener('visibilitychange', function() { if (!document.hidden) talepImzaDenetle(false); });
     function talepRaporKapat() {
         const st = hzDurum('talep');
         st.rapor = null;
@@ -10072,6 +10099,8 @@
             if (!icradanAcilan.has(anahtar)) return;
             icradanAcilan.delete(anahtar);
             if (gorunum === 'kucuk') ac(false);
+            // Kartta talep gönderilmiş olabilir: Taleplerim açıksa yenilenir.
+            setTimeout(function() { talepImzaDenetle(true); }, 800);
         });
         return true;
     }

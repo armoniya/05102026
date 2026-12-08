@@ -1734,6 +1734,8 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
         ("GET", "haciz_dosya_kimlikleri") => json!(crate::icra_haciz_liste::dosya_kimlikleri(c, q, bugun)?),
         // Taleplerim: sonuçlananların listede kalacağı gün (büro ayarı). Elle "Tamamlandı" işareti aşağıda (hesap gerekir).
         ("GET", "talep_ayar") => crate::icra_taleplerim::ayar(c)?,
+        // Taleplerim ekranı açıkken birkaç saniyede bir: değişiklik varsa liste yenilenir (portal talebi düşünce).
+        ("GET", "talep_imza") => crate::icra_taleplerim::imza(c)?,
         ("POST", "talep_ayar") => crate::icra_taleplerim::ayar_yaz(c, g)?,
         ("GET", "haciz_dosya") => crate::icra_haciz_liste::dosya_ayrintisi(c, sorgu_tam(q, "dosya")?, bugun)?,
         ("GET", "maas_haczi") => crate::maas_haczi::dosya_maas(c, sorgu_tam(q, "dosya")?, bugun)?,

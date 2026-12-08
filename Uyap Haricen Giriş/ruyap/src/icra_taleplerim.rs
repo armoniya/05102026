@@ -397,20 +397,28 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
         })
         .collect();
     // Gönderen: gönderim kaydı, aynı türden (haciz / haciz dışı) ve ESLESME_GUN içinde gelen ilk eşlenmemiş portal talebine.
-    let mut gonderen: HashMap<(i64, i32), String> = HashMap::new();
+    let mut gonderen: HashMap<(i64, i32), (String, String)> = HashMap::new();
     for g in gonderimler.iter().filter(|g| !g.yazan.trim().is_empty()) {
         let Some(l) = portal_evrak.get(&g.dosya) else { continue };
         if let Some((_, no, _)) = l.iter().find(|(gun, no, haciz)| *gun >= g.gun && (*gun - g.gun).num_days() <= ESLESME_GUN && *haciz == g.haciz_mi() && !gonderen.contains_key(&(g.dosya, *no))) {
-            gonderen.insert((g.dosya, *no), g.yazan.clone());
+            gonderen.insert((g.dosya, *no), (g.yazan.clone(), g.konu.trim().to_string()));
         }
     }
-    let gonderen_bul = |dosya: i64, no: Option<i32>| no.and_then(|n| gonderen.get(&(dosya, n)).cloned()).unwrap_or_default();
+    let gonderim_bul = |dosya: i64, no: Option<i32>| no.and_then(|n| gonderen.get(&(dosya, n)).cloned()).unwrap_or_default();
 
     // 1) Portal haciz talebi zincirleri.
     for h in hamlar.iter().filter(|h| h.kaynak == "portal") {
         let Some(d) = dosyalar.get(&h.dosya) else { continue };
         let konular: Vec<String> = h.ayrinti["konular"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
-        let konu = if konular.is_empty() { Hucre::default().ek("Talebin konusu okunmadı.") } else { Hucre::metin(konular.join(" · ")).ek(konular.join("\n")) };
+        let (yazan, gonderim_konusu) = gonderim_bul(h.dosya, h.talep_no);
+        // Konu belgeden okunmadıysa gönderim kaydındaki (programın / portalın gönderdiği) konu.
+        let konu = if !konular.is_empty() {
+            Hucre::metin(konular.join(" · ")).ek(konular.join("\n"))
+        } else if !gonderim_konusu.is_empty() {
+            Hucre::metin(gonderim_konusu.clone()).ek(format!("{gonderim_konusu}\nKonu gönderim kaydından (talep belgesi henüz okunmadı)."))
+        } else {
+            Hucre::default().ek("Talebin konusu okunmadı.")
+        };
         let son = if h.bekleme.as_deref() == Some("karar") { h.bek_son } else { h.talep.map(|t| is_gunu_ekle(t, KARAR_IS_GUNU)) };
         let karar = h.karar.as_deref().filter(|k| *k != "belirsiz");
         let oto = karar.and_then(|kr| {
@@ -445,7 +453,7 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
             bekleyen: grup_bul(h.talep, son, belirsiz.then_some("belirsiz"), bugun),
             anahtar: format!("z:{}:{}:{}", h.dosya, h.talep_no.unwrap_or(0), h.kalem),
             oto,
-            gonderen: gonderen_bul(h.dosya, h.talep_no),
+            gonderen: yazan,
         }));
     }
 
@@ -522,7 +530,7 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
             bekleyen: grup_bul(Some(gun), son, None, bugun),
             anahtar: format!("e:{dosya}:{no}"),
             oto,
-            gonderen: gonderen_bul(dosya, Some(no)),
+            gonderen: gonderim_bul(dosya, Some(no)).0,
         }));
     }
 
@@ -571,6 +579,21 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
         }));
     }
     Ok(out)
+}
+
+/// Taleplerim'i değiştiren kayıtların imzası (ekran birkaç saniyede bir sorar, değişince listeyi yeniler): son
+/// gönderim kaydı, elle tamamlama işaretleri ve son alınan evrak listesi. Yalnız büro veritabanı; ucuz.
+pub fn imza<C: GenericClient>(c: &mut C) -> Result<Value, String> {
+    let r = c
+        .query_one(
+            "SELECT (SELECT coalesce(max(id), 0) FROM haciz_talebi_gonderim)::text || '-' ||
+                    (SELECT count(*) FROM talep_tamam)::text || '-' ||
+                    coalesce((SELECT max(zaman) FROM talep_tamam)::text, '') || '-' ||
+                    coalesce((SELECT max(evrak_listesi_zamani) FROM dosya)::text, '')",
+            &[],
+        )
+        .map_err(hata)?;
+    Ok(json!({"imza": r.get::<_, String>(0)}))
 }
 
 // ── Personel raporu ─────────────────────────────────────────────────────────────────────────────

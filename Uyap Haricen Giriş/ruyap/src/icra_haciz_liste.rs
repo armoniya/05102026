@@ -1657,7 +1657,9 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
         konu: "Tebligat Masrafının Yatırılması".into(),
         mesaj: "Evrak gönderildi.".into(),
     };
+    let imza_once = crate::icra_taleplerim::imza(c).unwrap();
     crate::portal_talep::kaydet(c, d1, &g, "deneme").unwrap();
+    assert_ne!(crate::icra_taleplerim::imza(c).unwrap(), imza_once, "portal talebi imzayı değiştirir (ekran yenilenir)");
     let t = haciz_listesi(c, &q(&[("gorunum", "talep"), ("kaynak", "portal")]), bugun).unwrap();
     assert_eq!(t["toplam"], 1, "{t}");
     let metin = t["satirlar"][0].to_string();
