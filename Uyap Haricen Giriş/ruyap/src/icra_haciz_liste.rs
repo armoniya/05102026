@@ -1033,6 +1033,16 @@ fn satirlari_oku_rapor<C: GenericClient>(c: &mut C, bugun: NaiveDate, talep_bas:
     let alacakli_ad = crate::icra_api::ad_sql("a");
     let borclu_ad = crate::icra_api::ad_sql("t");
     let mut dosyalar: HashMap<i64, DosyaBilgi> = HashMap::new();
+    // Taleplerim (08.12.2026, kullanıcı: "talep gönderdim, Taleplerim'e düşmedi"): rolümüz bilinmeyen ya da alacaklı
+    // vekili görünmediğimiz dosyada da bizim gönderdiğimiz talepler görünür (yalnız onlar: karşı tarafın portal
+    // talepleri değil). Öteki görünümler bu dosyaları göstermez.
+    let gonderilen: HashSet<i64> = c
+        .query("SELECT DISTINCT dosya_id FROM haciz_talebi_gonderim WHERE sonuc IN ('gonderildi', 'belirsiz')", &[])
+        .map_err(hata)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let mut talep_ek: HashMap<i64, DosyaBilgi> = HashMap::new();
     for s in c
         .query(
             &format!(
@@ -1055,10 +1065,12 @@ fn satirlari_oku_rapor<C: GenericClient>(c: &mut C, bugun: NaiveDate, talep_bas:
             Some(Disi::Durmus) => "durmus",
             Some(Disi::Pasif) => "pasif",
             Some(Disi::IpotekRehin) => "ipotek_rehin",
+            // Bizim talep gönderdiğimiz dosya yalnız Taleplerim'de (yalnız bizim talepler).
+            Some(Disi::AlacakliDegiliz | Disi::RolBilinmiyor) if gonderilen.contains(&id) => "rol_disi",
             // Rolümüz bilinmiyor / alacaklı vekili değiliz / borçlusu kayıtlı değil: listede yok.
             Some(Disi::AlacakliDegiliz | Disi::RolBilinmiyor | Disi::Tur) => continue,
         };
-        dosyalar.insert(
+        (if istek == "rol_disi" { &mut talep_ek } else { &mut dosyalar }).insert(
             id,
             DosyaBilgi {
                 birim: s.get(1),
@@ -1098,7 +1110,12 @@ fn satirlari_oku_rapor<C: GenericClient>(c: &mut C, bugun: NaiveDate, talep_bas:
         out.bekleyen.extend(b);
     }
     out.varlik = crate::icra_haciz_varlik::satirlari_oku(c, &dosyalar, &ozetler, bugun)?;
-    out.talep = crate::icra_taleplerim::satirlar(c, &hamlar, &dosyalar, bugun, talep_bas)?;
+    out.talep = {
+        let yalniz_bizim: HashSet<i64> = talep_ek.keys().copied().collect();
+        let mut talep_dosyalari = dosyalar.clone();
+        talep_dosyalari.extend(talep_ek);
+        crate::icra_taleplerim::satirlar(c, &hamlar, &talep_dosyalari, bugun, talep_bas, &yalniz_bizim)?
+    };
     Ok(out)
 }
 
@@ -1718,6 +1735,17 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     // Excel: süzgeçteki bütün satırlar; raporda "Rapordaki iş" sütunu.
     let x = talep_excel(c, &q(&[("rapor_bas", gunu.as_str()), ("personel", "personel")]), bugun).unwrap();
     assert!(x.starts_with(b"PK"), "xlsx (zip) değil");
+    // Alacaklı vekili görünmediğimiz dosya (d3): bizim gönderdiğimiz talep Taleplerim'de görünür, karşı tarafın
+    // (eşlenmeyen) portal talebi görünmez; öteki görünümlere girmez.
+    c.execute("INSERT INTO evrak (dosya_id, birim_evrak_no, evrak_turu, aciklama, evrak_tarihi) VALUES ($1, 9101, 'Avukat Portal Genel Talebi', 'Karşı Taraf Talebi, ', $2::text::timestamp)", &[&d3, &format!("{} 10:00", gun(10))]).unwrap();
+    let g3 = crate::portal_talep::Gonderim { uyap_dosya_id: "hl-2026/903".into(), kisi_kurum_id: None, grup: "2".into(), konu: "Dosya Hesabının Yapılması".into(), mesaj: String::new() };
+    crate::portal_talep::kaydet(c, d3, &g3, "deneme").unwrap();
+    let r = haciz_listesi(c, &q(&[("gorunum", "talep"), ("dosya_no", "2026/903")]), bugun).unwrap();
+    let m = r["satirlar"].to_string();
+    assert_eq!(r["toplam"], 1, "{m}");
+    assert!(m.contains("Dosya Hesabının Yapılması") && !m.contains("Karşı Taraf"), "{m}");
+    assert!(!dosya_kimlikleri(c, &q(&[]), bugun).unwrap().contains(&d3), "rol dışı dosya Tümü'ye girmez");
+    c.execute("DELETE FROM evrak WHERE dosya_id = $1 AND birim_evrak_no = 9101", &[&d3]).unwrap();
     c.execute("DELETE FROM buro_ayar WHERE anahtar = 'taleplerim'", &[]).unwrap();
     c.execute("DELETE FROM evrak WHERE dosya_id = $1 AND birim_evrak_no BETWEEN 9001 AND 9004", &[&d1]).unwrap();
     c.execute("DELETE FROM talep_tamam WHERE dosya_id = $1", &[&d1]).unwrap();

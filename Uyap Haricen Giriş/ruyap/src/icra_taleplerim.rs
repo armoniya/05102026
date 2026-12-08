@@ -345,7 +345,16 @@ impl Gonderim {
 
 /// Taleplerim satırları. `hamlar`: kapsamdaki haciz zincirleri; `dosyalar`: listede gösterilebilen dosyalar.
 /// `ek_bas`: sonuçlananların görünme süresi bundan eskiye uzansın (rapor aralığının ilk günü).
-pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<i64, DosyaBilgi>, bugun: NaiveDate, ek_bas: Option<NaiveDate>) -> Result<Vec<Satir>, String> {
+/// `yalniz_bizim`: alacaklı vekili görünmediğimiz dosyalar; bunlarda yalnız bizim gönderdiğimiz (gönderim kaydı olan ya
+/// da ona eşlenen) talepler gösterilir.
+pub fn satirlar<C: GenericClient>(
+    c: &mut C,
+    hamlar: &[Ham],
+    dosyalar: &HashMap<i64, DosyaBilgi>,
+    bugun: NaiveDate,
+    ek_bas: Option<NaiveDate>,
+    yalniz_bizim: &HashSet<i64>,
+) -> Result<Vec<Satir>, String> {
     let mut out = Vec::new();
     let idler: Vec<i64> = dosyalar.keys().copied().collect();
     if idler.is_empty() {
@@ -411,6 +420,9 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
         let Some(d) = dosyalar.get(&h.dosya) else { continue };
         let konular: Vec<String> = h.ayrinti["konular"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
         let (yazan, gonderim_konusu) = gonderim_bul(h.dosya, h.talep_no);
+        if yazan.is_empty() && yalniz_bizim.contains(&h.dosya) {
+            continue;
+        }
         // Konu belgeden okunmadıysa gönderim kaydındaki (programın / portalın gönderdiği) konu.
         let konu = if !konular.is_empty() {
             Hucre::metin(konular.join(" · ")).ek(konular.join("\n"))
@@ -500,6 +512,10 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
     {
         let (dosya, tur, aciklama, gun, no): (i64, String, String, NaiveDate, i32) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
         let Some(d) = dosyalar.get(&dosya) else { continue };
+        let gonderen = gonderim_bul(dosya, Some(no)).0;
+        if gonderen.is_empty() && yalniz_bizim.contains(&dosya) {
+            continue;
+        }
         let mut oto = None;
         if hesaba_aktarma_mi(&aciklama) {
             oto = bagla(dekontlar.get_mut(&dosya), gun).map(|g| ("dekont", g));
@@ -530,7 +546,7 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
             bekleyen: grup_bul(Some(gun), son, None, bugun),
             anahtar: format!("e:{dosya}:{no}"),
             oto,
-            gonderen: gonderim_bul(dosya, Some(no)).0,
+            gonderen,
         }));
     }
 
