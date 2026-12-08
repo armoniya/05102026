@@ -491,7 +491,7 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
     }
     let adlar: Vec<String> = hedefler.iter().map(|h| h.ad.clone()).collect();
     if !ist.onizleme && !hedefler.is_empty() {
-        let yazan = crate::kimlik::ofis_hesabi().unwrap_or_default();
+        let yazan = t.yapan();
         let konu: String = adlar.join(", ").chars().take(400).collect();
         let anahtar: String = hedefler.iter().map(|h| h.anahtar.clone()).collect::<Vec<_>>().join(",").chars().take(400).collect();
         let (bag, m2, kalem) = (ist.bag, mesaj.clone(), k.kod());

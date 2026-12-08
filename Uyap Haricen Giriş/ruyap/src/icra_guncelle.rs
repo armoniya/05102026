@@ -610,6 +610,9 @@ pub struct TaramaInner {
     pub hz_denetlenecek: HashSet<i64>,
     pub hz_denetlenen: usize,
     pub hz_kesinlesen: usize,
+    /// İşi başlatan büro hesabı (Taleplerim personel raporu, 08.12.2026: gönderim kaydındaki "yazan"). Yoksa bu
+    /// bilgisayarda programa girişli hesap.
+    pub yapan: Option<String>,
 }
 
 /// `evrak_toplu::Indirme`'nin iptal / doğrulama / yavaşlatma davranışını aynen kullanır (durum, mesaj, captcha
@@ -626,6 +629,11 @@ pub struct Tarama {
 }
 
 impl Tarama {
+    /// İşi başlatan hesap (gönderim kaydına "yazan" olarak); bilinmiyorsa ofis hesabı.
+    pub fn yapan(&self) -> String {
+        self.inner.lock().unwrap().yapan.clone().filter(|h| !h.trim().is_empty()).or_else(crate::kimlik::ofis_hesabi).unwrap_or_default()
+    }
+
     /// PTT'ye bu an gidilebilir mi (tür, kullanıcı seçimi, art arda hata).
     fn ptt_acik(&self) -> bool {
         let g = self.inner.lock().unwrap();
@@ -3316,6 +3324,11 @@ pub(crate) async fn uyap_kimliginden_dosya(uyap_id: String, kunye: Option<(Strin
 
 /// Tek dosya işini başlatır; aynı dosya için süren iş varsa o döner.
 pub fn dosya_baslat(i: DosyaIstegi) -> Arc<Tarama> {
+    dosya_baslat_kim(i, None)
+}
+
+/// `yapan`: işi başlatan büro hesabı (isteğin oturumu).
+fn dosya_baslat_kim(i: DosyaIstegi, yapan: Option<String>) -> Arc<Tarama> {
     let simdi = now_secs();
     let mut k = DOSYA_ISLERI.lock().unwrap();
     k.retain(|_, t| t.ind.inner.lock().unwrap().bitis.is_none_or(|b| simdi - b < DOSYA_ISI_SAKLAMA_SN));
@@ -3345,6 +3358,7 @@ pub fn dosya_baslat(i: DosyaIstegi) -> Arc<Tarama> {
         g.dosya_belge = i.belge;
         g.kapsam.banka_cevabi = i.banka_cevabi;
         g.kapsam.haciz_konu = i.konu;
+        g.yapan = yapan;
     }
     k.insert(t.id(), t.clone());
     tokio::spawn(calistir(t.clone()));
@@ -3352,7 +3366,7 @@ pub fn dosya_baslat(i: DosyaIstegi) -> Arc<Tarama> {
 }
 
 /// Tek dosya işini istek gövdesinden başlatır ("Büroya ekle" kartı da): HTTP ucu ve ekleme kuyruğu ortak.
-async fn dosya_isi_govdeden(mut govde: Value) -> Result<Arc<Tarama>, (u16, String)> {
+async fn dosya_isi_govdeden(mut govde: Value, yapan: Option<String>) -> Result<Arc<Tarama>, (u16, String)> {
     // "Büroya ekle" (UYAP dosya kartı, 05.12.2026): dosya büro veritabanında yoksa künyesi kartın kendi verisinden
     // yazılır (UYAP'a istek atılmaz); seçilen parçalar sonra her tek dosya işi gibi çekilir.
     if govde.get("ekle").and_then(Value::as_bool) == Some(true) {
@@ -3364,7 +3378,7 @@ async fn dosya_isi_govdeden(mut govde: Value) -> Result<Arc<Tarama>, (u16, Strin
     if let Some(uid) = i.uyap_id.clone() {
         i.dosya = uyap_kimliginden_dosya(uid, i.kunye.clone()).await.map_err(|e| (404, e))?;
     }
-    Ok(dosya_baslat(i))
+    Ok(dosya_baslat_kim(i, yapan))
 }
 
 // ── Büroya ekleme kuyruğu (06.12.2026, kullanıcı: "işlemin server tarafındaki bilgisayara bilgi indirme olmasına
@@ -3436,7 +3450,7 @@ async fn kuyruk_calis(k: Kuyruk) {
                 }
             }
         };
-        match dosya_isi_govdeden(govde).await {
+        match dosya_isi_govdeden(govde, None).await {
             Err((_, e)) => {
                 let mut g = k.lock().unwrap();
                 g.durum[i] = "hata";
@@ -3720,7 +3734,8 @@ pub fn karttan_kunye(kart: &Value) -> Result<Value, String> {
     }))
 }
 
-pub async fn handle_http(method: &str, path: &str, qp: &HashMap<String, String>, body: &[u8]) -> (u16, HashMap<String, String>, Vec<u8>) {
+/// `hesap`: isteğin sahibi (tek dosya işini başlatan; programdan gönderilen talebin "yazan"ı).
+pub async fn handle_http(method: &str, path: &str, qp: &HashMap<String, String>, body: &[u8], hesap: Option<&str>) -> (u16, HashMap<String, String>, Vec<u8>) {
     let rest = path.trim_start_matches('/').strip_prefix(ON_EK.trim_start_matches('/')).unwrap_or("").trim_matches('/');
     let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let mut govde = Value::Null;
@@ -3749,7 +3764,7 @@ pub async fn handle_http(method: &str, path: &str, qp: &HashMap<String, String>,
         if parts[0] == "dosya" { (&DOSYA_ISLERI, &parts[1..]) } else { (&KAYITLAR, &parts[..]) };
     if parts.is_empty() {
         return match method {
-            "POST" => match dosya_isi_govdeden(govde).await {
+            "POST" => match dosya_isi_govdeden(govde, hesap.map(str::to_string)).await {
                 Ok(t) => json_resp(201, json!({"tarama": t.sozluk()})),
                 Err((kod, e)) => json_resp(kod, json!({"error": e})),
             },

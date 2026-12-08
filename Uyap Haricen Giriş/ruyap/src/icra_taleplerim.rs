@@ -1,28 +1,42 @@
-//! Taleplerim (05.12.2026, kullanıcı isteği): gönderilmiş ama tensip zaptına henüz bağlanmamış talepler. İcra Takip
-//! Süreçleri'nde ayrı sekme; Haciz sekmesinin liste altyapısıyla (süzgeç, sıralama, seçim) gösterilir
-//! ([`crate::icra_haciz_liste::Gorunum::Talep`]). Yalnız büro veritabanı; UYAP'a istek atmaz.
+//! Taleplerim (05.12.2026, kullanıcı isteği): gönderilmiş talepler ve sonuçları. İcra Takip Süreçleri'nde ayrı sekme;
+//! Haciz sekmesinin liste altyapısıyla (süzgeç, sıralama, seçim) gösterilir ([`crate::icra_haciz_liste::Gorunum::Talep`]).
+//! Yalnız büro veritabanı; UYAP'a istek atmaz.
 //!
 //! Üç kaynak:
-//!   1. Portal haciz talebi zinciri, kararı yok (`karar_bekleniyor`) ya da tensibi okunamamış (`belirsiz`).
+//!   1. Portal haciz talebi zinciri (`haciz_zincir`, kaynak `portal`): kararı yoksa bekler, karar (kabul / ret …)
+//!      okunduysa sonuçlanmıştır; tensibi okunamadıysa (`belirsiz`) "Tensip okunamadı".
 //!   2. Avukat portal genel / tebligat talepleri (evrak listesinde "Avukat Portal … Talebi", haciz dışı): kendisinden
-//!      sonra (aynı gün dahil) haciz zincirine bağlanmamış bir tensip zaptı yoksa. Tensip, sırayla en eski talebe bağlanır.
+//!      sonra (aynı gün dahil) haciz zincirine bağlanmamış bir tensip zaptı varsa sonuçlanmıştır. Tensip, sırayla en
+//!      eski talebe bağlanır.
 //!   3. Programdan gönderilen talepler (`haciz_talebi_gonderim`; gönderildi ya da ulaştığı belirsiz) ki gönderim
 //!      gününden sonra dosyanın evrak listesinde hiç portal talebi görülmedi: evrak listesi alınmamış olabilir.
 //!      Kullanıcının UYAP portalında (programın vekil sunucusu üzerinden) gönderdiği talepler de buraya yazılır
 //!      (kalem `portal`, 07.12.2026; bkz. [`crate::portal_talep`]).
 //!
 //! Karar süresi 3 iş günü (haciz zinciriyle aynı eşik; zincir satırında zincirin kendi son günü kullanılır, ötekilerde
-//! hafta sonu atlanarak sayılır). Talebi [`ESKI_BEKLEYIS_GUN`] günden eski satırlar "Eski kayıt" grubundadır (açılışta gizli).
+//! hafta sonu atlanarak sayılır). Talebi [`ESKI_BEKLEYIS_GUN`] günden eski bekleyen satırlar "Eski kayıt" grubundadır
+//! (açılışta gizli).
 //!
-//! Para çekme talebi (07.12.2026, kullanıcı: "reddiyat banka ödeme dekontu ile ödeme yapılıyor … talebimizin sonucuna
-//! ulaştığımız anlamına geliyor"): "Borçlu Tarafından Yapılan Ödemelerin Hesaba Aktarılması" ve "Dosyadaki Avansın
-//! İadesi" talepleri, kendisinden sonra (aynı gün dahil) gelen bir "Reddiyat Banka Ödeme Dekontu" ile de sonuçlanmış
-//! sayılır (tensip aranmaz). Dekont, sırayla en eski para çekme talebine bağlanır.
+//! Hesaba aktarma talebi (07.12.2026, kullanıcı: "reddiyat banka ödeme dekontu ile ödeme yapılıyor … talebimizin
+//! sonucuna ulaştığımız anlamına geliyor"; 08.12.2026: "sadece borçlu tarafından yapılan ödemelerin hesaba
+//! aktarılması talebinde dekont gelince tamamlandı olarak kabul edilmeli"): yalnız "Borçlu Tarafından Yapılan
+//! Ödemelerin Hesaba Aktarılması" talebi, kendisinden sonra (aynı gün dahil) gelen bir "Reddiyat Banka Ödeme Dekontu"
+//! ile de sonuçlanmış sayılır. Dekont, sırayla en eski hesaba aktarma talebine bağlanır. Öteki talepler (avans iadesi
+//! dahil) yalnız tensiple sonuçlanır.
 //!
 //! Elle "Tamamlandı" (07.12.2026, kullanıcı isteği): kabule ilişkin tensip bulunmayan ama işi yapılmış talep işaretlenir
-//! (`talep_tamam`, şema 0045); satır "Elle tamamlandı" grubuna geçer (açılışta gizli), oradan geri alınabilir.
+//! (`talep_tamam`, şema 0045; işaretleyen şema 0047); satır "Elle tamamlandı" grubuna geçer (açılışta gizli), oradan
+//! geri alınabilir.
+//!
+//! Sonuçlananlar ve personel raporu (08.12.2026, kullanıcı: "bir personelin bugün yaptığı işi raporlayabilmesi için
+//! taleplerim kısmında tamamlanan talepleri de görebilmesini istiyorum"): sonuçlanan talep listeden düşmez, "Sonuçlandı"
+//! grubuna geçer (açılışta gizli). Sonuçlanan ve elle tamamlanan satırlar sonuç gününden sonra büro ayarındaki gün
+//! sayısı kadar görünür ([`sonuc_gunu_oku`]); rapor bu süreden eskiye uzanırsa raporun ilk gününe kadar. Satırda
+//! gönderen (programdan / vekil sunucudan gönderende kayıtlı hesap; evrak listesindeki talebe gönderim kaydı
+//! [`ESLESME_GUN`] gün içinde eşlenir) ve elle tamamlayan personel görünür. Rapor ([`Rapor`]): tarih aralığında
+//! personelin gönderdiği ve tamamladığı talepler. Veritabanına yeni kayıt eklenmez: sonuç evrak listesinden hesaplanır.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use postgres::GenericClient;
@@ -38,12 +52,21 @@ fn hata(e: impl std::fmt::Display) -> String {
 /// Karar (tensip) için beklenen süre: iş günü.
 pub const KARAR_IS_GUNU: i64 = 3;
 
-pub const GRUPLAR: [(&str, &str, &str); 6] = [
+/// Sonuçlanan talebin listede kaldığı gün (büro ayarı yoksa).
+pub const SONUC_GUN_VARSAYILAN: i64 = 30;
+pub const SONUC_GUN_EN_COK: i64 = 3650;
+const AYAR: &str = "taleplerim";
+
+/// Programdan gönderim kaydı ile evrak listesindeki portal talebi arasında en çok geçebilecek gün (eşleme için).
+pub const ESLESME_GUN: i64 = 7;
+
+pub const GRUPLAR: [(&str, &str, &str); 7] = [
     ("gecikti", "Karar gecikti", "kritik"),
     ("bekliyor", "Karar bekleniyor", "bilgi"),
     ("gorulmedi", "UYAP'ta görülmedi", "uyari"),
     ("belirsiz", "Tensip okunamadı", "notr"),
     ("eski", "Eski kayıt", "notr"),
+    ("sonuc", "Sonuçlandı", "iyi"),
     ("tamam", "Elle tamamlandı", "iyi"),
 ];
 
@@ -52,31 +75,69 @@ fn anahtar_gecerli(a: &str) -> bool {
     a.len() <= 120 && matches!(a.split(':').next(), Some("z" | "e" | "g")) && a.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-'))
 }
 
-/// Elle "Tamamlandı" işaretini yazar ya da (`geri`) kaldırır. Yalnız büro veritabanı.
-pub fn tamam_yaz<C: GenericClient>(c: &mut C, anahtar: &str, dosya: i64, geri: bool) -> Result<Value, String> {
+/// Elle "Tamamlandı" işaretini yazar ya da (`geri`) kaldırır. `yazan`: işaretleyen hesap. Yalnız büro veritabanı.
+pub fn tamam_yaz<C: GenericClient>(c: &mut C, anahtar: &str, dosya: i64, geri: bool, yazan: &str) -> Result<Value, String> {
     let anahtar = anahtar.trim();
     if !anahtar_gecerli(anahtar) {
         return Err("Talep kimliği geçersiz.".into());
     }
+    let yazan: String = yazan.trim().chars().take(200).collect();
     let n = if geri {
         c.execute("DELETE FROM talep_tamam WHERE anahtar = $1", &[&anahtar]).map_err(hata)?
     } else {
-        c.execute("INSERT INTO talep_tamam (anahtar, dosya_id) VALUES ($1, $2) ON CONFLICT (anahtar) DO NOTHING", &[&anahtar, &dosya]).map_err(hata)?
+        c.execute("INSERT INTO talep_tamam (anahtar, dosya_id, yazan) VALUES ($1, $2, $3) ON CONFLICT (anahtar) DO NOTHING", &[&anahtar, &dosya, &yazan]).map_err(hata)?
     };
     Ok(json!({"degisen": n}))
 }
 
-pub static SUTUNLAR: [Sutun; 7] = [
+/// Büro ayarı: sonuçlanan talebin listede kaldığı gün.
+pub fn sonuc_gunu_oku<C: GenericClient>(c: &mut C) -> Result<i64, String> {
+    let d: Option<Value> = c.query_opt("SELECT deger FROM buro_ayar WHERE anahtar = $1", &[&AYAR]).map_err(hata)?.map(|r| r.get(0));
+    Ok(d.and_then(|d| d["sonuc_gun"].as_i64()).filter(|n| (1..=SONUC_GUN_EN_COK).contains(n)).unwrap_or(SONUC_GUN_VARSAYILAN))
+}
+
+pub fn ayar<C: GenericClient>(c: &mut C) -> Result<Value, String> {
+    Ok(json!({"sonuc_gun": sonuc_gunu_oku(c)?, "varsayilan": SONUC_GUN_VARSAYILAN, "en_cok": SONUC_GUN_EN_COK}))
+}
+
+pub fn ayar_yaz<C: GenericClient>(c: &mut C, g: &Value) -> Result<Value, String> {
+    let n = g["sonuc_gun"].as_i64().ok_or("Gün sayısı girilmedi.")?;
+    if !(1..=SONUC_GUN_EN_COK).contains(&n) {
+        return Err(format!("Gün sayısı 1 ile {SONUC_GUN_EN_COK} arasında olmalı."));
+    }
+    c.execute(
+        "INSERT INTO buro_ayar (anahtar, deger) VALUES ($1, $2) ON CONFLICT (anahtar) DO UPDATE SET deger = EXCLUDED.deger, guncellendi = now()",
+        &[&AYAR, &json!({"sonuc_gun": n})],
+    )
+    .map_err(hata)?;
+    ayar(c)
+}
+
+/// Kodsuz, kısa metin sütunu (süzgeçte değerler listelenir).
+const fn yazi(k: &'static str, ad: &'static str) -> Sutun {
+    Sutun { k, ad, kodlu: false, sayi: false, tarih: false, genis: false }
+}
+
+pub static SUTUNLAR: [Sutun; 11] = [
     kod("tur", "Talep"),
     genis("konu", "Konu"),
     tarih("talep_gunu", "Talep günü"),
     sayi("gecen", "Geçen gün"),
     tarih("son", "Karar son günü"),
+    kod("sonuc", "Sonuç"),
+    tarih("sonuc_gunu", "Sonuç günü"),
+    yazi("gonderen", "Gönderen"),
+    yazi("tamamlayan", "Tamamlayan"),
     kod("kaynak", "Kaynak"),
     tarih("kontrol", "Evrak listesi"),
 ];
 
-pub const DUZEN: [&str; 12] = ["birim", "dosya_no", "borclu", "grup", "tur", "talep_gunu", "gecen", "son", "konu", "kaynak", "kontrol", "alacakli"];
+pub const DUZEN: [&str; 16] =
+    ["birim", "dosya_no", "borclu", "grup", "tur", "talep_gunu", "gecen", "son", "sonuc", "sonuc_gunu", "gonderen", "tamamlayan", "konu", "kaynak", "kontrol", "alacakli"];
+
+fn sutun_sirasi(k: &str) -> usize {
+    SUTUNLAR.iter().position(|s| s.k == k).expect("Taleplerim sütunu")
+}
 
 /// Kaynak sütununun etiketi.
 pub fn kaynak_etiketi(kod: &str) -> &'static str {
@@ -88,10 +149,25 @@ pub fn kaynak_etiketi(kod: &str) -> &'static str {
     }
 }
 
-/// Para çekme talebi mi (sonucu reddiyat banka ödeme dekontuyla da gelir): hesaba aktarma ya da avans iadesi.
-fn para_cekme_mi(aciklama: &str) -> bool {
+/// Sonuç sütununun etiketi.
+pub fn sonuc_etiketi(kod: &str) -> &'static str {
+    match kod {
+        "tensip" => "Tensip zaptı",
+        "dekont" => "Reddiyat dekontu",
+        "kabul" => "Kabul",
+        "kismen" => "Kısmen kabul",
+        "ret" => "Ret",
+        "resen" => "Resen",
+        "elle" => "Elle tamamlandı",
+        _ => "(sonuçlanmadı)",
+    }
+}
+
+/// Reddiyat dekontuyla sonuçlanan talep mi: yalnız borçlunun ödemelerinin hesaba aktarılması (kullanıcı kuralı
+/// 08.12.2026; avans iadesi dekontla sonuçlanmış sayılmaz).
+fn hesaba_aktarma_mi(aciklama: &str) -> bool {
     let a = aciklama.to_lowercase();
-    a.contains("hesaba aktar") || a.contains("avans")
+    a.contains("hesaba aktar")
 }
 
 /// `g` gününden sonra `n` iş günü (cumartesi / pazar atlanır; resmî tatil sayılmaz).
@@ -107,6 +183,7 @@ fn is_gunu_ekle(g: NaiveDate, n: i64) -> NaiveDate {
     x
 }
 
+/// Bekleyen talebin grubu.
 fn grup_bul(talep: Option<NaiveDate>, son: Option<NaiveDate>, ozel: Option<&'static str>, bugun: NaiveDate) -> &'static str {
     if talep.is_some_and(|t| (bugun - t).num_days() > ESKI_BEKLEYIS_GUN) {
         return "eski";
@@ -120,91 +197,256 @@ fn grup_bul(talep: Option<NaiveDate>, son: Option<NaiveDate>, ozel: Option<&'sta
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn satir_yap(
+/// Bir talep satırının bilgileri.
+struct Talep<'a> {
     dosya: i64,
-    d: &DosyaBilgi,
+    d: &'a DosyaBilgi,
     zincir: i64,
-    kalem: &str,
+    kalem: String,
     tur_metni: String,
     konu: Hucre,
     talep: Option<NaiveDate>,
     son: Option<NaiveDate>,
-    kaynak: (&str, Hucre),
-    grup: &'static str,
-    bugun: NaiveDate,
+    kaynak: &'static str,
+    kaynak_h: Hucre,
+    /// Bekleyen talebin grubu (sonuç yoksa).
+    bekleyen: &'static str,
     anahtar: String,
-) -> Satir {
-    let gecen = match talep {
-        Some(t) => {
-            let n = (bugun - t).num_days().max(0);
-            Hucre { metin: format!("{n} gün"), sayi: Some(n), ton: if grup == "gecikti" { "kritik" } else { "" }, ..Hucre::default() }
+    /// Kendiliğinden sonuç (tensip / dekont / karar) ve günü.
+    oto: Option<(&'static str, NaiveDate)>,
+    gonderen: String,
+}
+
+/// Satırları kuran ortak bilgiler.
+struct Kurucu {
+    bugun: NaiveDate,
+    /// Sonuçlanan / tamamlanan satırların görüneceği ilk sonuç günü.
+    sonuc_bas: NaiveDate,
+    /// Elle tamamlananlar: anahtar → (gün, işaretleyen hesap).
+    tamamlar: HashMap<String, (NaiveDate, String)>,
+    /// Hesap → görünen ad (büro kullanıcıları).
+    adlar: HashMap<String, String>,
+}
+
+impl Kurucu {
+    fn ad(&self, hesap: &str) -> String {
+        let h = hesap.trim();
+        if h.is_empty() {
+            return String::new();
         }
-        None => Hucre::default(),
-    };
-    let son_h = Hucre::tarih(son).ton(if grup == "gecikti" { "kritik" } else { "" }).ek(format!("Tensip zaptı için beklenen süre {KARAR_IS_GUNU} iş günü."));
-    let kontrol = Hucre::tarih(d.kontrol).ek("Dosyanın evrak listesinin UYAP'tan son alındığı gün. Tensip zaptı ancak evrak listesi alınınca görünür.");
-    let mut k = kaynak.1;
-    k.deger = vec![kaynak.0.to_string()];
-    Satir {
-        zincir,
-        dosya,
-        birim: d.birim.clone(),
-        dosya_no: d.dosya_no.clone(),
-        yil: d.yil,
-        sira_no: d.sira_no,
-        acilis: d.acilis,
-        alacaklilar: d.alacaklilar.clone(),
-        borclular: d.borclular.clone(),
-        kume: kume_bul(&d.birim),
-        istek: d.istek,
-        tur: kalem.to_string(),
-        tg: tur_grubu(kalem),
-        grup,
-        alan: vec![Hucre::kodlu(tur_metni, kalem), konu, Hucre::tarih(talep), gecen, son_h, k, kontrol],
-        ilk_gun: talep,
-        anahtar,
+        match self.adlar.get(h).map(|a| a.trim()).filter(|a| !a.is_empty()) {
+            Some(a) => a.to_string(),
+            None => h.split('@').next().unwrap_or(h).to_string(),
+        }
+    }
+
+    /// Satır; sonuçlanmış / tamamlanmış ve sonuç günü görünme süresinden eskiyse `None`.
+    fn satir(&self, t: Talep) -> Option<Satir> {
+        let bugun = self.bugun;
+        let elle = self.tamamlar.get(&t.anahtar);
+        // Kendiliğinden sonuçlanan "Sonuçlandı"; yalnız elle işaretlenen "Elle tamamlandı" (oradan geri alınır).
+        let (grup, sonuc): (&'static str, Option<(&'static str, NaiveDate)>) = match (t.oto, elle) {
+            (Some(o), _) => ("sonuc", Some(o)),
+            (None, Some((g, _))) => ("tamam", Some(("elle", *g))),
+            (None, None) => (t.bekleyen, None),
+        };
+        if sonuc.is_some_and(|(_, g)| g < self.sonuc_bas) {
+            return None;
+        }
+        let gecikti = grup == "gecikti";
+        let gecen = match (t.talep, sonuc) {
+            (Some(ta), Some((_, sg))) => {
+                let n = (sg - ta).num_days().max(0);
+                Hucre { metin: format!("{n} gün"), sayi: Some(n), ..Hucre::default() }.ek("Talepten sonuca geçen gün.")
+            }
+            (Some(ta), None) => {
+                let n = (bugun - ta).num_days().max(0);
+                Hucre { metin: format!("{n} gün"), sayi: Some(n), ton: if gecikti { "kritik" } else { "" }, ..Hucre::default() }
+            }
+            _ => Hucre::default(),
+        };
+        let son_h = Hucre::tarih(t.son).ton(if gecikti { "kritik" } else { "" }).ek(format!("Tensip zaptı için beklenen süre {KARAR_IS_GUNU} iş günü."));
+        let kontrol = Hucre::tarih(t.d.kontrol).ek("Dosyanın evrak listesinin UYAP'tan son alındığı gün. Tensip zaptı ancak evrak listesi alınınca görünür.");
+        let mut k = t.kaynak_h;
+        k.deger = vec![t.kaynak.to_string()];
+        let sonuc_h = match sonuc {
+            Some((kod, _)) => Hucre::kodlu(sonuc_etiketi(kod), kod).ton("iyi"),
+            None => Hucre { deger: vec![String::new()], ..Hucre::default() },
+        };
+        let sonuc_gunu = Hucre::tarih(sonuc.map(|(_, g)| g));
+        let gonderen = if t.gonderen.is_empty() {
+            Hucre::default().ek("Gönderen bilinmiyor: talep UYAP'a programın dışından gönderilmiş ya da gönderim kaydı eşlenemedi.")
+        } else {
+            Hucre::metin(self.ad(&t.gonderen)).ek(t.gonderen.clone())
+        };
+        let tamamlayan = match elle {
+            Some((g, h)) if !h.trim().is_empty() => Hucre::metin(self.ad(h)).ek(format!("{} tarihinde elle tamamlandı olarak işaretledi.", crate::icra_haciz_liste::gy(*g))),
+            Some(_) => Hucre::default().ek("Elle işaretlendi; işaretleyen kaydedilmemiş."),
+            None => Hucre::default(),
+        };
+        let mut alan = vec![Hucre::default(); SUTUNLAR.len()];
+        alan[sutun_sirasi("tur")] = Hucre::kodlu(t.tur_metni, &t.kalem);
+        alan[sutun_sirasi("konu")] = t.konu;
+        alan[sutun_sirasi("talep_gunu")] = Hucre::tarih(t.talep);
+        alan[sutun_sirasi("gecen")] = gecen;
+        alan[sutun_sirasi("son")] = son_h;
+        alan[sutun_sirasi("sonuc")] = sonuc_h;
+        alan[sutun_sirasi("sonuc_gunu")] = sonuc_gunu;
+        alan[sutun_sirasi("gonderen")] = gonderen;
+        alan[sutun_sirasi("tamamlayan")] = tamamlayan;
+        alan[sutun_sirasi("kaynak")] = k;
+        alan[sutun_sirasi("kontrol")] = kontrol;
+        let d = t.d;
+        Some(Satir {
+            zincir: t.zincir,
+            dosya: t.dosya,
+            birim: d.birim.clone(),
+            dosya_no: d.dosya_no.clone(),
+            yil: d.yil,
+            sira_no: d.sira_no,
+            acilis: d.acilis,
+            alacaklilar: d.alacaklilar.clone(),
+            borclular: d.borclular.clone(),
+            kume: kume_bul(&d.birim),
+            istek: d.istek,
+            tg: tur_grubu(&t.kalem),
+            tur: t.kalem,
+            grup,
+            alan,
+            ilk_gun: t.talep,
+            anahtar: t.anahtar,
+        })
+    }
+}
+
+/// Programdan / vekil sunucudan gönderim kaydı.
+struct Gonderim {
+    id: i64,
+    dosya: i64,
+    kalem: String,
+    konu: String,
+    gun: NaiveDate,
+    sonuc: String,
+    mesaj: String,
+    konu_anahtari: String,
+    yazan: String,
+}
+
+impl Gonderim {
+    /// Haciz talebi mi (evrak listesinde "… Haciz Talebi" olarak görünür).
+    fn haciz_mi(&self) -> bool {
+        match self.kalem.as_str() {
+            "talep" => false,
+            "portal" => self.konu_anahtari == "0",
+            _ => true,
+        }
     }
 }
 
 /// Taleplerim satırları. `hamlar`: kapsamdaki haciz zincirleri; `dosyalar`: listede gösterilebilen dosyalar.
-pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<i64, DosyaBilgi>, bugun: NaiveDate) -> Result<Vec<Satir>, String> {
+/// `ek_bas`: sonuçlananların görünme süresi bundan eskiye uzansın (rapor aralığının ilk günü).
+pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<i64, DosyaBilgi>, bugun: NaiveDate, ek_bas: Option<NaiveDate>) -> Result<Vec<Satir>, String> {
     let mut out = Vec::new();
     let idler: Vec<i64> = dosyalar.keys().copied().collect();
-    let tamamlar: std::collections::HashSet<String> = if idler.is_empty() {
-        Default::default()
-    } else {
-        c.query("SELECT anahtar FROM talep_tamam WHERE dosya_id = ANY($1)", &[&idler]).map_err(hata)?.iter().map(|r| r.get(0)).collect()
-    };
-    // Elle tamamlanan talep "tamam" grubuna geçer (eski olsa da: geri alınabilsin diye ayrı görünür).
-    let tamam_mi = |a: &str, g: &'static str| if tamamlar.contains(a) { "tamam" } else { g };
+    if idler.is_empty() {
+        return Ok(out);
+    }
+    let pencere = bugun - Duration::days(sonuc_gunu_oku(c)?);
+    let sonuc_bas = ek_bas.map_or(pencere, |e| e.min(pencere));
+    let tamamlar = c
+        .query("SELECT anahtar, (zaman AT TIME ZONE 'Europe/Istanbul')::date, yazan FROM talep_tamam WHERE dosya_id = ANY($1)", &[&idler])
+        .map_err(hata)?
+        .iter()
+        .map(|r| (r.get::<_, String>(0), (r.get::<_, NaiveDate>(1), r.get::<_, String>(2))))
+        .collect();
+    let adlar = c.query("SELECT hesap_adi, ad FROM kullanici", &[]).map_err(hata)?.iter().map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))).collect();
+    let k = Kurucu { bugun, sonuc_bas, tamamlar, adlar };
+
+    // Dosyaların portal talepleri (gün, evrak no, haciz mi): programdan gönderilenin UYAP'ta görülüp görülmediği ve
+    // gönderenin eşlenmesi için.
+    let mut portal_evrak: HashMap<i64, Vec<(NaiveDate, i32, bool)>> = HashMap::new();
+    for r in c
+        .query(
+            "SELECT dosya_id, evrak_tarihi::date, birim_evrak_no, evrak_turu ILIKE '%haciz%' FROM evrak
+              WHERE dosya_id = ANY($1) AND evrak_turu ILIKE 'Avukat Portal%' AND evrak_tarihi IS NOT NULL
+              ORDER BY evrak_tarihi, birim_evrak_no",
+            &[&idler],
+        )
+        .map_err(hata)?
+    {
+        portal_evrak.entry(r.get(0)).or_default().push((r.get(1), r.get(2), r.get(3)));
+    }
+    let gonderimler: Vec<Gonderim> = c
+        .query(
+            "SELECT id, dosya_id, kalem, konu, (zaman AT TIME ZONE 'Europe/Istanbul')::date, sonuc, mesaj, konu_anahtari, yazan FROM haciz_talebi_gonderim
+              WHERE dosya_id = ANY($1) AND sonuc IN ('gonderildi', 'belirsiz') ORDER BY zaman, id",
+            &[&idler],
+        )
+        .map_err(hata)?
+        .iter()
+        .map(|r| Gonderim {
+            id: r.get(0),
+            dosya: r.get(1),
+            kalem: r.get(2),
+            konu: r.get(3),
+            gun: r.get(4),
+            sonuc: r.get(5),
+            mesaj: r.get(6),
+            konu_anahtari: r.get(7),
+            yazan: r.get(8),
+        })
+        .collect();
+    // Gönderen: gönderim kaydı, aynı türden (haciz / haciz dışı) ve ESLESME_GUN içinde gelen ilk eşlenmemiş portal talebine.
+    let mut gonderen: HashMap<(i64, i32), String> = HashMap::new();
+    for g in gonderimler.iter().filter(|g| !g.yazan.trim().is_empty()) {
+        let Some(l) = portal_evrak.get(&g.dosya) else { continue };
+        if let Some((_, no, _)) = l.iter().find(|(gun, no, haciz)| *gun >= g.gun && (*gun - g.gun).num_days() <= ESLESME_GUN && *haciz == g.haciz_mi() && !gonderen.contains_key(&(g.dosya, *no))) {
+            gonderen.insert((g.dosya, *no), g.yazan.clone());
+        }
+    }
+    let gonderen_bul = |dosya: i64, no: Option<i32>| no.and_then(|n| gonderen.get(&(dosya, n)).cloned()).unwrap_or_default();
+
     // 1) Portal haciz talebi zincirleri.
-    for h in hamlar.iter().filter(|h| h.kaynak == "portal" && (h.karar.is_none() || h.karar.as_deref() == Some("belirsiz"))) {
+    for h in hamlar.iter().filter(|h| h.kaynak == "portal") {
         let Some(d) = dosyalar.get(&h.dosya) else { continue };
         let konular: Vec<String> = h.ayrinti["konular"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
         let konu = if konular.is_empty() { Hucre::default().ek("Talebin konusu okunmadı.") } else { Hucre::metin(konular.join(" · ")).ek(konular.join("\n")) };
         let son = if h.bekleme.as_deref() == Some("karar") { h.bek_son } else { h.talep.map(|t| is_gunu_ekle(t, KARAR_IS_GUNU)) };
-        let belirsiz = h.karar.is_some();
-        let anahtar = format!("z:{}:{}:{}", h.dosya, h.talep_no.unwrap_or(0), h.kalem);
-        let grup = tamam_mi(&anahtar, grup_bul(h.talep, son, belirsiz.then_some("belirsiz"), bugun));
-        let kaynak = Hucre::metin(kaynak_etiketi("uyap")).ek(if belirsiz {
+        let karar = h.karar.as_deref().filter(|k| *k != "belirsiz");
+        let oto = karar.and_then(|kr| {
+            let kod = match kr {
+                "kabul" => "kabul",
+                "kismen" => "kismen",
+                "ret" => "ret",
+                "resen" => "resen",
+                _ => "tensip",
+            };
+            h.karar_gunu.or(h.talep).map(|g| (kod, g))
+        });
+        let belirsiz = h.karar.as_deref() == Some("belirsiz");
+        let kaynak_h = Hucre::metin(kaynak_etiketi("uyap")).ek(if oto.is_some() {
+            "Portal haciz talebi evrak listesinde; kararı tensip zaptından okundu."
+        } else if belirsiz {
             "Talepten sonra bir tensip zaptı var ama eki okunamadığı için bu talebe ait olup olmadığı bilinmiyor."
         } else {
             "Portal haciz talebi evrak listesinde; tensip zaptı henüz yok."
         });
-        out.push(satir_yap(h.dosya, d, h.id, &h.kalem, format!("{} haczi", tur_adi(&h.kalem)), konu, h.talep, son, ("uyap", kaynak), grup, bugun, anahtar));
-    }
-
-    if idler.is_empty() {
-        return Ok(out);
-    }
-    // Dosyaların portal talebi günleri (programdan gönderilenin UYAP'ta görülüp görülmediği için).
-    let mut talep_gunleri: HashMap<i64, Vec<NaiveDate>> = HashMap::new();
-    for r in c
-        .query("SELECT dosya_id, evrak_tarihi::date FROM evrak WHERE dosya_id = ANY($1) AND evrak_turu ILIKE 'Avukat Portal%' AND evrak_tarihi IS NOT NULL", &[&idler])
-        .map_err(hata)?
-    {
-        talep_gunleri.entry(r.get(0)).or_default().push(r.get(1));
+        out.extend(k.satir(Talep {
+            dosya: h.dosya,
+            d,
+            zincir: h.id,
+            kalem: h.kalem.clone(),
+            tur_metni: format!("{} haczi", tur_adi(&h.kalem)),
+            konu,
+            talep: h.talep,
+            son,
+            kaynak: "uyap",
+            kaynak_h,
+            bekleyen: grup_bul(h.talep, son, belirsiz.then_some("belirsiz"), bugun),
+            anahtar: format!("z:{}:{}:{}", h.dosya, h.talep_no.unwrap_or(0), h.kalem),
+            oto,
+            gonderen: gonderen_bul(h.dosya, h.talep_no),
+        }));
     }
 
     // 2) Genel / tebligat portal talepleri ve haciz zincirine bağlanmamış tensipler.
@@ -221,7 +463,7 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
     {
         tensipler.entry(r.get(0)).or_default().push((r.get(1), false));
     }
-    // Reddiyat banka ödeme dekontları (para çekme taleplerinin sonucu).
+    // Reddiyat banka ödeme dekontları (hesaba aktarma taleplerinin sonucu).
     let mut dekontlar: HashMap<i64, Vec<(NaiveDate, bool)>> = HashMap::new();
     for r in c
         .query(
@@ -234,6 +476,11 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
     {
         dekontlar.entry(r.get(0)).or_default().push((r.get(1), false));
     }
+    let bagla = |l: Option<&mut Vec<(NaiveDate, bool)>>, gun: NaiveDate| -> Option<NaiveDate> {
+        let t = l?.iter_mut().find(|(g, kullanildi)| !kullanildi && *g >= gun)?;
+        t.1 = true;
+        Some(t.0)
+    };
     for r in c
         .query(
             "SELECT dosya_id, evrak_turu, aciklama, evrak_tarihi::date, birim_evrak_no FROM evrak
@@ -243,69 +490,147 @@ pub fn satirlar<C: GenericClient>(c: &mut C, hamlar: &[Ham], dosyalar: &HashMap<
         )
         .map_err(hata)?
     {
-        let (dosya, tur, aciklama, gun): (i64, String, String, NaiveDate) = (r.get(0), r.get(1), r.get(2), r.get(3));
-        let anahtar = format!("e:{dosya}:{}", r.get::<_, i32>(4));
+        let (dosya, tur, aciklama, gun, no): (i64, String, String, NaiveDate, i32) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
         let Some(d) = dosyalar.get(&dosya) else { continue };
-        if para_cekme_mi(&aciklama) {
-            if let Some(t) = dekontlar.get_mut(&dosya).and_then(|l| l.iter_mut().find(|(g, kullanildi)| !kullanildi && *g >= gun)) {
-                t.1 = true;
-                continue;
-            }
+        let mut oto = None;
+        if hesaba_aktarma_mi(&aciklama) {
+            oto = bagla(dekontlar.get_mut(&dosya), gun).map(|g| ("dekont", g));
         }
-        if let Some(t) = tensipler.get_mut(&dosya).and_then(|l| l.iter_mut().find(|(g, kullanildi)| !kullanildi && *g >= gun)) {
-            t.1 = true;
-            continue;
+        if oto.is_none() {
+            oto = bagla(tensipler.get_mut(&dosya), gun).map(|g| ("tensip", g));
         }
         let ad = tur.trim().trim_start_matches("Avukat Portal").trim().to_string();
         let ad = if ad.is_empty() { "Genel talep".to_string() } else { ad };
         let son = Some(is_gunu_ekle(gun, KARAR_IS_GUNU));
-        let grup = tamam_mi(&anahtar, grup_bul(Some(gun), son, None, bugun));
         let konu = if aciklama.trim().is_empty() { Hucre::default() } else { Hucre::metin(aciklama.trim()).ek(aciklama.trim()) };
-        let kaynak = Hucre::metin(kaynak_etiketi("uyap")).ek("Portal talebi evrak listesinde; sonrasında bağlanabilecek bir tensip zaptı yok.");
-        out.push(satir_yap(dosya, d, 0, "genel", ad, konu, Some(gun), son, ("uyap", kaynak), grup, bugun, anahtar));
+        let kaynak_h = Hucre::metin(kaynak_etiketi("uyap")).ek(match oto {
+            Some(("dekont", _)) => "Portal talebi evrak listesinde; sonrasında reddiyat banka ödeme dekontu geldi.",
+            Some(_) => "Portal talebi evrak listesinde; sonrasında gelen tensip zaptına bağlandı.",
+            None => "Portal talebi evrak listesinde; sonrasında bağlanabilecek bir tensip zaptı yok.",
+        });
+        out.extend(k.satir(Talep {
+            dosya,
+            d,
+            zincir: 0,
+            kalem: "genel".into(),
+            tur_metni: ad,
+            konu,
+            talep: Some(gun),
+            son,
+            kaynak: "uyap",
+            kaynak_h,
+            bekleyen: grup_bul(Some(gun), son, None, bugun),
+            anahtar: format!("e:{dosya}:{no}"),
+            oto,
+            gonderen: gonderen_bul(dosya, Some(no)),
+        }));
     }
 
     // 3) Programdan gönderilen, UYAP evrak listesinde henüz görülmeyen talepler.
-    for r in c
-        .query(
-            "SELECT dosya_id, kalem, konu, (zaman AT TIME ZONE 'Europe/Istanbul')::date, sonuc, mesaj, id, konu_anahtari FROM haciz_talebi_gonderim
-              WHERE dosya_id = ANY($1) AND sonuc IN ('gonderildi', 'belirsiz') ORDER BY zaman",
-            &[&idler],
-        )
-        .map_err(hata)?
-    {
-        let (dosya, kalem, konu, gun, sonuc, mesaj): (i64, String, String, NaiveDate, String, String) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
-        let Some(d) = dosyalar.get(&dosya) else { continue };
-        let anahtar = format!("g:{}", r.get::<_, i64>(6));
-        let grup_kodu: String = r.get(7);
-        if talep_gunleri.get(&dosya).is_some_and(|l| l.iter().any(|g| *g >= gun)) {
+    for g in &gonderimler {
+        let Some(d) = dosyalar.get(&g.dosya) else { continue };
+        if portal_evrak.get(&g.dosya).is_some_and(|l| l.iter().any(|(gun, _, _)| *gun >= g.gun)) {
             continue;
         }
         // Portaldan gönderilen (vekil sunucuda yakalanan, `portal_talep`): talep grubu konu_anahtari'nda.
-        let portal = kalem == "portal";
+        let portal = g.kalem == "portal";
         let tur_metni = if portal {
-            crate::portal_talep::grup_turu(&grup_kodu).to_string()
-        } else if kalem == "talep" {
+            crate::portal_talep::grup_turu(&g.konu_anahtari).to_string()
+        } else if g.kalem == "talep" {
             "Genel talep".to_string()
         } else {
-            format!("{} haczi", tur_adi(&kalem))
+            format!("{} haczi", tur_adi(&g.kalem))
         };
-        let kalem = if kalem == "talep" || portal { "genel".to_string() } else { kalem };
-        let mut konu_h = if konu.trim().is_empty() { Hucre::default() } else { Hucre::metin(konu.trim()).ek(konu.trim()) };
-        if sonuc == "belirsiz" {
-            konu_h = konu_h.ek(format!("Gönderimin UYAP'a ulaştığı kesin değil{}.", if mesaj.trim().is_empty() { String::new() } else { format!(" ({})", mesaj.trim()) }));
+        let kalem = if g.kalem == "talep" || portal { "genel".to_string() } else { g.kalem.clone() };
+        let mut konu_h = if g.konu.trim().is_empty() { Hucre::default() } else { Hucre::metin(g.konu.trim()).ek(g.konu.trim()) };
+        if g.sonuc == "belirsiz" {
+            konu_h = konu_h.ek(format!("Gönderimin UYAP'a ulaştığı kesin değil{}.", if g.mesaj.trim().is_empty() { String::new() } else { format!(" ({})", g.mesaj.trim()) }));
         }
-        let ek = if d.kontrol.is_some_and(|k| k >= gun) {
+        let ek = if d.kontrol.is_some_and(|k| k >= g.gun) {
             "Evrak listesi gönderimden sonra alındı ama talep görünmüyor: UYAP'ta kontrol edin."
         } else {
             "Evrak listesi gönderimden sonra alınmadı: “Haciz durumu…” ya da dosya penceresinde “Dosyayı UYAP'tan al”."
         };
-        let son = Some(is_gunu_ekle(gun, KARAR_IS_GUNU));
-        let grup = tamam_mi(&anahtar, grup_bul(Some(gun), son, Some("gorulmedi"), bugun));
+        let son = Some(is_gunu_ekle(g.gun, KARAR_IS_GUNU));
         let kaynak = if portal { "portal" } else { "program" };
-        out.push(satir_yap(dosya, d, 0, &kalem, tur_metni, konu_h, Some(gun), son, (kaynak, Hucre::metin(kaynak_etiketi(kaynak)).ek(ek)), grup, bugun, anahtar));
+        out.extend(k.satir(Talep {
+            dosya: g.dosya,
+            d,
+            zincir: 0,
+            kalem,
+            tur_metni,
+            konu: konu_h,
+            talep: Some(g.gun),
+            son,
+            kaynak,
+            kaynak_h: Hucre::metin(kaynak_etiketi(kaynak)).ek(ek),
+            bekleyen: grup_bul(Some(g.gun), son, Some("gorulmedi"), bugun),
+            anahtar: format!("g:{}", g.id),
+            oto: None,
+            gonderen: g.yazan.clone(),
+        }));
     }
     Ok(out)
+}
+
+// ── Personel raporu ─────────────────────────────────────────────────────────────────────────────
+
+/// Rapor süzgeci: `rapor_bas` … `rapor_son` (gün dahil) ve `personel` (görünen ad; boşsa herkes).
+#[derive(Debug, Clone)]
+pub struct Rapor {
+    pub bas: NaiveDate,
+    pub son: NaiveDate,
+    pub personel: String,
+}
+
+impl Rapor {
+    pub fn oku(q: &HashMap<String, String>) -> Option<Rapor> {
+        let gun = |a: &str| q.get(a).and_then(|v| crate::icra_veri::tarih::gun_coz(v));
+        let bas = gun("rapor_bas")?;
+        let son = gun("rapor_son").unwrap_or(bas).max(bas);
+        Some(Rapor { bas, son, personel: q.get("personel").map(|p| p.trim().to_string()).unwrap_or_default() })
+    }
+
+    fn aralikta(&self, h: &Hucre) -> bool {
+        let (b, s) = (i64::from(self.bas.num_days_from_ce()), i64::from(self.son.num_days_from_ce()));
+        h.sayi.is_some_and(|n| n >= b && n <= s)
+    }
+
+    /// Satırın rapordaki işi: (gönderildi, sonuçlandı / tamamlandı). Personel seçiliyse gönderen ya da elle
+    /// tamamlayan o kişi olmalı (kendiliğinden sonuçlanma personelin işi sayılmaz).
+    pub fn isi(&self, s: &Satir) -> (bool, bool) {
+        let a = |k: &str| &s.alan[sutun_sirasi(k)];
+        let kim = |k: &str| self.personel.is_empty() || a(k).metin == self.personel;
+        let gonderdi = self.aralikta(a("talep_gunu")) && kim("gonderen");
+        let tamamladi = self.aralikta(a("sonuc_gunu")) && kim("tamamlayan");
+        (gonderdi, tamamladi)
+    }
+
+    /// Excel'deki "Rapordaki iş" metni.
+    pub fn is_metni(&self, s: &Satir) -> String {
+        let (g, t) = self.isi(s);
+        let sonuc = &s.alan[sutun_sirasi("sonuc")];
+        let t_metni = if s.grup == "tamam" { "Elle tamamlandı".to_string() } else { format!("Sonuçlandı ({})", sonuc.metin) };
+        match (g, t) {
+            (true, true) => format!("Gönderildi · {t_metni}"),
+            (true, false) => "Gönderildi".into(),
+            (false, true) => t_metni,
+            (false, false) => String::new(),
+        }
+    }
+}
+
+/// Satırlardaki personel adları (gönderen ve tamamlayan; sıralı, tekil).
+pub fn personeller(satirlar: &[Satir]) -> Vec<String> {
+    let mut l: Vec<String> = satirlar
+        .iter()
+        .flat_map(|s| [s.alan[sutun_sirasi("gonderen")].metin.clone(), s.alan[sutun_sirasi("tamamlayan")].metin.clone()])
+        .filter(|a| !a.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    l.sort_by_key(|a| crate::icra_dosyalar::tr_sira_anahtari(a));
+    l
 }
 
 #[cfg(test)]
@@ -325,11 +650,11 @@ mod tests {
     }
 
     #[test]
-    fn para_cekme() {
-        assert!(para_cekme_mi("Borçlu Tarafından Yapılan Ödemelerin Hesaba Aktarılması, "));
-        assert!(para_cekme_mi("Dosyadaki Avansın İadesi, "));
-        assert!(!para_cekme_mi("Takibin Kesinleşmesi, "));
-        assert!(!para_cekme_mi("İİK.121. Maddeye Göre Yetki Verilmesi, "));
+    fn hesaba_aktarma() {
+        assert!(hesaba_aktarma_mi("Borçlu Tarafından Yapılan Ödemelerin Hesaba Aktarılması, "));
+        assert!(!hesaba_aktarma_mi("Dosyadaki Avansın İadesi, "), "avans iadesi dekontla sonuçlanmış sayılmaz");
+        assert!(!hesaba_aktarma_mi("Takibin Kesinleşmesi, "));
+        assert!(!hesaba_aktarma_mi("İİK.121. Maddeye Göre Yetki Verilmesi, "));
     }
 
     #[test]
@@ -340,5 +665,12 @@ mod tests {
         assert!(!anahtar_gecerli("x:1"));
         assert!(!anahtar_gecerli("z:1'; DROP"));
         assert!(!anahtar_gecerli(""));
+    }
+
+    #[test]
+    fn sutun_duzeni() {
+        for s in &SUTUNLAR {
+            assert!(DUZEN.contains(&s.k), "{} düzende yok", s.k);
+        }
     }
 }

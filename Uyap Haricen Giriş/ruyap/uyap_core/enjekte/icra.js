@@ -1073,7 +1073,7 @@
         ['kesin', 'Kesinleştirme', '2', '2. adım: tebliğ edilen borçlularda kesinleşme ve kesinleştirme talebi'],
         ['sorgu', 'Sorgu', '3', '3. adım: kesinleşen borçluların banka, araç, tapu, SGK… sorguları'],
         ['haciz', 'Haciz', '4', '4. adım: haciz talepleri, kararlar, süreler ve haciz konabilecek varlıklar'],
-        ['talep', 'Taleplerim', '', 'Gönderilmiş ama tensip zaptına henüz bağlanmamış talepler (haciz, genel, programdan gönderilen)']];
+        ['talep', 'Taleplerim', '', 'Gönderilmiş talepler: tensibi beklenenler ve son günlerde sonuçlananlar; personel raporu ve Excel']];
     // Taleplerim ayrı sekme görünür ama Haciz sekmesinin liste altyapısını kullanır (d.sekme 'haciz', görünüm 'talep').
     function anaSekmeOn(k) {
         if (k === 'talep') return d.sekme === 'haciz' && d.hz.gorunum === 'talep';
@@ -8745,7 +8745,8 @@
     // Görünümün açılış süzgeci (Durum sütunu). "Haciz konabilir" açılışta yalnız iş çıkaran varlıkları gösterir:
     // haciz konabilir ve yeniden haciz (düşmüş, kaldırılmış, reddedilmiş); öteki gruplar kartlarından açılır.
     // Taleplerim'de elle tamamlananlar da açılışta gizli ("Elle tamamlandı" kartından açılır, oradan geri alınır).
-    const HZ_ACILIS = { talep: '!eski\ntamam', bekleyen: '!eski', varlik: 'konabilir\nyeniden' };
+    // Taleplerim'de sonuçlananlar da açılışta gizli ("Sonuçlandı" kartından ya da personel raporundan açılır).
+    const HZ_ACILIS = { talep: '!eski\ntamam\nsonuc', bekleyen: '!eski', varlik: 'konabilir\nyeniden' };
     function hzDurum(g) {
         if (!d.hz.durumlar[g]) {
             const st = { gorunum: g, liste: null, acik: null, yazi: '', cizimImzasi: '', turSutun: null };
@@ -8775,7 +8776,90 @@
         st.suzgecler = st.sutun.concat([HZ_TG, SG_KUME, DL_YIL]);
         st.suzgecler.forEach(function(c) { if (st.filtre[c.k] === undefined) st.filtre[c.k] = ''; });
     }
-    function hzSorgusu(sayfasiz) { return 'gorunum=' + d.hz.gorunum + '&' + dlSorgusu(sayfasiz); }
+    function hzSorgusu(sayfasiz) { return 'gorunum=' + d.hz.gorunum + '&' + dlSorgusu(sayfasiz) + talepRaporSorgusu(); }
+    // Taleplerim personel raporu (08.12.2026, kullanıcı: "bir personelin bugün yaptığı işi raporlayabilmesi"): tarih
+    // aralığı ve personel; sunucu o aralıkta gönderilen ve tamamlanan / sonuçlanan talepleri döndürür.
+    function talepRaporSorgusu() {
+        const r = d.hz.gorunum === 'talep' && hzDurum('talep').rapor;
+        if (!r) return '';
+        return '&' + new URLSearchParams({ rapor_bas: r.bas, rapor_son: r.son || r.bas, personel: r.personel || '' }).toString();
+    }
+    function yerelGun(t) {
+        const iki = function(n) { return (n < 10 ? '0' : '') + n; };
+        return t.getFullYear() + '-' + iki(t.getMonth() + 1) + '-' + iki(t.getDate());
+    }
+    function talepRaporAc(r) {
+        const st = hzDurum('talep');
+        const ilk = !st.rapor;
+        st.rapor = r;
+        // Raporda bütün gruplar görünür (sonuçlanan ve elle tamamlananlar dahil); kapatınca açılış süzgecine dönülür.
+        if (ilk) st.filtre.grup = '';
+        st.filtre.sayfa = 1;
+        yukle();
+    }
+    function talepRaporKapat() {
+        const st = hzDurum('talep');
+        st.rapor = null;
+        st.filtre.grup = HZ_ACILIS.talep;
+        st.filtre.sayfa = 1;
+        yukle();
+    }
+    async function talepExcel(dugme) {
+        dugme.disabled = true;
+        try {
+            const r = await fetch(UC + 'taleplerim_excel?' + hzSorgusu(true), { cache: 'no-store', credentials: 'same-origin' });
+            if (!r.ok) { let m = 'Excel hazırlanamadı (' + r.status + ').'; try { m = (await r.json()).error || m; } catch (x) {} throw new Error(m); }
+            const ad = (/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '') || [])[1] || 'Taleplerim.xlsx';
+            const url = URL.createObjectURL(await r.blob());
+            const a = e('a', { href: url, download: ad, 'data-uyap-internal': '1', stil: 'display:none' });
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(function() { URL.revokeObjectURL(url); }, 30000);
+            bildir('Excel indirildi: ' + ad);
+        } catch (x) { bildir(x.message, 'hata'); }
+        dugme.disabled = false;
+    }
+    // Rapor çubuğu: Bugün / Bu hafta / tarih aralığı, personel, özet; Excel (süzgeçteki bütün satırlar) ve
+    // sonuçlananların listede kalacağı gün (büro ayarı).
+    function talepRaporSatiri(l) {
+        const st = hzDurum('talep'), r = st.rapor, tl = (l && l.talep) || {};
+        const bugun = new Date(), bugunG = yerelGun(bugun);
+        const pazartesi = new Date(bugun); pazartesi.setDate(bugun.getDate() - ((bugun.getDay() + 6) % 7));
+        const haftaG = yerelGun(pazartesi);
+        const personel = (r && r.personel) || '';
+        const kisiSec = e('select', { 'aria-label': 'Personel', title: 'Raporu bir personelle sınırla: gönderdiği ve elle tamamladığı talepler. “Herkes”te aralıkta gönderilen ve sonuçlanan bütün talepler.',
+            onchange: function() { talepRaporAc({ bas: (r && r.bas) || bugunG, son: (r && r.son) || bugunG, personel: kisiSec.value }); } },
+            [e('option', { value: '', metin: 'Herkes' })].concat((tl.personeller || []).map(function(p) { return e('option', { value: p, metin: p, selected: p === personel }); })));
+        const bas = e('input', { type: 'date', value: (r && r.bas) || '', 'aria-label': 'Rapor başlangıç günü', title: 'Rapor başlangıç günü' });
+        const son = e('input', { type: 'date', value: (r && r.son) || '', 'aria-label': 'Rapor bitiş günü', title: 'Rapor bitiş günü (boşsa başlangıç günü)' });
+        const aralik = function() { if (bas.value) talepRaporAc({ bas: bas.value, son: son.value && son.value >= bas.value ? son.value : bas.value, personel: kisiSec.value }); };
+        bas.onchange = aralik; son.onchange = aralik;
+        const hazir = function(ad, b, ipucu) {
+            const on = !!(r && r.bas === b && (r.son || r.bas) === bugunG);
+            return e('button', { sinif: 'i-d kucuk' + (on ? ' on' : ''), type: 'button', 'aria-pressed': on ? 'true' : 'false', metin: ad, title: ipucu,
+                onclick: function() { talepRaporAc({ bas: b, son: bugunG, personel: kisiSec.value }); } });
+        };
+        const ozet = tl.rapor ? e('span', { sinif: 'alt', role: 'status', metin: '· ' + sayi(tl.rapor.gonderilen) + ' gönderilen · ' + sayi(tl.rapor.tamamlanan) + (tl.rapor.personel ? ' elle tamamlanan' : ' sonuçlanan / tamamlanan') }) : null;
+        const ayar = tl.ayar || {};
+        const gun = e('input', { type: 'number', min: '1', max: String(ayar.en_cok || 3650), value: String(ayar.sonuc_gun || ''), stil: 'width:64px', 'aria-label': 'Sonuçlananların listede kalacağı gün',
+            title: 'Sonuçlanan ve elle tamamlanan talepler sonuç gününden sonra bu kadar gün listede kalır (büro ayarı). Rapor daha eskiye uzanırsa raporun ilk gününe kadar gösterilir.',
+            onchange: async function() {
+                const n = parseInt(gun.value, 10);
+                try { await istek('talep_ayar', { sonuc_gun: n }); bildir('Sonuçlananlar ' + n + ' gün gösterilecek.', 'tamam'); yukle(); }
+                catch (x) { bildir(x.message, 'hata'); gun.value = String(ayar.sonuc_gun || ''); }
+            } });
+        const excel = e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Excel\'e aktar', title: 'Süzgeçteki bütün satırlar (bütün sayfalar) Excel dosyası olarak indirilir; raporda “Rapordaki iş” sütunu da eklenir.',
+            onclick: function() { talepExcel(excel); } });
+        return e('div', { sinif: 'i-secim hz-rapor', stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 8px' }, [
+            e('b', { metin: 'Personel raporu:' }),
+            hazir('Bugün', bugunG, 'Bugün gönderilen ve sonuçlanan / tamamlanan talepler'),
+            hazir('Bu hafta', haftaG, 'Pazartesiden bugüne gönderilen ve sonuçlanan / tamamlanan talepler'),
+            bas, e('span', { metin: '–' }), son, kisiSec, ozet,
+            r ? e('button', { sinif: 'i-dahasi', type: 'button', metin: 'Raporu kapat', onclick: talepRaporKapat }) : null,
+            e('div', { sinif: 'i-bosluk', stil: 'flex:1' }),
+            excel,
+            e('label', { sinif: 'alt', stil: 'display:inline-flex;gap:4px;align-items:center' }, [e('span', { metin: 'Sonuçlananlar:' }), gun, e('span', { metin: 'gün' })])
+        ]);
+    }
     function hzGorunumSec(g) {
         dlKapat();
         d.hz.gorunum = g;
@@ -8792,7 +8876,7 @@
                 onclick: function() { if (!on) hzGorunumSec(kod); } },
                 [e('span', { metin: ad }), adet[kod] != null ? e('small', { metin: sayi(adet[kod]) }) : null]);
         };
-        if (d.hz.gorunum === 'talep') return e('div', { sinif: 'sg-alt hz-gorunum' }, [e('b', { metin: 'Taleplerim', title: 'Gönderilmiş ama tensip zaptına bağlanmamış talepler' })]);
+        if (d.hz.gorunum === 'talep') return e('div', { sinif: 'sg-alt hz-gorunum' }, [e('b', { metin: 'Taleplerim', title: 'Gönderilmiş talepler: tensibi beklenenler ve son günlerde sonuçlananlar' })]);
         return e('div', { sinif: 'sg-alt hz-gorunum', role: 'tablist', 'aria-label': 'Haciz görünümü' }, [
             dugme('bekleyen', 'Bekleyen süreler', 'Kararı, işlemi, tebligat çıkışı ya da cevabı beklenen haciz adımları ve düşmek üzere olan hacizler'),
             dugme('varlik', 'Haciz konabilir', 'Sorguda bulunan varlıklar: haczi olmayanlar, haczi düşmüş ya da kaldırılmış olanlar; önceki sorguyla karşılaştırma'),
@@ -8833,7 +8917,7 @@
                 tumu.disabled = false;
             } });
         const uzun = (talep
-            ? 'Gönderilmiş ama tensip zaptına bağlanmamış talepler: portal haciz talepleri, genel / tebligat talepleri ve programdan gönderilip UYAP evrak listesinde henüz görülmeyenler. Tensip ancak evrak listesi alınınca görünür: dosyaları seçip “Haciz durumu…” ile evrak listelerini alın. En eski talep üstte.'
+            ? 'Gönderilmiş ama tensip zaptına bağlanmamış talepler: portal haciz talepleri, genel / tebligat talepleri ve programdan gönderilip UYAP evrak listesinde henüz görülmeyenler. Tensip ancak evrak listesi alınınca görünür: dosyaları seçip “Haciz durumu…” ile evrak listelerini alın. En eski talep üstte. Tensibi (hesaba aktarma talebinde dekontu) gelenler “Sonuçlandı” kartındadır; personel raporu ve Excel aşağıdaki çubukta.'
             : bekleyen
             ? 'Süresi beklenen haciz adımları: karar, işlem, tebligat çıkışı, cevap ve düşmek üzere olan hacizler. En çok geciken en üsttedir.'
             : varlik
@@ -8855,6 +8939,8 @@
     // "Tamamlandı" işaretlenir; satır "Elle tamamlandı" grubuna geçer (açılışta gizli), oradan "Geri al" ile döner.
     // Yalnız büro veritabanına yazar; UYAP'a istek atmaz.
     function talepTamamDugmesi(s) {
+        // Tensip / dekont / karar ile kendiliğinden sonuçlanan talepte işaret gerekmez.
+        if (s.grup === 'sonuc') return null;
         const geri = s.grup === 'tamam';
         const b = e('button', { sinif: 'i-d kucuk', type: 'button', stil: 'margin-left:6px', metin: geri ? 'Geri al' : '✓ Tamamlandı',
             title: geri ? 'Elle tamamlandı işaretini kaldırır; talep yeniden bekleyen talepler arasında görünür.'
@@ -8934,7 +9020,8 @@
             gorulmedi: 'Programdan gönderildi ama dosyanın evrak listesinde henüz görülmedi: evrak listesini alın.',
             belirsiz: 'Talepten sonra tensip zaptı var ama eki okunamadığı için bu talebe ait olup olmadığı bilinmiyor.',
             eski: 'Talebi ' + eskiGun + ' günden eski kayıtlar. Açılışta gösterilmez.',
-            tamam: 'Tensip görünmese de işi yapıldığı için elle “Tamamlandı” işaretlenen talepler. Açılışta gösterilmez; satırdaki “Geri al” ile işaret kaldırılır.'
+            tamam: 'Tensip görünmese de işi yapıldığı için elle “Tamamlandı” işaretlenen talepler. Açılışta gösterilmez; satırdaki “Geri al” ile işaret kaldırılır.',
+            sonuc: 'Tensip zaptı (karar) gelen talepler; borçlu ödemelerinin hesaba aktarılması talebinde reddiyat banka ödeme dekontu da sonuçtur. Sonuç gününden sonra ' + (((l && l.talep && l.talep.ayar) || {}).sonuc_gun || 30) + ' gün görünür. Açılışta gösterilmez.'
         });
         // "Haciz konabilir" görünümünün grupları (varlık başına).
         if (varlik) Object.assign(ipuclari, {
@@ -8958,6 +9045,7 @@
         ana.appendChild(sifirKartGizle(e('div', { sinif: 'i-asamalar hz-kartlar', role: 'group', 'aria-label': 'Durum grupları' }, kartlar)));
         const herhangi = hzSuzgecSatiri(ana);
         ana.appendChild(hzSecimSatiri(l, st.gorunum));
+        if (st.gorunum === 'talep') ana.appendChild(talepRaporSatiri(l));
 
         // Tablo
         const basliklar = st.sutun.map(function(c) {
@@ -9000,7 +9088,8 @@
         };
         if (!l || !l.satirlar.length) {
             tablo.appendChild(e('tbody', {}, [e('tr', {}, [e('td', { colspan: String(st.sutun.length + 1), sinif: 'silik', stil: 'text-align:center;padding:26px' },
-                [l ? (st.gorunum === 'talep' && !herhangi ? 'Tensibe bağlanmamış talep yok. '
+                [l ? (st.gorunum === 'talep' && st.rapor ? 'Bu aralıkta rapora girecek talep yok. '
+                    : st.gorunum === 'talep' && !herhangi ? 'Tensibe bağlanmamış talep yok. '
                     : bekleyen && !herhangi ? 'Süresi beklenen haciz adımı yok. '
                     : varlik && !l.genel_toplam ? 'Sorgusu yapılmış borçlu yok: varlıklar Sorgu sekmesinden sorgulandıkça burada görünür. '
                     : 'Bu süzgece uyan kayıt yok. ') : 'Yükleniyor…',

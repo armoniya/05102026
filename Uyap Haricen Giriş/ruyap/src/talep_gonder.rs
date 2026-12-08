@@ -483,7 +483,7 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
         };
         let (kod, mesaj) = kod_mesaj(&s);
         if !ist.onizleme {
-            let yazan = crate::kimlik::ofis_hesabi().unwrap_or_default();
+            let yazan = t.yapan();
             let konu: String = adlar.join(", ").chars().take(400).collect();
             let kodlar: String = ist.satirlar.iter().filter_map(|x| x["kod"].as_i64()).map(|k| k.to_string()).collect::<Vec<_>>().join(",");
             let bag = borclu.bag;
@@ -521,7 +521,7 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
             Err(e) => (Sonuc::Engel(e.clone()), ist.tutar),
         };
         let (kod, mesaj) = kod_mesaj(&s);
-        let yazan = crate::kimlik::ofis_hesabi().unwrap_or_default();
+        let yazan = t.yapan();
         let kayitlar = ist.kayitlar.clone();
         let m2 = mesaj.clone();
         vt(move |c| {

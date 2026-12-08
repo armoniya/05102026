@@ -1732,8 +1732,9 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
         // Haciz sekmesi (`icra_haciz_liste`): zincirlerin listesi (Tümü / Bekleyen süreler) ve süzgeçteki dosyalar.
         ("GET", "haciz_listesi") => crate::icra_haciz_liste::haciz_listesi(c, q, bugun)?,
         ("GET", "haciz_dosya_kimlikleri") => json!(crate::icra_haciz_liste::dosya_kimlikleri(c, q, bugun)?),
-        // Taleplerim: elle "Tamamlandı" işareti ve geri alma (`icra_taleplerim::tamam_yaz`).
-        ("POST", "talep_tamam") => crate::icra_taleplerim::tamam_yaz(c, &teb::metin(g, "anahtar"), tam(g, "dosya")?, g.get("geri").and_then(Value::as_bool).unwrap_or(false))?,
+        // Taleplerim: sonuçlananların listede kalacağı gün (büro ayarı). Elle "Tamamlandı" işareti aşağıda (hesap gerekir).
+        ("GET", "talep_ayar") => crate::icra_taleplerim::ayar(c)?,
+        ("POST", "talep_ayar") => crate::icra_taleplerim::ayar_yaz(c, g)?,
         ("GET", "haciz_dosya") => crate::icra_haciz_liste::dosya_ayrintisi(c, sorgu_tam(q, "dosya")?, bugun)?,
         ("GET", "maas_haczi") => crate::maas_haczi::dosya_maas(c, sorgu_tam(q, "dosya")?, bugun)?,
         // Dosya penceresi: kayıtlı dosya hesabı ve tahsilat / reddiyat (`icra_mali`); UYAP'a gitmez.
@@ -2033,6 +2034,27 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
             Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
         };
     }
+    // Taleplerim Excel'i (personel raporu dahil): ikili yanıt; süzgeç haciz_listesi ile aynı sorgu.
+    if yontem == "GET" && uc == "taleplerim_excel" {
+        let sonuc = tokio::task::spawn_blocking(move || {
+            let mut c = crate::veritabani::baglanti()?;
+            let c: &mut postgres::Client = &mut c;
+            crate::icra_haciz_liste::talep_excel(c, &q, chrono::Local::now().date_naive())
+        })
+        .await;
+        return match sonuc {
+            Ok(Ok(bayt)) => {
+                let mut h = HashMap::new();
+                h.insert("Content-Type".to_string(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string());
+                let ad = format!("Taleplerim_{}.xlsx", chrono::Local::now().format("%Y%m%d_%H%M"));
+                h.insert("Content-Disposition".to_string(), format!("attachment; filename=\"{ad}\""));
+                h.insert("Cache-Control".to_string(), "no-store".to_string());
+                (200, h, bayt)
+            }
+            Ok(Err(e)) => yanit(500, json!({"ok": false, "error": e})),
+            Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
+        };
+    }
     // Excel: ikili yanıt (JSON zarfı yok); dosya istemcinin tarayıcısında indirilir.
     if yontem == "GET" && uc == "tebligatlar_excel" {
         let sonuc = tokio::task::spawn_blocking(move || {
@@ -2069,6 +2091,12 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
         match (yontem.as_str(), uc.as_str()) {
             ("GET", "iletisim_notlari") => return crate::icra_iletisim::oku(&mut *c, sorgu_tam(&q, "dosya")?, hesap.as_deref()).map(Some),
             ("POST", "iletisim_notu") => return crate::icra_iletisim::ekle(&mut *c, &g, hesap.as_deref()).map(Some),
+            // Taleplerim: elle "Tamamlandı" işareti ve geri alma; işaretleyen oturumun hesabı (personel raporu).
+            ("POST", "talep_tamam") => {
+                let yazan = hesap.clone().or_else(crate::kimlik::ofis_hesabi).unwrap_or_default();
+                let dosya = g.get("dosya").and_then(Value::as_i64).filter(|d| *d > 0).ok_or("Dosya kimliği geçersiz.")?;
+                return crate::icra_taleplerim::tamam_yaz(&mut *c, &teb::metin(&g, "anahtar"), dosya, g.get("geri").and_then(Value::as_bool).unwrap_or(false), &yazan).map(Some);
+            }
             _ => {}
         }
         dagit(&mut c, &yontem, &uc, &q, &g)

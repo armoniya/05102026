@@ -639,6 +639,7 @@ pub async fn handle_control(
     query: &str,
     body: &[u8],
     kaynak: Option<&str>,
+    hesap: Option<&str>,
 ) -> (u16, HashMap<String, String>, Vec<u8>) {
     let clean = format!("/{}", path.trim_start_matches('/'));
     let m = method.trim().to_uppercase();
@@ -729,7 +730,7 @@ pub async fn handle_control(
         if !toplu_is_acik() && m == "POST" {
             return json_resp(403, json!({"ok": false, "error": "Toplu işlem şu anda kapalı."}));
         }
-        return crate::icra_guncelle::handle_http(&m, &clean, &qp, body).await;
+        return crate::icra_guncelle::handle_http(&m, &clean, &qp, body, hesap).await;
     }
 
     // 5) /__uyap_agent__/jobs...

@@ -996,6 +996,11 @@ pub struct Kapsam {
 
 /// Zincirleri ve dosyalarını okur; satırları kurar. Yalnız büro veritabanı.
 pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Kapsam, String> {
+    satirlari_oku_rapor(c, bugun, None)
+}
+
+/// `talep_bas`: Taleplerim'de sonuçlananlar bu günden de gösterilsin (personel raporunun ilk günü).
+fn satirlari_oku_rapor<C: GenericClient>(c: &mut C, bugun: NaiveDate, talep_bas: Option<NaiveDate>) -> Result<Kapsam, String> {
     let hamlar: Vec<Ham> = c
         .query(&format!("SELECT {HAM_SUTUNLARI} FROM haciz_zincir z JOIN dosya d ON d.id = z.dosya_id WHERE {UYGUN}"), &[])
         .map_err(hata)?
@@ -1093,7 +1098,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
         out.bekleyen.extend(b);
     }
     out.varlik = crate::icra_haciz_varlik::satirlari_oku(c, &dosyalar, &ozetler, bugun)?;
-    out.talep = crate::icra_taleplerim::satirlar(c, &hamlar, &dosyalar, bugun)?;
+    out.talep = crate::icra_taleplerim::satirlar(c, &hamlar, &dosyalar, bugun, talep_bas)?;
     Ok(out)
 }
 
@@ -1345,6 +1350,7 @@ fn etiket(g: Gorunum, k: &str, d: &str) -> String {
         .to_string(),
         ("degisim", d) => crate::icra_haciz_varlik::degisim_etiketi(d).to_string(),
         ("kaynak", d) if g == Gorunum::Talep => crate::icra_taleplerim::kaynak_etiketi(d).to_string(),
+        ("sonuc", d) if g == Gorunum::Talep => crate::icra_taleplerim::sonuc_etiketi(d).to_string(),
         ("uyari", d) => crate::icra_haciz_varlik::uyari_etiketi(d).to_string(),
         ("acilis_yil" | "acilis_ay", "") => "(tarihsiz)".into(),
         ("acilis_ay", d) => d.parse::<usize>().ok().and_then(|n| AYLAR.get(n.wrapping_sub(1))).map(|a| a.to_string()).unwrap_or_else(|| d.into()),
@@ -1364,17 +1370,28 @@ struct Suzulmus {
     adetler: (usize, usize, usize),
     talep_adet: usize,
     rol_disi: usize,
+    /// Taleplerim: personel raporu (süzgeç) ve satırlardaki personel adları.
+    rapor: Option<crate::icra_taleplerim::Rapor>,
+    personeller: Vec<String>,
 }
 
 fn suzulmus<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: NaiveDate) -> Result<Suzulmus, String> {
     let g = Gorunum::oku(q);
     let f = Filtre::oku(q, g.sutunlar());
-    let mut k = satirlari_oku(c, bugun)?;
+    let rapor = if g == Gorunum::Talep { crate::icra_taleplerim::Rapor::oku(q) } else { None };
+    let mut k = satirlari_oku_rapor(c, bugun, rapor.as_ref().map(|r| r.bas))?;
     k.tumu = crate::icra_listeler::suz(k.tumu, c, f.liste, |s| s.dosya)?;
     k.bekleyen = crate::icra_listeler::suz(k.bekleyen, c, f.liste, |s| s.dosya)?;
     k.varlik = crate::icra_listeler::suz(k.varlik, c, f.liste, |s| s.dosya)?;
     k.talep = crate::icra_listeler::suz(k.talep, c, f.liste, |s| s.dosya)?;
-    let talep_adet = k.talep.iter().filter(|s| s.grup != "eski" && s.grup != "tamam").count();
+    let talep_adet = k.talep.iter().filter(|s| !matches!(s.grup, "eski" | "tamam" | "sonuc")).count();
+    let personeller = if g == Gorunum::Talep { crate::icra_taleplerim::personeller(&k.talep) } else { Vec::new() };
+    if let Some(r) = &rapor {
+        k.talep.retain(|s| {
+            let (gonderdi, tamamladi) = r.isi(s);
+            gonderdi || tamamladi
+        });
+    }
     let adetler = (
         k.tumu.len(),
         k.bekleyen.iter().filter(|s| s.grup != "eski").count(),
@@ -1388,7 +1405,7 @@ fn suzulmus<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: Nai
     };
     let genel_toplam = hepsi.len();
     let (satirlar, sayim) = suz(hepsi, &f, g);
-    Ok(Suzulmus { g, f, satirlar, sayim, genel_toplam, adetler, talep_adet, rol_disi: k.rol_disi })
+    Ok(Suzulmus { g, f, satirlar, sayim, genel_toplam, adetler, talep_adet, rol_disi: k.rol_disi, rapor, personeller })
 }
 
 /// Süzgeçteki satırların dosyaları (listedeki sırayla, tekil): "Haciz durumu…" işinin kapsamı.
@@ -1398,7 +1415,7 @@ pub fn dosya_kimlikleri<C: GenericClient>(c: &mut C, q: &HashMap<String, String>
 }
 
 pub fn haciz_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: NaiveDate) -> Result<Value, String> {
-    let Suzulmus { g, f, satirlar, mut sayim, genel_toplam, adetler, talep_adet, rol_disi } = suzulmus(c, q, bugun)?;
+    let Suzulmus { g, f, satirlar, mut sayim, genel_toplam, adetler, talep_adet, rol_disi, rapor, personeller } = suzulmus(c, q, bugun)?;
     let sutunlar = g.sutunlar();
     let gruplar = g.gruplar();
     let toplam = satirlar.len();
@@ -1412,8 +1429,22 @@ pub fn haciz_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, b
         let liste = secenek_sinirli(say, &|d| etiket(g, a, d), if sinirli { SECENEK_SINIRI } else { usize::MAX });
         secenekler.insert(a.to_string(), Value::Array(liste));
     }
+    let talep = if g == Gorunum::Talep {
+        let rapor = rapor.map(|r| {
+            let (mut gonderilen, mut tamamlanan) = (0, 0);
+            for s in &satirlar {
+                let (a, b) = r.isi(s);
+                gonderilen += usize::from(a);
+                tamamlanan += usize::from(b);
+            }
+            json!({"bas": r.bas.to_string(), "son": r.son.to_string(), "personel": r.personel, "gonderilen": gonderilen, "tamamlanan": tamamlanan})
+        });
+        json!({"ayar": crate::icra_taleplerim::ayar(c)?, "personeller": personeller, "rapor": rapor})
+    } else {
+        Value::Null
+    };
     Ok(json!({
-        "gorunum": g.kod(), "toplam": toplam, "dosya_sayisi": dosya_sayisi, "sayfa": sayfa, "boyut": boyut, "satirlar": dilim,
+        "gorunum": g.kod(), "talep": talep, "toplam": toplam, "dosya_sayisi": dosya_sayisi, "sayfa": sayfa, "boyut": boyut, "satirlar": dilim,
         "secenekler": secenekler, "secenek_siniri": SECENEK_SINIRI, "genel_toplam": genel_toplam,
         "sutunlar": sutunlar.iter().map(|s| json!({"k": s.k, "ad": s.ad, "kodlu": s.kodlu, "sayi": s.sayi, "tarih": s.tarih, "genis": s.genis})).collect::<Vec<_>>(),
         "duzen": g.duzen(),
@@ -1426,6 +1457,36 @@ pub fn haciz_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, b
                        {"kod": "talep", "etiket": "Taleplerim", "adet": talep_adet}],
         "rol_disi": rol_disi, "uzere_gun": UZERE_GUN, "eski_gun": ESKI_BEKLEYIS_GUN, "bugun": bugun.to_string(),
     }))
+}
+
+/// Taleplerim'in Excel çıktısı: süzgeçteki bütün satırlar (sayfalanmaz); rapor süzgeci varsa "Rapordaki iş" sütunu.
+pub fn talep_excel<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: NaiveDate) -> Result<Vec<u8>, String> {
+    let mut q = q.clone();
+    q.insert("gorunum".into(), "talep".into());
+    let s = suzulmus(c, &q, bugun)?;
+    let sutunlar = s.g.sutunlar();
+    let gruplar = s.g.gruplar();
+    let mut basliklar: Vec<&str> = vec!["Daire", "Dosya No", "Borçlu", "Alacaklı", "Durum"];
+    basliklar.extend(sutunlar.iter().map(|c| c.ad));
+    let mut genislik: Vec<u32> = vec![28, 14, 30, 30, 18];
+    genislik.extend(sutunlar.iter().map(|c| if c.genis { 50 } else if c.tarih { 12 } else { 20 }));
+    if s.rapor.is_some() {
+        basliklar.push("Rapordaki iş");
+        genislik.push(30);
+    }
+    let satirlar: Vec<Vec<String>> = s
+        .satirlar
+        .iter()
+        .map(|x| {
+            let mut v = vec![x.birim.clone(), x.dosya_no.clone(), x.borclular.join(", "), x.alacaklilar.join(", "), grup_etiketi(gruplar, x.grup)];
+            v.extend(x.alan.iter().map(|a| a.metin.clone()));
+            if let Some(r) = &s.rapor {
+                v.push(r.is_metni(x));
+            }
+            v
+        })
+        .collect();
+    crate::gerekceli_karar::xlsx_bayt(&basliklar, &satirlar, &genislik)
 }
 
 // ── Testler ──────────────────────────────────────────────────────────────────────────────────────
@@ -1601,6 +1662,63 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     assert_eq!(t["toplam"], 1, "{t}");
     let metin = t["satirlar"][0].to_string();
     assert!(metin.contains("Tebligat talebi") && metin.contains("Tebligat Masrafının Yatırılması") && metin.contains("2026/901"), "{metin}");
+    let a = |l: &Value, k: &str| -> String {
+        let i = crate::icra_taleplerim::SUTUNLAR.iter().position(|s| s.k == k).unwrap();
+        l["satirlar"][0]["alan"][i]["m"].as_str().unwrap_or("").to_string()
+    };
+    assert_eq!(a(&t, "gonderen"), "deneme", "gönderen: vekil sunucudaki hesap");
+
+    // Sonuçlananlar ve personel raporu (08.12.2026). Elle tamamlama işaretleyeni kaydeder.
+    let anahtar = t["satirlar"][0]["a"].as_str().unwrap().to_string();
+    crate::icra_taleplerim::tamam_yaz(c, &anahtar, d1, false, "personel@buro").unwrap();
+    let t = haciz_listesi(c, &q(&[("gorunum", "talep"), ("grup", "tamam")]), bugun).unwrap();
+    assert_eq!(t["toplam"], 1, "{t}");
+    assert_eq!((a(&t, "tamamlayan"), a(&t, "sonuc")), ("personel".to_string(), "Elle tamamlandı".to_string()));
+    assert!(t["talep"]["personeller"].as_array().unwrap().iter().any(|p| p == "personel"), "{}", t["talep"]);
+    // Kararı okunmuş portal haciz talebi (d2, ret) "Sonuçlandı" grubunda; talep sayısına girmez.
+    let s = haciz_listesi(c, &q(&[("gorunum", "talep"), ("grup", "sonuc")]), bugun).unwrap();
+    assert_eq!(s["toplam"], 1, "{s}");
+    assert_eq!(a(&s, "sonuc"), "Ret");
+    // Genel talepler: hesaba aktarma dekontla, avans iadesi yalnız tensiple sonuçlanır.
+    for (no, tur, aciklama, gun_once) in [
+        (9001, "Avukat Portal Genel Talebi", "Borçlu Tarafından Yapılan Ödemelerin Hesaba Aktarılması, ", 5),
+        (9002, "Avukat Portal Genel Talebi", "Dosyadaki Avansın İadesi, ", 5),
+        (9003, "Reddiyat Banka Ödeme Dekontu", "", 3),
+    ] {
+        let zaman = format!("{} 10:00", gun(gun_once));
+        c.execute("INSERT INTO evrak (dosya_id, birim_evrak_no, evrak_turu, aciklama, evrak_tarihi) VALUES ($1, $2, $3, $4, $5::text::timestamp)", &[&d1, &no, &tur, &aciklama, &zaman]).unwrap();
+    }
+    let genel = |c: &mut postgres::Client| -> Vec<(String, String)> {
+        let l = haciz_listesi(c, &q(&[("gorunum", "talep"), ("tur", "genel"), ("kaynak", "uyap")]), bugun).unwrap();
+        let i = |k: &str| crate::icra_taleplerim::SUTUNLAR.iter().position(|s| s.k == k).unwrap();
+        let mut v: Vec<(String, String)> = l["satirlar"].as_array().unwrap().iter().map(|s| (s["alan"][i("konu")]["m"].as_str().unwrap().to_string(), s["grup"].as_str().unwrap().to_string())).collect();
+        v.sort();
+        v
+    };
+    let v = genel(c);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v[0].0.starts_with("Borçlu") && v[0].1 == "sonuc", "hesaba aktarma dekontla sonuçlandı: {v:?}");
+    assert!(v[1].0.starts_with("Dosyadaki Avans") && v[1].1 != "sonuc", "avans iadesi dekontla sonuçlanmaz: {v:?}");
+    c.execute("INSERT INTO evrak (dosya_id, birim_evrak_no, evrak_turu, aciklama, evrak_tarihi) VALUES ($1, 9004, 'Tensip Zaptı', '', $2::text::timestamp)", &[&d1, &format!("{} 10:00", gun(2))]).unwrap();
+    assert_eq!(genel(c)[1].1, "sonuc", "avans iadesi tensiple sonuçlandı");
+    // Rapor: bugün, personel seçili → yalnız onun işi (elle tamamladığı); herkes → bugün gönderilen ve sonuçlananlar.
+    let gunu = bugun.format("%Y-%m-%d").to_string();
+    let r = haciz_listesi(c, &q(&[("gorunum", "talep"), ("rapor_bas", gunu.as_str()), ("rapor_son", gunu.as_str()), ("personel", "personel")]), bugun).unwrap();
+    assert_eq!((r["toplam"].clone(), r["talep"]["rapor"]["tamamlanan"].clone(), r["talep"]["rapor"]["gonderilen"].clone()), (json!(1), json!(1), json!(0)), "{}", r["talep"]);
+    let r = haciz_listesi(c, &q(&[("gorunum", "talep"), ("rapor_bas", gunu.as_str()), ("personel", "deneme")]), bugun).unwrap();
+    assert_eq!((r["toplam"].clone(), r["talep"]["rapor"]["gonderilen"].clone()), (json!(1), json!(1)), "{}", r["talep"]);
+    // Görünme süresi (büro ayarı): 10 gün → 18 gün önceki ret görünmez; rapor 20 gün öncesinden başlarsa görünür.
+    crate::icra_taleplerim::ayar_yaz(c, &json!({"sonuc_gun": 10})).unwrap();
+    assert_eq!(haciz_listesi(c, &q(&[("gorunum", "talep"), ("grup", "sonuc"), ("tur", "banka")]), bugun).unwrap()["toplam"], 0);
+    let r = haciz_listesi(c, &q(&[("gorunum", "talep"), ("rapor_bas", gun(20).as_str()), ("tur", "banka")]), bugun).unwrap();
+    assert_eq!(r["toplam"], 1, "{}", r["talep"]);
+    assert!(crate::icra_taleplerim::ayar_yaz(c, &json!({"sonuc_gun": 0})).is_err());
+    // Excel: süzgeçteki bütün satırlar; raporda "Rapordaki iş" sütunu.
+    let x = talep_excel(c, &q(&[("rapor_bas", gunu.as_str()), ("personel", "personel")]), bugun).unwrap();
+    assert!(x.starts_with(b"PK"), "xlsx (zip) değil");
+    c.execute("DELETE FROM buro_ayar WHERE anahtar = 'taleplerim'", &[]).unwrap();
+    c.execute("DELETE FROM evrak WHERE dosya_id = $1 AND birim_evrak_no BETWEEN 9001 AND 9004", &[&d1]).unwrap();
+    c.execute("DELETE FROM talep_tamam WHERE dosya_id = $1", &[&d1]).unwrap();
     c.execute("DELETE FROM haciz_talebi_gonderim WHERE kalem = 'portal'", &[]).unwrap();
 }
 

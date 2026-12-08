@@ -496,7 +496,7 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
         Sonuc::Engel(m) => ("engel", m.clone()),
         Sonuc::Belirsiz(m) => ("belirsiz", m.clone()),
     };
-    let yazan = crate::kimlik::ofis_hesabi().unwrap_or_default();
+    let yazan = t.yapan();
     let (bag, unvan, anahtar, m2) = (borclu.bag, isv.unvan.clone(), isv.anahtar.clone(), mesaj.clone());
     vt(move |c| {
         c.execute(

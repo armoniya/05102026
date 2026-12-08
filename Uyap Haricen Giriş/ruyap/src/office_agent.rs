@@ -456,7 +456,7 @@ pub async fn handle_uyap_request(
     }
 
     if jobs::is_control_path(&path) {
-        return jobs::handle_control(&method, &path, &query, &body, Some(kaynak)).await;
+        return jobs::handle_control(&method, &path, &query, &body, Some(kaynak), hesap.as_deref()).await;
     }
 
     // DİKKAT: `path` baştaki "/" atılmış hâlde (yukarıda trim_start_matches).

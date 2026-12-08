@@ -285,7 +285,7 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
         Sonuc::Belirsiz(m) => ("belirsiz", m.clone()),
     };
     if !ist.onizleme {
-        let yazan = crate::kimlik::ofis_hesabi().unwrap_or_default();
+        let yazan = t.yapan();
         let konu: String = adlar.join(", ").chars().take(400).collect();
         let anahtar: String = adlar.iter().map(|a| banka_anahtari(a)).collect::<Vec<_>>().join(",").chars().take(400).collect();
         let (bag, m2) = (borclu.bag, mesaj.clone());

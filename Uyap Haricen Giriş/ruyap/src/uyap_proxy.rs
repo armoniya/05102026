@@ -8193,7 +8193,7 @@ async fn proxy_handler(
             format!("LAN:{}", user)
         };
         let (status, out_headers, out_body) =
-            jobs::handle_control(method.as_str(), &full_path, &query, &body, Some(&kaynak)).await;
+            jobs::handle_control(method.as_str(), &full_path, &query, &body, Some(&kaynak), hesap.as_deref()).await;
         return tuple_to_axum_response(status, out_headers, out_body);
     }
 
