@@ -270,7 +270,11 @@ impl Kurucu {
         let mut k = t.kaynak_h;
         k.deger = vec![t.kaynak.to_string()];
         let sonuc_h = match sonuc {
-            Some((kod, _)) => Hucre::kodlu(sonuc_etiketi(kod), kod).ton("iyi"),
+            Some((kod, _)) => Hucre::kodlu(sonuc_etiketi(kod), kod).ton(match kod {
+                "ret" => "kritik",
+                "kismen" => "uyari",
+                _ => "iyi",
+            }),
             None => Hucre { deger: vec![String::new()], ..Hucre::default() },
         };
         let sonuc_gunu = Hucre::tarih(sonuc.map(|(_, g)| g));
@@ -341,6 +345,81 @@ impl Gonderim {
             _ => true,
         }
     }
+}
+
+/// Haciz zincirine bağlanmamış tensip zaptı (genel / tebligat talebinin sonucu olabilir).
+#[derive(Debug, Clone)]
+struct GenelTensip {
+    gun: NaiveDate,
+    /// kabul | ret | kismen | resen | tensip (karar açıklamada yazmıyor).
+    karar: &'static str,
+    /// Ekindeki ilişkili talebin adının kökleri (boş: ek yok / talep adı yazmıyor).
+    kokler: Vec<String>,
+    kullanildi: bool,
+}
+
+impl GenelTensip {
+    /// Ekinde haciz kalemi yazan (haciz talebinin) tensip `None`.
+    fn kur(gun: NaiveDate, aciklama: &str, ek_adlari: &[String]) -> Option<GenelTensip> {
+        let mut ad = String::new();
+        for ek in ek_adlari {
+            let Some((tur, ayrinti, kalemler)) = crate::icra_haciz_evrak::tensip_eki(ek) else { continue };
+            if !kalemler.is_empty() {
+                return None;
+            }
+            // "Genel Haciz Talebi" bütün portal taleplerinin ortak adıdır: talebi ayrıntı söyler.
+            let genel = crate::icra_tebligat::tr_kucuk(&tur).trim() == "genel haciz talebi";
+            ad = if genel { ayrinti } else { format!("{tur} {ayrinti}") };
+            break;
+        }
+        let karar = match crate::icra_haciz_evrak::karar_kodu(aciklama) {
+            "belirsiz" => "tensip",
+            k => k,
+        };
+        Some(GenelTensip { gun, karar, kokler: kokler(&ad), kullanildi: false })
+    }
+}
+
+/// Talep adının karşılaştırma kökleri: Türkçe küçük harf, 4 harften uzun sözcüklerin ilk 5 harfi; ortak sözcükler
+/// ("talebi", "genel" …) atılır. "Haciz Kaldırma Talebi" → haciz, kaldi; "Dosyanın İşlemden Kaldırılması" → dosya,
+/// islem, kaldi.
+fn kokler(ad: &str) -> Vec<String> {
+    const ORTAK: [&str; 6] = ["taleb", "talep", "genel", "ilisk", "karar", "tensi"];
+    let k = crate::icra_tebligat::tr_kucuk(ad);
+    let mut out: Vec<String> = Vec::new();
+    for s in k.split(|c: char| !c.is_alphanumeric()).filter(|s| s.chars().count() >= 4) {
+        let kok: String = s.chars().take(5).collect();
+        if !ORTAK.contains(&kok.as_str()) && !out.contains(&kok) {
+            out.push(kok);
+        }
+    }
+    out
+}
+
+/// Genel talebi (gün, açıklama) talepten sonra (aynı gün dahil) gelen kullanılmamış bir tensibe bağlar. Önce ekindeki
+/// talep adı açıklamayla en çok kök paylaşan tensip (eşitlikte en eskisi); yoksa ekinde talep adı yazmayan en eski
+/// tensip. Açıklamada karşılaştırılacak sözcük yoksa en eski tensip (eski davranış). Sıraya göre bağlamak yanlış
+/// sonuç veriyordu (09.12.2026, kullanıcı: reddedilen talep "Sonuçlandı"ya düşmüyor, sonucu "Ret" görünmüyor): haciz
+/// kaldırma talebinin reddi, ondan önce gönderilmiş başka bir talebe bağlanabiliyordu.
+fn tensip_bagla(l: &mut [GenelTensip], gun: NaiveDate, aciklama: &str) -> Option<(&'static str, NaiveDate)> {
+    let talep = kokler(aciklama);
+    let adaylar = || l.iter().enumerate().filter(|(_, t)| !t.kullanildi && t.gun >= gun);
+    let puan = |t: &GenelTensip| t.kokler.iter().filter(|k| talep.contains(k)).count();
+    let secilen = if talep.is_empty() {
+        adaylar().map(|(i, _)| i).next()
+    } else {
+        let mut en: Option<(usize, usize)> = None;
+        for (i, t) in adaylar() {
+            let p = puan(t);
+            if p > 0 && en.is_none_or(|(_, ep)| p > ep) {
+                en = Some((i, p));
+            }
+        }
+        en.map(|(i, _)| i).or_else(|| adaylar().find(|(_, t)| t.kokler.is_empty()).map(|(i, _)| i))
+    }?;
+    let t = &mut l[secilen];
+    t.kullanildi = true;
+    Some((t.karar, t.gun))
 }
 
 /// Taleplerim satırları. `hamlar`: kapsamdaki haciz zincirleri; `dosyalar`: listede gösterilebilen dosyalar.
@@ -470,10 +549,12 @@ pub fn satirlar<C: GenericClient>(
     }
 
     // 2) Genel / tebligat portal talepleri ve haciz zincirine bağlanmamış tensipler.
-    let mut tensipler: HashMap<i64, Vec<(NaiveDate, bool)>> = HashMap::new();
+    // Tensibin kararı açıklamasında ("Karar/ Red"), ilişkili talep ekinin adında yazar (evrak listesinden; belge
+    // indirilmez). Ekinde haciz kalemi yazan tensip haciz talebinindir: genel talebe bağlanmaz.
+    let mut tensipler: HashMap<i64, Vec<GenelTensip>> = HashMap::new();
     for r in c
         .query(
-            "SELECT e.dosya_id, e.evrak_tarihi::date FROM evrak e
+            "SELECT e.dosya_id, e.evrak_tarihi::date, coalesce(e.aciklama, ''), e.ekler FROM evrak e
               WHERE e.dosya_id = ANY($1) AND e.evrak_turu ILIKE 'Tensip%' AND e.evrak_tarihi IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM haciz_zincir z WHERE z.dosya_id = e.dosya_id AND z.tensip_evrak_no = e.birim_evrak_no)
               ORDER BY e.evrak_tarihi, e.birim_evrak_no",
@@ -481,7 +562,11 @@ pub fn satirlar<C: GenericClient>(
         )
         .map_err(hata)?
     {
-        tensipler.entry(r.get(0)).or_default().push((r.get(1), false));
+        let ekler: Option<Value> = r.get(3);
+        let ek_adlari: Vec<String> =
+            ekler.as_ref().and_then(Value::as_array).map(|a| a.iter().filter_map(|k| k["ad"].as_str()).map(str::to_string).collect()).unwrap_or_default();
+        let Some(t) = GenelTensip::kur(r.get(1), &r.get::<_, String>(2), &ek_adlari) else { continue };
+        tensipler.entry(r.get(0)).or_default().push(t);
     }
     // Reddiyat banka ödeme dekontları (hesaba aktarma taleplerinin sonucu).
     let mut dekontlar: HashMap<i64, Vec<(NaiveDate, bool)>> = HashMap::new();
@@ -521,7 +606,7 @@ pub fn satirlar<C: GenericClient>(
             oto = bagla(dekontlar.get_mut(&dosya), gun).map(|g| ("dekont", g));
         }
         if oto.is_none() {
-            oto = bagla(tensipler.get_mut(&dosya), gun).map(|g| ("tensip", g));
+            oto = tensipler.get_mut(&dosya).and_then(|l| tensip_bagla(l, gun, &aciklama));
         }
         let ad = tur.trim().trim_start_matches("Avukat Portal").trim().to_string();
         let ad = if ad.is_empty() { "Genel talep".to_string() } else { ad };
@@ -529,7 +614,8 @@ pub fn satirlar<C: GenericClient>(
         let konu = if aciklama.trim().is_empty() { Hucre::default() } else { Hucre::metin(aciklama.trim()).ek(aciklama.trim()) };
         let kaynak_h = Hucre::metin(kaynak_etiketi("uyap")).ek(match oto {
             Some(("dekont", _)) => "Portal talebi evrak listesinde; sonrasında reddiyat banka ödeme dekontu geldi.",
-            Some(_) => "Portal talebi evrak listesinde; sonrasında gelen tensip zaptına bağlandı.",
+            Some(("tensip", _)) => "Portal talebi evrak listesinde; sonrasında gelen tensip zaptına bağlandı (kararı evrak listesinde yazmıyor).",
+            Some(_) => "Portal talebi evrak listesinde; sonrasında gelen tensip zaptına bağlandı, kararı tensibin açıklamasından.",
             None => "Portal talebi evrak listesinde; sonrasında bağlanabilecek bir tensip zaptı yok.",
         });
         out.extend(k.satir(Talep {
@@ -694,6 +780,30 @@ mod tests {
         assert!(!hesaba_aktarma_mi("Dosyadaki Avansın İadesi, "), "avans iadesi dekontla sonuçlanmış sayılmaz");
         assert!(!hesaba_aktarma_mi("Takibin Kesinleşmesi, "));
         assert!(!hesaba_aktarma_mi("İİK.121. Maddeye Göre Yetki Verilmesi, "));
+    }
+
+    /// Genel talep tensibe ekindeki talep adıyla bağlanır; karar açıklamadan; haciz tensibi genel talebe bağlanmaz.
+    #[test]
+    fn genel_tensip_eslesme() {
+        let g = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let ek = |s: &str| vec![format!("Kararla İlişkili Tensip - {s}")];
+        assert!(GenelTensip::kur(g(1), "Karar/Kabul", &ek("Genel Haciz Talebi-Banka Haczi Talebi, ")).is_none());
+        let mut l = vec![
+            GenelTensip::kur(g(3), "Karar/Kabul", &ek("Genel Haciz Talebi-Takibin Kesinleşmesi")).unwrap(),
+            GenelTensip::kur(g(4), "Karar/ Red", &ek("Haciz Kaldırma Talebi")).unwrap(),
+            GenelTensip::kur(g(5), "Karar/ Red", &ek("Genel Haciz Talebi-Dosyanın İşlemden Kaldırılması")).unwrap(),
+            GenelTensip::kur(g(6), "", &[]).unwrap(),
+        ];
+        // Sırayla bağlansaydı haciz kaldırma talebi 3 Aralık'taki kesinleşme tensibini (kabul) alırdı.
+        assert_eq!(tensip_bagla(&mut l, g(2), "Haciz Kaldırma Talebi, "), Some(("ret", g(4))));
+        assert_eq!(tensip_bagla(&mut l, g(2), "Dosyanın İşlemden Kaldırılması, "), Some(("ret", g(5))));
+        assert_eq!(tensip_bagla(&mut l, g(2), "Takibin Kesinleşmesi, "), Some(("kabul", g(3))));
+        // Eşi olmayan talep, ekinde talep adı yazmayan tensibe (kararı bilinmiyor).
+        assert_eq!(tensip_bagla(&mut l, g(2), "Dosyadaki Avansın İadesi, "), Some(("tensip", g(6))));
+        assert_eq!(tensip_bagla(&mut l, g(2), "Takibin Kesinleşmesi, "), None);
+        // Talepten önceki tensip bağlanmaz; açıklamasız talep en eskiye.
+        let mut l = vec![GenelTensip::kur(g(1), "Karar/Kabul", &[]).unwrap(), GenelTensip::kur(g(8), "Karar/ Kısmen Kabul", &ek("Haciz Kaldırma Talebi")).unwrap()];
+        assert_eq!(tensip_bagla(&mut l, g(2), ""), Some(("kismen", g(8))));
     }
 
     #[test]

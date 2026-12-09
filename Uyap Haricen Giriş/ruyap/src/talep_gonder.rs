@@ -376,10 +376,12 @@ async fn talep_gonder<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut Stri
     if !udf_mu(st, &udf) {
         return Ok((Red(format!("UYAP talep evrakını hazırlamadı (HTTP {st}): {}", kisalt(&udf))), adlar, Some(tutar), String::new()));
     }
-    let metin = crate::udf_oku::oku(&udf).map(|x| x.metin).unwrap_or_default();
+    // UYAP evrakı çoğunlukla zip (UDF) verir, kimi zaman düz XML: `udf_mu` ikisini de kabul ettiğinden okuma da ikisini okur.
+    let metin = crate::udf_oku::oku_her_bicim(&udf).map(|x| x.metin).unwrap_or_default();
     let ozet: String = metin.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(900).collect();
     if ozet.chars().count() < 20 {
-        return Ok((Red("UYAP'ın hazırladığı evrakın metni okunamadı; gönderilmedi".into()), adlar, Some(tutar), ozet));
+        let yer = okunamayan_evraki_sakla(dosya_no, &udf).map(|p| format!(" Evrak incelenmek üzere saklandı: {}", p.display())).unwrap_or_default();
+        return Ok((Red(format!("UYAP'ın hazırladığı evrakın metni okunamadı; gönderilmedi.{yer}")), adlar, Some(tutar), ozet));
     }
     if ist.onizleme {
         return Ok((Engel("önizleme: talep hazırlandı, gönderilmedi".into()), adlar, Some(tutar), ozet));
@@ -399,6 +401,17 @@ async fn talep_gonder<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut Stri
         Err(e) => return Err(e),
     };
     Ok((s, adlar, Some(tutar), ozet))
+}
+
+/// Metni okunamayan talep evrakını `CokluUyap/tani/` altına yazar (hatanın nedeni ancak evrakın kendisinden anlaşılır).
+fn okunamayan_evraki_sakla(dosya_no: &str, bayt: &[u8]) -> Option<std::path::PathBuf> {
+    let dizin = crate::veritabani::kok_dizin().join("tani");
+    std::fs::create_dir_all(&dizin).ok()?;
+    let uzanti = if bayt.starts_with(b"PK") { "udf" } else { "xml" };
+    let ad = format!("talep_{}_{}.{uzanti}", dosya_no.replace(['/', '\\'], "_"), chrono::Local::now().format("%Y%m%d_%H%M%S"));
+    let yol = dizin.join(ad);
+    std::fs::write(&yol, bayt).ok()?;
+    Some(yol)
 }
 
 async fn odeme_listesi_oku<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut String, etiket: &str) -> Result<Option<Vec<Value>>, String> {

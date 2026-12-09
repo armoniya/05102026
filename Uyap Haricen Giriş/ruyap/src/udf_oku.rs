@@ -34,9 +34,22 @@ impl Udf {
 /// UDF dosyasını (zip) okur. Zip değilse ya da `content.xml` yoksa / çözülemiyorsa `None`.
 pub fn oku(bayt: &[u8]) -> Option<Udf> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bayt)).ok()?;
-    let mut xml = String::new();
-    zip.by_name("content.xml").ok()?.read_to_string(&mut xml).ok()?;
-    coz(&xml)
+    let mut bayt = Vec::new();
+    zip.by_name("content.xml").ok()?.read_to_end(&mut bayt).ok()?;
+    coz(&metne_cevir(&bayt))
+}
+
+/// `content.xml` baytlarını metne çevirir: UTF-8 (BOM'lu ya da BOM'suz), UTF-16 (BOM'lu); UTF-8 olmayan tek baytlı
+/// metin Türkçe kod sayfası (windows-1254 / ISO-8859-9) sayılır. Eskiden yalnız geçerli UTF-8 okunuyordu; UYAP'ın
+/// hazırladığı bir talep evrakı (haciz kaldırma, 09.12.2026) "metni okunamadı" diye gönderilmemişti.
+fn metne_cevir(bayt: &[u8]) -> String {
+    if let Some((kod, bom)) = encoding_rs::Encoding::for_bom(bayt) {
+        return kod.decode_without_bom_handling(&bayt[bom..]).0.into_owned();
+    }
+    match std::str::from_utf8(bayt) {
+        Ok(s) => s.to_string(),
+        Err(_) => encoding_rs::WINDOWS_1254.decode_without_bom_handling(bayt).0.into_owned(),
+    }
 }
 
 /// UDF'yi iki biçimde de okur: zip paketi (olağan) ya da düz XML (`content.xml`in kendisi; UYAP bazı evrakı böyle
@@ -44,14 +57,27 @@ pub fn oku(bayt: &[u8]) -> Option<Udf> {
 pub fn oku_her_bicim(bayt: &[u8]) -> Option<Udf> {
     oku(bayt).or_else(|| {
         let bas = String::from_utf8_lossy(&bayt[..bayt.len().min(512)]).to_lowercase();
-        (bas.contains("<template") || bas.contains("<content")).then(|| coz(String::from_utf8_lossy(bayt).trim_start_matches('\u{feff}'))).flatten()
+        (bas.contains("<template") || bas.contains("<content")).then(|| coz(&metne_cevir(bayt))).flatten()
     })
 }
 
 /// `content.xml` metnini çözer.
 pub fn coz(xml: &str) -> Option<Udf> {
     let secenek = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(xml, secenek).ok()?;
+    let doc = match roxmltree::Document::parse_with_options(xml, secenek) {
+        Ok(d) => d,
+        // XML 1.0'da yasak denetim karakteri (ör. sayfa sonu \x0c) ya da bozuk bir öğe yüzünden ayrıştırılamayan
+        // belgede yalnız metin (`<content>` CDATA'sı) alınır; veri alanı çıkarılmaz.
+        Err(_) => {
+            let temiz: String = xml.chars().filter(|&c| c >= ' ' || matches!(c, '\t' | '\n' | '\r')).collect();
+            if temiz.len() != xml.len() {
+                if let Some(u) = coz(&temiz) {
+                    return Some(u);
+                }
+            }
+            return kaba_metin(xml).map(|metin| Udf { metin, alanlar: Vec::new() });
+        }
+    };
     let kok = doc.root_element();
     let sablon: String = kok.children().find(|n| n.has_tag_name("content")).map(|n| n.children().filter_map(|c| c.text()).collect()).unwrap_or_default();
     // Veri alanları: <data> altındaki yaprak öğeler (gruplar düzleşir).
@@ -86,6 +112,15 @@ pub fn coz(xml: &str) -> Option<Udf> {
     }
     metin.push_str(&String::from_utf16_lossy(&birimler[konum..]));
     Some(Udf { metin, alanlar })
+}
+
+/// Ayrıştırılamayan XML'den `<content><![CDATA[ … ]]></content>` metnini düz arayarak alır.
+fn kaba_metin(xml: &str) -> Option<String> {
+    let bas = xml.find("<content")?;
+    let cdata = bas + xml[bas..].find("<![CDATA[")? + "<![CDATA[".len();
+    let son = cdata + xml[cdata..].find("]]>")?;
+    let metin = xml[cdata..son].trim();
+    (!metin.is_empty()).then(|| metin.to_string())
 }
 
 #[cfg(test)]
@@ -135,6 +170,29 @@ kararAciklama
         assert_eq!(u.metin, "T.C.\nDENİZLİ İCRA DAİRESİ\nDosya No: 2026/1\nBorçlu: ÖRNEK BİR\nÖRNEK İKİ\nDosya ve 01/02/2026 tarihli talep incelendi.\nŞükrü");
         // Zip'ten okuma.
         assert_eq!(oku(&deneme_udf(xml)).unwrap().alan("il_Ilce"), Some("DENİZLİ"));
+    }
+
+    /// UTF-8 olmayan (windows-1254) content.xml, yasak denetim karakteri, düz XML ve ayrıştırılamayan XML de okunur.
+    #[test]
+    fn dayanikli_okuma() {
+        let xml = "<template><content><![CDATA[Haciz kaldırma talebimizdir. Şükrü]]></content></template>";
+        let (tr, _, _) = encoding_rs::WINDOWS_1254.encode(xml);
+        assert_eq!(oku(&deneme_udf_bayt(&tr)).unwrap().metin, "Haciz kaldırma talebimizdir. Şükrü");
+        let bom = [&[0xEF, 0xBB, 0xBF][..], xml.as_bytes()].concat();
+        assert_eq!(oku(&deneme_udf_bayt(&bom)).unwrap().metin, "Haciz kaldırma talebimizdir. Şükrü");
+        let sayfa = "<template><content><![CDATA[Birinci sayfa\x0cİkinci sayfa]]></content><data><a>1</a></data></template>";
+        let u = oku(&deneme_udf_bayt(sayfa.as_bytes())).unwrap();
+        assert_eq!((u.metin.as_str(), u.alan("a")), ("Birinci sayfaİkinci sayfa", Some("1")));
+        assert_eq!(oku_her_bicim(xml.as_bytes()).unwrap().metin, "Haciz kaldırma talebimizdir. Şükrü");
+        assert_eq!(coz("<template><content><![CDATA[Metin & burada]]></content><x></template>").unwrap().metin, "Metin & burada");
+    }
+
+    fn deneme_udf_bayt(icerik: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(icerik).unwrap();
+        z.finish().unwrap().into_inner()
     }
 
     /// Serbest metinli belge: veri yok, CDATA metnin kendisi. Bozuk girdi `None`.
