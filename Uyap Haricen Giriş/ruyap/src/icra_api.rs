@@ -1978,6 +1978,34 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
 /// `/__cu__/veri/…` isteği. `capraz_site`: tarayıcı isteğin başka bir siteden geldiğini bildirdi
 /// (yazma istekleri o zaman reddedilir).
 /// `hesap`: isteğin sahibi (kimlik.rs); yalnız iletişim notunu yazanı belirlemek için kullanılır (uçlar büroya açık).
+/// Günlük iş raporunu açan: (hesap, yönetici mi). Hesap istekten (vekil sunucu / tünel), yoksa bu bilgisayarda girişli
+/// hesap. Büroda kaydı olmayan hesap üye sayılır; pasif hesap reddedilir.
+fn rapor_yetkisi<C: GenericClient>(c: &mut C, hesap: Option<&str>) -> Result<(String, bool), String> {
+    let h = hesap.map(str::to_string).or_else(crate::kimlik::ofis_hesabi).map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+    let h = h.ok_or("Oturum hesabı bilinmiyor: raporu görmek için programa giriş yapın.")?;
+    let kayit: Option<(bool, bool)> =
+        c.query_opt("SELECT aktif, rol = 'yonetici' FROM kullanici WHERE hesap_adi = $1", &[&h]).map_err(hata)?.map(|r| (r.get(0), r.get(1)));
+    match kayit {
+        Some((false, _)) => Err("Bu hesap büroda pasif; raporu göremez.".into()),
+        Some((true, y)) => Ok((h, y)),
+        None => Ok((h, false)),
+    }
+}
+
+/// Rapor ekranının yetki bilgisi: kim, yönetici mi; yöneticiye seçilebilecek personel listesi.
+fn rapor_yetki_json<C: GenericClient>(c: &mut C, ben: &str, yonetici: bool) -> Result<Value, String> {
+    let personeller: Vec<Value> = if yonetici {
+        c.query("SELECT hesap_adi, ad FROM kullanici WHERE aktif ORDER BY ad, hesap_adi", &[])
+            .map_err(hata)?
+            .iter()
+            .map(|r| json!({"hesap": r.get::<_, String>(0), "ad": r.get::<_, String>(1)}))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(json!({"ben": ben, "yonetici": yonetici, "personeller": personeller}))
+}
+
 pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_site: bool, hesap: Option<&str>) -> Yanit {
     let yontem = method.trim().to_uppercase();
     let uc = path.trim_start_matches('/').trim_start_matches(ON_EK).trim_matches('/').to_string();
@@ -2057,6 +2085,47 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
             Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
         };
     }
+    // Günlük iş raporunun PDF'i (gunluk_rapor.rs): ekrandaki raporla aynı kapsam ve yetki; `gun` verilirse arşivden.
+    // `kok`: istemcinin adresi (location.origin); PDF'teki dosya bağlantıları oraya gider.
+    if yontem == "GET" && uc == "gunluk_rapor_pdf" {
+        let hesap = hesap.map(str::to_string);
+        let sonuc = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
+            let mut c = crate::veritabani::baglanti()?;
+            let c: &mut postgres::Client = &mut c;
+            let (ben, yonetici) = rapor_yetkisi(c, hesap.as_deref())?;
+            let bugun = chrono::Local::now().date_naive();
+            let v = match q.get("gun").filter(|g| !g.trim().is_empty()) {
+                Some(g) => {
+                    let gun = crate::icra_veri::tarih::gun_coz(g).ok_or("Gün anlaşılamadı.")?;
+                    let goren = if yonetici { q.get("personel").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) } else { Some(ben.clone()) };
+                    let v = crate::gunluk_rapor::arsiv_oku(c, gun, None)?.ok_or("Bu günün arşivi yok.")?;
+                    crate::gunluk_rapor::suz(v, goren.as_deref())
+                }
+                None => {
+                    let mut k = crate::gunluk_rapor::Kapsam::oku(&q, bugun)?;
+                    if !yonetici {
+                        k.personel = Some(ben.clone());
+                    }
+                    k.bakan = Some(ben);
+                    crate::gunluk_rapor::rapor(c, &k, bugun)?
+                }
+            };
+            let ad = format!("Gunluk_Is_Raporu_{}.pdf", v["bas"].as_str().unwrap_or(""));
+            Ok((crate::gunluk_rapor::pdf(&v, q.get("kok").map(String::as_str).unwrap_or(""))?, ad))
+        })
+        .await;
+        return match sonuc {
+            Ok(Ok((bayt, ad))) => {
+                let mut h = HashMap::new();
+                h.insert("Content-Type".to_string(), "application/pdf".to_string());
+                h.insert("Content-Disposition".to_string(), format!("attachment; filename=\"{ad}\""));
+                h.insert("Cache-Control".to_string(), "no-store".to_string());
+                (200, h, bayt)
+            }
+            Ok(Err(e)) => yanit(400, json!({"ok": false, "error": e})),
+            Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
+        };
+    }
     // Excel: ikili yanıt (JSON zarfı yok); dosya istemcinin tarayıcısında indirilir.
     if yontem == "GET" && uc == "tebligatlar_excel" {
         let sonuc = tokio::task::spawn_blocking(move || {
@@ -2093,6 +2162,44 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
         match (yontem.as_str(), uc.as_str()) {
             ("GET", "iletisim_notlari") => return crate::icra_iletisim::oku(&mut *c, sorgu_tam(&q, "dosya")?, hesap.as_deref()).map(Some),
             ("POST", "iletisim_notu") => return crate::icra_iletisim::ekle(&mut *c, &g, hesap.as_deref()).map(Some),
+            // Günlük iş raporu (gunluk_rapor.rs): yönetici herkesi ya da seçtiği kişiyi, üye yalnız kendini görür.
+            ("GET", "gunluk_rapor") => {
+                let (ben, yonetici) = rapor_yetkisi(&mut *c, hesap.as_deref())?;
+                let bugun = chrono::Local::now().date_naive();
+                let mut k = crate::gunluk_rapor::Kapsam::oku(&q, bugun)?;
+                if !yonetici {
+                    k.personel = Some(ben.clone());
+                }
+                k.bakan = Some(ben.clone());
+                let mut v = crate::gunluk_rapor::rapor(&mut *c, &k, bugun)?;
+                v["yetki"] = rapor_yetki_json(&mut *c, &ben, yonetici)?;
+                return Ok(Some(v));
+            }
+            ("GET", "gunluk_rapor_arsiv") => {
+                let (ben, yonetici) = rapor_yetkisi(&mut *c, hesap.as_deref())?;
+                let goren = (!yonetici).then_some(ben.as_str());
+                let mut v = match q.get("gun").filter(|g| !g.trim().is_empty()) {
+                    Some(g) => {
+                        let gun = crate::icra_veri::tarih::gun_coz(g).ok_or("Gün anlaşılamadı.")?;
+                        let mut v = crate::gunluk_rapor::arsiv_oku(&mut *c, gun, goren)?.ok_or("Bu günün arşivi yok.")?;
+                        // Yönetici arşivde de tek kişiyi seçebilir.
+                        if let Some(p) = q.get("personel").filter(|p| yonetici && !p.trim().is_empty()) {
+                            v = crate::gunluk_rapor::suz(v, Some(p.trim()));
+                        }
+                        v
+                    }
+                    None => crate::gunluk_rapor::arsiv_listesi(&mut *c, goren)?,
+                };
+                v["yetki"] = rapor_yetki_json(&mut *c, &ben, yonetici)?;
+                return Ok(Some(v));
+            }
+            ("POST", "gunluk_rapor_ayar") => {
+                let (_, yonetici) = rapor_yetkisi(&mut *c, hesap.as_deref())?;
+                if !yonetici {
+                    return Err("Arşiv saatini yalnız yönetici değiştirebilir.".into());
+                }
+                return crate::gunluk_rapor::arsiv_saati_yaz(&mut *c, &teb::metin(&g, "arsiv_saati")).map(Some);
+            }
             // Taleplerim: elle "Tamamlandı" işareti ve geri alma; işaretleyen oturumun hesabı (personel raporu).
             ("POST", "talep_tamam") => {
                 let yazan = hesap.clone().or_else(crate::kimlik::ofis_hesabi).unwrap_or_default();

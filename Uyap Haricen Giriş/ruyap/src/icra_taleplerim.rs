@@ -42,7 +42,7 @@ use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use postgres::GenericClient;
 use serde_json::{json, Value};
 
-use crate::icra_haciz_liste::{genis, kod, sayi, tarih, tur_adi, tur_grubu, DosyaBilgi, Ham, Hucre, Satir, Sutun, ESKI_BEKLEYIS_GUN};
+use crate::icra_haciz_liste::{genis, kod, sayi, tarih, tur_adi, tur_grubu, DosyaBilgi, Ham, Hucre, Satir, Sutun, TalepBag, ESKI_BEKLEYIS_GUN};
 use crate::icra_sorgu_liste::kume_bul;
 
 fn hata(e: impl std::fmt::Display) -> String {
@@ -139,6 +139,11 @@ fn sutun_sirasi(k: &str) -> usize {
     SUTUNLAR.iter().position(|s| s.k == k).expect("Taleplerim sütunu")
 }
 
+/// Taleplerim satırının bir sütunu (günlük iş raporu için).
+pub(crate) fn hucre<'a>(s: &'a Satir, k: &str) -> &'a Hucre {
+    &s.alan[sutun_sirasi(k)]
+}
+
 /// Kaynak sütununun etiketi.
 pub fn kaynak_etiketi(kod: &str) -> &'static str {
     match kod {
@@ -215,6 +220,10 @@ struct Talep<'a> {
     /// Kendiliğinden sonuç (tensip / dekont / karar) ve günü.
     oto: Option<(&'static str, NaiveDate)>,
     gonderen: String,
+    /// Talebin ve sonucunun evrak numaraları, gönderim kaydı (günlük iş raporu için).
+    talep_evrak: Option<i32>,
+    sonuc_evrak: Option<i32>,
+    gonderim: Option<i64>,
 }
 
 /// Satırları kuran ortak bilgiler.
@@ -301,7 +310,15 @@ impl Kurucu {
         alan[sutun_sirasi("kaynak")] = k;
         alan[sutun_sirasi("kontrol")] = kontrol;
         let d = t.d;
+        let bag = TalepBag {
+            talep_evrak: t.talep_evrak,
+            sonuc_evrak: if grup == "sonuc" { t.sonuc_evrak } else { None },
+            gonderim: t.gonderim,
+            gonderen_hesap: t.gonderen.trim().to_string(),
+            tamamlayan_hesap: elle.map(|(_, h)| h.trim().to_string()).unwrap_or_default(),
+        };
         Some(Satir {
+            bag: Some(Box::new(bag)),
             zincir: t.zincir,
             dosya: t.dosya,
             birim: d.birim.clone(),
@@ -356,6 +373,8 @@ struct GenelTensip {
     /// Ekindeki ilişkili talebin adının kökleri (boş: ek yok / talep adı yazmıyor).
     kokler: Vec<String>,
     kullanildi: bool,
+    /// Birim evrak numarası.
+    no: i32,
 }
 
 impl GenelTensip {
@@ -376,7 +395,7 @@ impl GenelTensip {
             "belirsiz" => "tensip",
             k => k,
         };
-        Some(GenelTensip { gun, karar, kokler: kokler(&ad), kullanildi: false })
+        Some(GenelTensip { gun, karar, kokler: kokler(&ad), kullanildi: false, no: 0 })
     }
 }
 
@@ -401,7 +420,7 @@ fn kokler(ad: &str) -> Vec<String> {
 /// tensip. Açıklamada karşılaştırılacak sözcük yoksa en eski tensip (eski davranış). Sıraya göre bağlamak yanlış
 /// sonuç veriyordu (09.12.2026, kullanıcı: reddedilen talep "Sonuçlandı"ya düşmüyor, sonucu "Ret" görünmüyor): haciz
 /// kaldırma talebinin reddi, ondan önce gönderilmiş başka bir talebe bağlanabiliyordu.
-fn tensip_bagla(l: &mut [GenelTensip], gun: NaiveDate, aciklama: &str) -> Option<(&'static str, NaiveDate)> {
+fn tensip_bagla(l: &mut [GenelTensip], gun: NaiveDate, aciklama: &str) -> Option<(&'static str, NaiveDate, i32)> {
     let talep = kokler(aciklama);
     let adaylar = || l.iter().enumerate().filter(|(_, t)| !t.kullanildi && t.gun >= gun);
     let puan = |t: &GenelTensip| t.kokler.iter().filter(|k| talep.contains(k)).count();
@@ -419,7 +438,7 @@ fn tensip_bagla(l: &mut [GenelTensip], gun: NaiveDate, aciklama: &str) -> Option
     }?;
     let t = &mut l[secilen];
     t.kullanildi = true;
-    Some((t.karar, t.gun))
+    Some((t.karar, t.gun, t.no))
 }
 
 /// Taleplerim satırları. `hamlar`: kapsamdaki haciz zincirleri; `dosyalar`: listede gösterilebilen dosyalar.
@@ -485,11 +504,11 @@ pub fn satirlar<C: GenericClient>(
         })
         .collect();
     // Gönderen: gönderim kaydı, aynı türden (haciz / haciz dışı) ve ESLESME_GUN içinde gelen ilk eşlenmemiş portal talebine.
-    let mut gonderen: HashMap<(i64, i32), (String, String)> = HashMap::new();
+    let mut gonderen: HashMap<(i64, i32), (String, String, Option<i64>)> = HashMap::new();
     for g in gonderimler.iter().filter(|g| !g.yazan.trim().is_empty()) {
         let Some(l) = portal_evrak.get(&g.dosya) else { continue };
         if let Some((_, no, _)) = l.iter().find(|(gun, no, haciz)| *gun >= g.gun && (*gun - g.gun).num_days() <= ESLESME_GUN && *haciz == g.haciz_mi() && !gonderen.contains_key(&(g.dosya, *no))) {
-            gonderen.insert((g.dosya, *no), (g.yazan.clone(), g.konu.trim().to_string()));
+            gonderen.insert((g.dosya, *no), (g.yazan.clone(), g.konu.trim().to_string(), Some(g.id)));
         }
     }
     let gonderim_bul = |dosya: i64, no: Option<i32>| no.and_then(|n| gonderen.get(&(dosya, n)).cloned()).unwrap_or_default();
@@ -498,7 +517,7 @@ pub fn satirlar<C: GenericClient>(
     for h in hamlar.iter().filter(|h| h.kaynak == "portal") {
         let Some(d) = dosyalar.get(&h.dosya) else { continue };
         let konular: Vec<String> = h.ayrinti["konular"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
-        let (yazan, gonderim_konusu) = gonderim_bul(h.dosya, h.talep_no);
+        let (yazan, gonderim_konusu, gonderim) = gonderim_bul(h.dosya, h.talep_no);
         if yazan.is_empty() && yalniz_bizim.contains(&h.dosya) {
             continue;
         }
@@ -545,6 +564,10 @@ pub fn satirlar<C: GenericClient>(
             anahtar: format!("z:{}:{}:{}", h.dosya, h.talep_no.unwrap_or(0), h.kalem),
             oto,
             gonderen: yazan,
+            talep_evrak: h.talep_no,
+            // Zincirin tensibi `haciz_zincir.tensip_evrak_no`dadır (Ham taşımaz): rapor oradan okur.
+            sonuc_evrak: None,
+            gonderim,
         }));
     }
 
@@ -554,7 +577,7 @@ pub fn satirlar<C: GenericClient>(
     let mut tensipler: HashMap<i64, Vec<GenelTensip>> = HashMap::new();
     for r in c
         .query(
-            "SELECT e.dosya_id, e.evrak_tarihi::date, coalesce(e.aciklama, ''), e.ekler FROM evrak e
+            "SELECT e.dosya_id, e.evrak_tarihi::date, coalesce(e.aciklama, ''), e.ekler, e.birim_evrak_no FROM evrak e
               WHERE e.dosya_id = ANY($1) AND e.evrak_turu ILIKE 'Tensip%' AND e.evrak_tarihi IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM haciz_zincir z WHERE z.dosya_id = e.dosya_id AND z.tensip_evrak_no = e.birim_evrak_no)
               ORDER BY e.evrak_tarihi, e.birim_evrak_no",
@@ -565,26 +588,27 @@ pub fn satirlar<C: GenericClient>(
         let ekler: Option<Value> = r.get(3);
         let ek_adlari: Vec<String> =
             ekler.as_ref().and_then(Value::as_array).map(|a| a.iter().filter_map(|k| k["ad"].as_str()).map(str::to_string).collect()).unwrap_or_default();
-        let Some(t) = GenelTensip::kur(r.get(1), &r.get::<_, String>(2), &ek_adlari) else { continue };
+        let Some(mut t) = GenelTensip::kur(r.get(1), &r.get::<_, String>(2), &ek_adlari) else { continue };
+        t.no = r.get(4);
         tensipler.entry(r.get(0)).or_default().push(t);
     }
     // Reddiyat banka ödeme dekontları (hesaba aktarma taleplerinin sonucu).
-    let mut dekontlar: HashMap<i64, Vec<(NaiveDate, bool)>> = HashMap::new();
+    let mut dekontlar: HashMap<i64, Vec<(NaiveDate, bool, i32)>> = HashMap::new();
     for r in c
         .query(
-            "SELECT dosya_id, evrak_tarihi::date FROM evrak
+            "SELECT dosya_id, evrak_tarihi::date, birim_evrak_no FROM evrak
               WHERE dosya_id = ANY($1) AND evrak_turu ILIKE 'Reddiyat Banka%Dekont%' AND evrak_tarihi IS NOT NULL
               ORDER BY evrak_tarihi, birim_evrak_no",
             &[&idler],
         )
         .map_err(hata)?
     {
-        dekontlar.entry(r.get(0)).or_default().push((r.get(1), false));
+        dekontlar.entry(r.get(0)).or_default().push((r.get(1), false, r.get(2)));
     }
-    let bagla = |l: Option<&mut Vec<(NaiveDate, bool)>>, gun: NaiveDate| -> Option<NaiveDate> {
-        let t = l?.iter_mut().find(|(g, kullanildi)| !kullanildi && *g >= gun)?;
+    let bagla = |l: Option<&mut Vec<(NaiveDate, bool, i32)>>, gun: NaiveDate| -> Option<(NaiveDate, i32)> {
+        let t = l?.iter_mut().find(|(g, kullanildi, _)| !kullanildi && *g >= gun)?;
         t.1 = true;
-        Some(t.0)
+        Some((t.0, t.2))
     };
     for r in c
         .query(
@@ -597,17 +621,18 @@ pub fn satirlar<C: GenericClient>(
     {
         let (dosya, tur, aciklama, gun, no): (i64, String, String, NaiveDate, i32) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
         let Some(d) = dosyalar.get(&dosya) else { continue };
-        let gonderen = gonderim_bul(dosya, Some(no)).0;
+        let (gonderen, _, gonderim) = gonderim_bul(dosya, Some(no));
         if gonderen.is_empty() && yalniz_bizim.contains(&dosya) {
             continue;
         }
-        let mut oto = None;
+        let mut sonuc: Option<(&'static str, NaiveDate, i32)> = None;
         if hesaba_aktarma_mi(&aciklama) {
-            oto = bagla(dekontlar.get_mut(&dosya), gun).map(|g| ("dekont", g));
+            sonuc = bagla(dekontlar.get_mut(&dosya), gun).map(|(g, n)| ("dekont", g, n));
         }
-        if oto.is_none() {
-            oto = tensipler.get_mut(&dosya).and_then(|l| tensip_bagla(l, gun, &aciklama));
+        if sonuc.is_none() {
+            sonuc = tensipler.get_mut(&dosya).and_then(|l| tensip_bagla(l, gun, &aciklama));
         }
+        let oto = sonuc.map(|(kod, g, _)| (kod, g));
         let ad = tur.trim().trim_start_matches("Avukat Portal").trim().to_string();
         let ad = if ad.is_empty() { "Genel talep".to_string() } else { ad };
         let son = Some(is_gunu_ekle(gun, KARAR_IS_GUNU));
@@ -633,6 +658,9 @@ pub fn satirlar<C: GenericClient>(
             anahtar: format!("e:{dosya}:{no}"),
             oto,
             gonderen,
+            talep_evrak: Some(no),
+            sonuc_evrak: sonuc.map(|(_, _, n)| n),
+            gonderim,
         }));
     }
 
@@ -678,6 +706,9 @@ pub fn satirlar<C: GenericClient>(
             anahtar: format!("g:{}", g.id),
             oto: None,
             gonderen: g.yazan.clone(),
+            talep_evrak: None,
+            sonuc_evrak: None,
+            gonderim: Some(g.id),
         }));
     }
     Ok(out)
@@ -782,6 +813,10 @@ mod tests {
         assert!(!hesaba_aktarma_mi("İİK.121. Maddeye Göre Yetki Verilmesi, "));
     }
 
+    fn tb(l: &mut [GenelTensip], gun: NaiveDate, a: &str) -> Option<(&'static str, NaiveDate)> {
+        tensip_bagla(l, gun, a).map(|(k, g, _)| (k, g))
+    }
+
     /// Genel talep tensibe ekindeki talep adıyla bağlanır; karar açıklamadan; haciz tensibi genel talebe bağlanmaz.
     #[test]
     fn genel_tensip_eslesme() {
@@ -795,15 +830,15 @@ mod tests {
             GenelTensip::kur(g(6), "", &[]).unwrap(),
         ];
         // Sırayla bağlansaydı haciz kaldırma talebi 3 Aralık'taki kesinleşme tensibini (kabul) alırdı.
-        assert_eq!(tensip_bagla(&mut l, g(2), "Haciz Kaldırma Talebi, "), Some(("ret", g(4))));
-        assert_eq!(tensip_bagla(&mut l, g(2), "Dosyanın İşlemden Kaldırılması, "), Some(("ret", g(5))));
-        assert_eq!(tensip_bagla(&mut l, g(2), "Takibin Kesinleşmesi, "), Some(("kabul", g(3))));
+        assert_eq!(tb(&mut l, g(2), "Haciz Kaldırma Talebi, "), Some(("ret", g(4))));
+        assert_eq!(tb(&mut l, g(2), "Dosyanın İşlemden Kaldırılması, "), Some(("ret", g(5))));
+        assert_eq!(tb(&mut l, g(2), "Takibin Kesinleşmesi, "), Some(("kabul", g(3))));
         // Eşi olmayan talep, ekinde talep adı yazmayan tensibe (kararı bilinmiyor).
-        assert_eq!(tensip_bagla(&mut l, g(2), "Dosyadaki Avansın İadesi, "), Some(("tensip", g(6))));
-        assert_eq!(tensip_bagla(&mut l, g(2), "Takibin Kesinleşmesi, "), None);
+        assert_eq!(tb(&mut l, g(2), "Dosyadaki Avansın İadesi, "), Some(("tensip", g(6))));
+        assert_eq!(tb(&mut l, g(2), "Takibin Kesinleşmesi, "), None);
         // Talepten önceki tensip bağlanmaz; açıklamasız talep en eskiye.
         let mut l = vec![GenelTensip::kur(g(1), "Karar/Kabul", &[]).unwrap(), GenelTensip::kur(g(8), "Karar/ Kısmen Kabul", &ek("Haciz Kaldırma Talebi")).unwrap()];
-        assert_eq!(tensip_bagla(&mut l, g(2), ""), Some(("kismen", g(8))));
+        assert_eq!(tb(&mut l, g(2), ""), Some(("kismen", g(8))));
     }
 
     #[test]

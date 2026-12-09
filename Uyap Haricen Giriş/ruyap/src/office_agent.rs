@@ -1167,6 +1167,8 @@ pub async fn run_office(mut args: OfficeArgs) -> Result<(), String> {
     tokio::spawn(crate::is_api::uyeleri_esitle());
     // Telegram / telefon için içeriksiz bildirim sinyali (plan L6).
     crate::is_isaret::baslat();
+    // Günlük iş raporunun gün sonu arşivi (gunluk_rapor.rs; UYAP isteği yok).
+    crate::gunluk_rapor::arsiv_baslat();
     // UYAP oturumunu ilk istekte değil hemen aç (durum satırı "kuruldu"yu ya da hatayı göstersin).
     tokio::spawn(uyap_proxy::oturumu_hemen_ac());
 

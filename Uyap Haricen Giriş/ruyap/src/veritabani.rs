@@ -81,6 +81,8 @@ pub static SEMALAR: &[(i32, &str, &str)] = &[
     (45, "talep_tamam", include_str!("sema/0045_talep_tamam.sql")),
     (46, "uyap_kesinlesme_denetim", include_str!("sema/0046_uyap_kesinlesme_denetim.sql")),
     (47, "talep_tamam_yazan", include_str!("sema/0047_talep_tamam_yazan.sql")),
+    (48, "talep_evrak_metni", include_str!("sema/0048_talep_evrak_metni.sql")),
+    (49, "gunluk_rapor_arsiv", include_str!("sema/0049_gunluk_rapor_arsiv.sql")),
 ];
 
 pub type Gunluk = Arc<dyn Fn(&str) + Send + Sync>;
@@ -829,6 +831,7 @@ mod tests {
             crate::icra_haciz_liste::veritabani_senaryosu(&mut b);
             crate::icra_haciz_varlik::veritabani_senaryosu(&mut b);
             crate::evrak_belge::veritabani_senaryosu(&mut b);
+            crate::gunluk_rapor::veritabani_senaryosu(&mut b);
         }
         // Parola dosyada açık metin olarak durmaz
         let ayar = fs::read_to_string(ayar_yolu()).unwrap();

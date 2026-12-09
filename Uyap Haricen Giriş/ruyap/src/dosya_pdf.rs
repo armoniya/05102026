@@ -17,6 +17,7 @@ const SINIR_HUCRE: usize = 3000;
 const SINIR_METIN: usize = 3_000_000;
 const GRI: i32 = 0xFF55_5555_u32 as i32;
 const KOYU: i32 = 0xFF1F_2937_u32 as i32;
+const MAVI: i32 = 0xFF1D_4ED8_u32 as i32;
 
 struct Yazici {
     metin: String,
@@ -54,6 +55,14 @@ impl Yazici {
 
     /// Paragraf: metin satır sonlarında ayrı paragraflara bölünür. Döner: paragraf(lar)ın XML'i.
     fn paragraf(&mut self, metin: &str, k: Kosu, ust: f64, alt: f64) -> String {
+        self.paragraf_bagli(metin, k, ust, alt, None)
+    }
+
+    /// Bağlantılı paragraf (`link`: http(s) adresi; PDF'te tıklanır, mavi yazılır).
+    fn paragraf_bagli(&mut self, metin: &str, k: Kosu, ust: f64, alt: f64, link: Option<&str>) -> String {
+        let link = link.map(str::trim).filter(|l| l.starts_with("http://") || l.starts_with("https://"));
+        let k = if link.is_some() && k.renk.is_none() { Kosu { renk: Some(MAVI), ..k } } else { k };
+        let baglanti = link.map(|l| format!(" link=\"{}\" underline=\"true\"", xml_kac(l))).unwrap_or_default();
         let mut out = String::new();
         let satirlar: Vec<String> = temiz(metin).split('\n').map(|x| x.trim_end().to_string()).collect();
         let n = satirlar.len();
@@ -68,33 +77,35 @@ impl Yazici {
             let su = if i == 0 { ust } else { 0.0 };
             let sa = if i + 1 == n { alt } else { 0.0 };
             out.push_str(&format!(
-                "<paragraph Alignment=\"0\" SpaceAbove=\"{su}\" SpaceBelow=\"{sa}\"><content startOffset=\"{bas}\" length=\"{uz}\" family=\"{AILE}\" size=\"{}\" bold=\"{}\"{renk} /></paragraph>",
+                "<paragraph Alignment=\"0\" SpaceAbove=\"{su}\" SpaceBelow=\"{sa}\"><content startOffset=\"{bas}\" length=\"{uz}\" family=\"{AILE}\" size=\"{}\" bold=\"{}\"{renk}{baglanti} /></paragraph>",
                 k.boyut, k.kalin
             ));
         }
         out
     }
 
-    fn tablo(&mut self, basliklar: &[String], satirlar: &[Vec<String>], boyut: f64, oranlar: &[f64]) -> String {
+    /// Tablo. `baglar`: satır satır hücre bağlantıları (yoksa bağlantısız).
+    fn tablo(&mut self, basliklar: &[String], satirlar: &[Vec<String>], boyut: f64, oranlar: &[f64], baglar: &[Vec<Option<String>>]) -> String {
         let spans = oranlar.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join(",");
         let mut out = format!("<table columnCount=\"{}\" columnSpans=\"{spans}\" border=\"borderCell\" SpaceAbove=\"2\" SpaceBelow=\"8\">", oranlar.len());
-        let mut satir_yaz = |me: &mut Yazici, hucreler: &[String], kalin: bool| {
+        let mut satir_yaz = |me: &mut Yazici, hucreler: &[String], kalin: bool, bag: Option<&Vec<Option<String>>>| {
             let mut r = String::from("<row rowType=\"dataRow\">");
             for i in 0..oranlar.len() {
                 let h = hucreler.get(i).map(String::as_str).unwrap_or("");
+                let l = bag.and_then(|b| b.get(i)).and_then(|x| x.as_deref());
                 r.push_str("<cell>");
-                r.push_str(&me.paragraf(&kirp(h, SINIR_HUCRE), Kosu { boyut, kalin, renk: None }, 0.0, 0.0));
+                r.push_str(&me.paragraf_bagli(&kirp(h, SINIR_HUCRE), Kosu { boyut, kalin, renk: None }, 0.0, 0.0, l));
                 r.push_str("</cell>");
             }
             r.push_str("</row>");
             r
         };
         if !basliklar.is_empty() {
-            let r = satir_yaz(self, basliklar, true);
+            let r = satir_yaz(self, basliklar, true, None);
             out.push_str(&r);
         }
-        for s in satirlar {
-            let r = satir_yaz(self, s, false);
+        for (i, s) in satirlar.iter().enumerate() {
+            let r = satir_yaz(self, s, false, baglar.get(i));
             out.push_str(&r);
         }
         out.push_str("</table>");
@@ -102,16 +113,23 @@ impl Yazici {
     }
 }
 
+/// Hücre metni: dizgi ya da `{"m": metin, "l": bağlantı}` (bağlantılı hücre).
 fn metin_al(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
+        Value::Object(o) if o.contains_key("m") => metin_al(&o["m"]),
         x => x.to_string(),
     }
 }
 
 fn dizi(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().map(metin_al).collect()).unwrap_or_default()
+}
+
+/// Satırın hücre bağlantıları (`{"m", "l"}` hücrelerinde).
+fn bag_dizi(v: &Value) -> Vec<Option<String>> {
+    v.as_array().map(|a| a.iter().map(|h| h["l"].as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
 /// Sütun oranları: en uzun hücre sözcüğü ve ortalama uzunluk birlikte (4–40 arası); dar sütun ezilmesin.
@@ -165,12 +183,13 @@ pub fn udf_icerigi(model: &Value) -> Result<(String, bool), String> {
             "p" => {
                 let kucuk = b["k"].as_bool().unwrap_or(false);
                 let k = if kucuk { Kosu { boyut: 8.0, kalin: false, renk: Some(GRI) } } else { Kosu { boyut: 9.0, kalin: false, renk: None } };
-                govde.push_str(&y.paragraf(&kirp(&metin_al(&b["m"]), 20_000), k, 1.0, 2.0));
+                govde.push_str(&y.paragraf_bagli(&kirp(&metin_al(&b["m"]), 20_000), k, 1.0, 2.0, b["l"].as_str()));
             }
             "kv" => {
                 let satirlar: Vec<Vec<String>> = b["s"].as_array().map(|a| a.iter().map(dizi).collect()).unwrap_or_default();
                 if !satirlar.is_empty() {
-                    govde.push_str(&y.tablo(&[], &satirlar, 8.5, &[1.0, 2.2]));
+                    let baglar: Vec<Vec<Option<String>>> = b["s"].as_array().map(|a| a.iter().map(bag_dizi).collect()).unwrap_or_default();
+                    govde.push_str(&y.tablo(&[], &satirlar, 8.5, &[1.0, 2.2], &baglar));
                 }
             }
             "tablo" => {
@@ -180,9 +199,12 @@ pub fn udf_icerigi(model: &Value) -> Result<(String, bool), String> {
                 if n == 0 {
                     continue;
                 }
-                let o = oranlar(&basliklar, &satirlar, n);
-                let boyut = if n >= 9 { 7.0 } else { 7.5 };
-                govde.push_str(&y.tablo(&basliklar, &satirlar, boyut, &o));
+                // Sütun oranları modelde verilebilir ("o"; günlük iş raporu: metin sütunları geniş).
+                let verilen: Vec<f64> = b["o"].as_array().map(|a| a.iter().filter_map(Value::as_f64).filter(|x| *x > 0.0).collect()).unwrap_or_default();
+                let o = if verilen.len() == n { verilen } else { oranlar(&basliklar, &satirlar, n) };
+                let boyut = b["boyut"].as_f64().filter(|x| (6.0..=11.0).contains(x)).unwrap_or(if n >= 9 { 7.0 } else { 7.5 });
+                let baglar: Vec<Vec<Option<String>>> = b["s"].as_array().map(|a| a.iter().map(bag_dizi).collect()).unwrap_or_default();
+                govde.push_str(&y.tablo(&basliklar, &satirlar, boyut, &o, &baglar));
             }
             _ => {}
         }

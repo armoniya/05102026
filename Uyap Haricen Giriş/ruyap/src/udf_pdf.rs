@@ -547,6 +547,8 @@ impl Baglam {
             boyut,
             renk,
             alti_cizili: bul("underline", "false") == "true",
+            // Bağlantı (Çoklu UYAP eki; UDF'de yok): yalnız http(s) adresi. Günlük iş raporu PDF'inde dosya penceresini açar.
+            link: run.attribute("link").map(str::trim).filter(|l| l.starts_with("http://") || l.starts_with("https://")).map(Arc::from),
         }
     }
 }
@@ -557,6 +559,7 @@ struct Stil {
     boyut: f64,
     renk: (f64, f64, f64),
     alti_cizili: bool,
+    link: Option<Arc<str>>,
 }
 
 impl Stil {
@@ -566,6 +569,7 @@ impl Stil {
             && (self.renk.0 - other.renk.0).abs() < 1e-6
             && (self.renk.1 - other.renk.1).abs() < 1e-6
             && (self.renk.2 - other.renk.2).abs() < 1e-6
+            && self.link == other.link
     }
 
     fn gen(&self, metin: &str) -> f64 {
@@ -1543,6 +1547,22 @@ pub(crate) fn decode_png_rgb(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, rgb))
 }
 
+/// Bağlantı adresi PDF dizgisi olarak: ASCII dışı ve boşluk yüzde kodlanır; `\`, `(`, `)` kaçışlanır.
+fn pdf_uri(uri: &str) -> String {
+    let mut out = String::with_capacity(uri.len());
+    for b in uri.bytes() {
+        match b {
+            b'\\' | b'(' | b')' => {
+                out.push('\\');
+                out.push(b as char);
+            }
+            0x21..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn build_pdf_bytes(sayfalar: &[SayfaTuval]) -> Vec<u8> {
     let mut objs: Vec<Vec<u8>> = Vec::new();
     let add_obj = |objs: &mut Vec<Vec<u8>>, data: Vec<u8>| -> usize {
@@ -1687,10 +1707,18 @@ fn build_pdf_bytes(sayfalar: &[SayfaTuval]) -> Vec<u8> {
         let mut xobjects = Vec::new();
         let mut stream = String::new();
         let mut used_fonts_on_page: HashMap<String, usize> = HashMap::new();
+        // Bağlantılı metinlerin tıklama alanları (PDF koordinatı) ve adresleri.
+        let mut baglantilar: Vec<([f64; 4], Arc<str>)> = Vec::new();
 
         for cmd in &s.cmds {
             match cmd {
                 DrawKind::Text { x, y, metin, stil } => {
+                    if let Some(l) = &stil.link {
+                        let w = stil.gen(metin);
+                        if w > 0.0 {
+                            baglantilar.push(([*x, s.h - (y + stil.alt()), x + w, s.h - (y - stil.ust())], l.clone()));
+                        }
+                    }
                     if let Some((fname, fobj_id)) = font_obj_ids.get(&stil.font.key) {
                         used_fonts_on_page.insert(fname.clone(), *fobj_id);
                         let py = s.h - y;
@@ -1811,9 +1839,21 @@ fn build_pdf_bytes(sayfalar: &[SayfaTuval]) -> Vec<u8> {
         }
         xobj_res.push_str(">>");
 
+        let mut annots = String::new();
+        if !baglantilar.is_empty() {
+            let mut idler = Vec::with_capacity(baglantilar.len());
+            for (r, uri) in &baglantilar {
+                let a = format!(
+                    "<< /Type /Annot /Subtype /Link /Rect [{:.2} {:.2} {:.2} {:.2}] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+                    r[0], r[1], r[2], r[3], pdf_uri(uri)
+                );
+                idler.push(format!("{} 0 R", add_obj(&mut objs, a.into_bytes())));
+            }
+            annots = format!(" /Annots [{}]", idler.join(" "));
+        }
         let page_obj = format!(
-            "<< /Type /Page /Parent {} 0 R /MediaBox [0 0 {:.4} {:.4}] /Resources << /Font {} /XObject {} >> /Contents {} 0 R >>",
-            pages_id, s.w, s.h, font_res, xobj_res, content_id
+            "<< /Type /Page /Parent {} 0 R /MediaBox [0 0 {:.4} {:.4}] /Resources << /Font {} /XObject {} >> /Contents {} 0 R{} >>",
+            pages_id, s.w, s.h, font_res, xobj_res, content_id, annots
         );
         let p_id = add_obj(&mut objs, page_obj.into_bytes());
         page_ids.push(p_id);
@@ -2039,6 +2079,7 @@ pub fn udf_pdf_uret(ham_bayt: &[u8]) -> Result<Vec<u8>, String> {
                         boyut: sz,
                         renk: color,
                         alti_cizili: false,
+                        link: None,
                     };
                     let w = stil.gen(&metin);
                     let x = left_m

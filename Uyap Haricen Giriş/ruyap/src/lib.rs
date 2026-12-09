@@ -143,6 +143,7 @@ pub mod icra_haric;
 pub mod alacak_haczi_gonder;
 pub mod varlik_haczi_gonder;
 pub mod icra_taleplerim;
+pub mod gunluk_rapor;
 pub mod portal_talep;
 pub mod icra_api;
 pub mod dosya_arama;

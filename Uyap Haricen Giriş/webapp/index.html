@@ -183,6 +183,21 @@
     #dash .dash-actions a { background:var(--card); color:var(--ink-soft); border:1px solid var(--line); }
     #dash .dash-actions a:hover { background:var(--sage-tint); color:var(--ink); border-color:var(--sage); }
     #dash .dash-fine { font-size:12px; color:var(--ink-faint); }
+    /* Günlük iş raporu PDF bağlantısı başka açık sekmede açıldı (09.12.2026) */
+    #bag-baska { display:none; flex-direction:column; gap:12px; align-items:center; max-width:440px; text-align:center; }
+    #bag-baska.show { display:flex; }
+    #bag-baska .t { font-size:16px; font-weight:600; color:var(--ink); }
+    #bag-baska .n { font-size:13.5px; color:var(--ink-soft); line-height:1.55; }
+    #bag-baska .eylem { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+    #bag-baska button { font-size:14px; font-weight:600; padding:11px 16px; border-radius:11px; cursor:pointer; font-family:inherit;
+      border:1px solid var(--line); background:var(--card); color:var(--ink-soft); box-shadow:0 1px 4px var(--shadow);
+      transition:background .12s, border-color .12s, color .12s; }
+    #bag-baska button.ana { background:var(--sage); color:#fff; border-color:var(--sage); }
+    #bag-baska button:active { transform:translateY(1px); }
+    @media (hover:hover) and (pointer:fine) {
+      #bag-baska button:hover { border-color:var(--sage); color:var(--ink); background:var(--sage-tint); }
+      #bag-baska button.ana:hover { background:var(--sage-dk); color:#fff; }
+    }
 
     /* ── Sağ alt hızlı menü (FAB / açılır toplar) — UyapMasa FAB ile aynı palet ──
        bottom değeri bilerek 22px değil: UYAP sayfası içine gömülü e-imza
@@ -300,11 +315,22 @@
     <div class="title" id="conn-title" style="display:none">Çoklu UYAP</div>
     <div class="msg" id="status" style="display:none"><span class="dot warn"></span>Başlatılıyor…</div>
 
+    <div id="bag-baska" role="status">
+      <div class="t">Dosya açık olan sekmede açıldı</div>
+      <div class="n">Bu tarayıcıda Çoklu UYAP'a girilmiş bir sekme var; dosyanın penceresi orada açıldı. O sekmeye geçebilirsiniz.</div>
+      <div class="eylem">
+        <button type="button" class="ana" id="bag-kapat">Bu sekmeyi kapat</button>
+        <button type="button" id="bag-burada">Bu sekmede giriş yap</button>
+      </div>
+      <div class="n" id="bag-kapanmadi" style="display:none;font-size:12.5px">Tarayıcı bu sekmeyi kendisi kapatmaya izin vermedi; elle kapatabilirsiniz.</div>
+    </div>
+
     <form id="login" autocomplete="on">
       <input id="login-user" name="username" type="text" placeholder="kullanıcıadı@ofisadı" autocapitalize="none" autocorrect="off" required />
       <input id="login-pass" name="password" type="password" placeholder="Parola" required />
       <button id="login-btn" type="submit">Bağlan</button>
       <div class="hint" id="login-hint">Büronuzdan aldığınız kimlikle girin — ör. <b>ahmet@kemal-hukuk</b>.</div>
+      <div class="hint" id="login-bag" style="display:none">Giriş yapınca UYAP kendiliğinden açılır ve bağlantıdaki dosyanın penceresi gelir.</div>
     </form>
 
     <!-- Ana sayfa (pano): giriş doğrulanınca dönen ekran YERİNE bu görünüm açılır.
@@ -441,9 +467,25 @@
       var waitDeadline = 0;
       var waitFailed = false;      // bekleme süresi doldu, sunucuya ulaşılamadı
 
+      // Günlük iş raporu PDF'indeki dosya bağlantısı (09.12.2026): https://cokluuyap.com/#cu-dosya=<id>.
+      // UYAP bu sayfanın içindeki iframe'de (/giris) açıldığı için adresteki işaret oraya geçmez; o yüzden
+      // işaret bu sekmenin sessionStorage'ına yazılır (aynı origin'deki iframe de görür) ve adresten silinir.
+      // UYAP'ın sol menüsü yüklenince enjekte/rapor.js okur ve dosya penceresini açar. Tanıtım atlanır, giriş
+      // formu hemen gelir; tünel hazır olunca UYAP zaten kendiliğinden açılır (render → openApp).
+      var bagliDosya = null;
+      try {
+        var bm = /^#cu-dosya=(\d{1,15})$/.exec(location.hash || "");
+        if (bm) {
+          bagliDosya = bm[1];
+          sessionStorage.setItem("cuRaporDosya", bagliDosya);
+          history.replaceState(null, "", location.pathname + location.search);
+        }
+      } catch (_) {}
+
       // Açılışta tanıtım (hero) görünür; tünel arka planda bağlanmayı dener ama giriş formu
       // yalnızca kullanıcı "Giriş Yap"a bastıktan sonra gösterilir (tünel mantığı DEĞİŞMEZ).
-      hero.classList.add("show");
+      // Dosya bağlantısıyla gelindiyse tanıtım gösterilmez.
+      if (!bagliDosya) hero.classList.add("show");
 
       // "Giriş Yap": hero'yu kapat, bağlantı görünümüne geç; tünel giriş bilgisi hazırsa formu aç.
       function enterLogin() {
@@ -480,6 +522,8 @@
         statusEl.style.display = "none";
         dash.classList.remove("show");
         loginForm.classList.add("show");
+        var bagNotu = document.getElementById("login-bag");
+        if (bagNotu) bagNotu.style.display = bagliDosya ? "" : "none";
         setTimeout(function () { userInput.focus(); }, 50);
       }
 
@@ -713,6 +757,48 @@
         tunnelReady = false;
         render();
       };
+
+      // Dosya bağlantısıyla gelindi. Önce bu tarayıcıda giriş yapılmış başka bir Çoklu UYAP sekmesi var mı diye
+      // sorulur (BroadcastChannel "cokluuyap-dosya-ac"; dinleyen enjekte/rapor.js, UYAP iframe'inde): varsa dosya orada
+      // açılır, bu sekme "o sekmeye geçin" der. Yoksa tanıtım atlanır, giriş akışı hemen başlar. Burada çağrılır:
+      // enterLogin window.__uyapStatus'u kullanır, o da yukarıda tanımlanır.
+      function acikSekmeyeGonder(dosya) {
+        return new Promise(function (sonuc) {
+          var k;
+          try { k = new BroadcastChannel("cokluuyap-dosya-ac"); } catch (_) { sonuc(false); return; }
+          var id = Math.random().toString(36).slice(2);
+          var zaman = setTimeout(function () { bitir(false); }, 1200);
+          function bitir(v) { clearTimeout(zaman); try { k.close(); } catch (_) {} sonuc(v); }
+          k.onmessage = function (ev) { if (ev.data && ev.data.tur === "alindi" && ev.data.id === id) bitir(true); };
+          k.postMessage({ tur: "rapor-dosya", dosya: Number(dosya), id: id, kaynak: "giris" });
+        });
+      }
+      if (bagliDosya) {
+        var bagKimlik = bagliDosya;
+        var bagKutu = document.getElementById("bag-baska");
+        connTitle.style.display = "";
+        statusEl.style.display = "";
+        window.__uyapStatus("Bu tarayıcıda açık Çoklu UYAP sekmesi aranıyor…", "warn");
+        acikSekmeyeGonder(bagKimlik).then(function (alindi) {
+          if (!alindi) { enterLogin(); return; }
+          try { sessionStorage.removeItem("cuRaporDosya"); } catch (_) {}
+          bagliDosya = null;
+          connTitle.style.display = "none";
+          statusEl.style.display = "none";
+          bagKutu.classList.add("show");
+        });
+        document.getElementById("bag-kapat").addEventListener("click", function () {
+          window.close();
+          // Kullanıcının açtığı sekmeyi betik kapatamayabilir: o zaman not çıkar.
+          setTimeout(function () { document.getElementById("bag-kapanmadi").style.display = ""; }, 400);
+        });
+        document.getElementById("bag-burada").addEventListener("click", function () {
+          bagKutu.classList.remove("show");
+          bagliDosya = bagKimlik;
+          try { sessionStorage.setItem("cuRaporDosya", bagKimlik); } catch (_) {}
+          enterLogin();
+        });
+      }
 
       function escapeHtml(s) {
         return String(s).replace(/[&<>"]/g, function (c) {

@@ -30,6 +30,8 @@ pub const KAPANMA_NEDENLERI: &str = "getDosyaKapatmaNedenleri_brd.ajx";
 pub const MAL_TURLERI: &str = "getPortalAvukatTalepMalTuruList_brd.ajx";
 pub const ODEME_LISTESI: &str = "dosya_odeme_bilgileri.ajx";
 pub const ODEME_MAHKEME: &str = "dosya_odeme_islemleri_mahkeme_brd.ajx";
+/// Gönderim kaydına yazılan evrak metninin en çok uzunluğu (karakter; günlük iş raporu, şema 0048).
+pub const EVRAK_METNI_SINIRI: usize = 6000;
 pub const ODEME_E_BAROBIRLIK: &str = "7";
 /// (grup kimliği, islemTuru, ad)
 pub const GRUPLAR: [(&str, &str, &str); 3] = [("0", "haciz", "Haciz Talepleri"), ("1", "tebligat", "Tebligat Talepleri"), ("2", "genel", "Genel Talepler")];
@@ -378,7 +380,7 @@ async fn talep_gonder<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut Stri
     }
     // UYAP evrakı çoğunlukla zip (UDF) verir, kimi zaman düz XML: `udf_mu` ikisini de kabul ettiğinden okuma da ikisini okur.
     let metin = crate::udf_oku::oku_her_bicim(&udf).map(|x| x.metin).unwrap_or_default();
-    let ozet: String = metin.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(900).collect();
+    let ozet: String = metin.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(EVRAK_METNI_SINIRI).collect();
     if ozet.chars().count() < 20 {
         let yer = okunamayan_evraki_sakla(dosya_no, &udf).map(|p| format!(" Evrak incelenmek üzere saklandı: {}", p.display())).unwrap_or_default();
         return Ok((Red(format!("UYAP'ın hazırladığı evrakın metni okunamadı; gönderilmedi.{yer}")), adlar, Some(tutar), ozet));
@@ -500,11 +502,13 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
             let konu: String = adlar.join(", ").chars().take(400).collect();
             let kodlar: String = ist.satirlar.iter().filter_map(|x| x["kod"].as_i64()).map(|k| k.to_string()).collect::<Vec<_>>().join(",");
             let bag = borclu.bag;
+            // Günlük iş raporu: UYAP'ın hazırladığı evrakın metni (şema 0048); rapor istek atmadan talebin içeriğini gösterir.
+            let evrak_metni = ozet.clone();
             vt(move |c| {
                 c.execute(
-                    "INSERT INTO haciz_talebi_gonderim (dosya_id, dosyataraf_id, kalem, konu, konu_anahtari, sonuc, mesaj, tutar, yazan)
-                     VALUES ($1, $2, 'talep', $3, $4, $5, $6, ($7::float8)::numeric(12,2), $8)",
-                    &[&dosya, &bag, &konu, &kodlar, &kod, &mesaj, &tutar, &yazan],
+                    "INSERT INTO haciz_talebi_gonderim (dosya_id, dosyataraf_id, kalem, konu, konu_anahtari, sonuc, mesaj, tutar, yazan, evrak_metni)
+                     VALUES ($1, $2, 'talep', $3, $4, $5, $6, ($7::float8)::numeric(12,2), $8, $9)",
+                    &[&dosya, &bag, &konu, &kodlar, &kod, &mesaj, &tutar, &yazan, &evrak_metni],
                 )
                 .map(|_| ())
                 .map_err(hata)
@@ -514,7 +518,7 @@ pub(crate) async fn adim<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id: &mut S
         let tl = tutar.map(|x| format!(", {} TL", tutar_metni(x))).unwrap_or_default();
         let ad = adlar.join(", ");
         let satir = match &s {
-            _ if ist.onizleme && matches!(s, Sonuc::Engel(_)) && !ozet.is_empty() => format!("✔ {etiket}: talep hazırlandı, GÖNDERİLMEDİ (önizleme): {ad}{tl}. Evrak metni: {ozet}"),
+            _ if ist.onizleme && matches!(s, Sonuc::Engel(_)) && !ozet.is_empty() => format!("✔ {etiket}: talep hazırlandı, GÖNDERİLMEDİ (önizleme): {ad}{tl}. Evrak metni: {}", ozet.chars().take(900).collect::<String>()),
             Sonuc::Gonderildi(m) => format!("✔ {etiket}: talep gönderildi: {ad}{tl}.{}", if m.is_empty() { String::new() } else { format!(" UYAP: {m}") }),
             Sonuc::Red(m) => format!("✘ {etiket}: talep gönderilemedi — {m}."),
             Sonuc::Engel(m) => format!("✘ {etiket}: talep gönderilmedi — {m}."),

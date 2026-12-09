@@ -337,6 +337,22 @@ pub struct Satir {
     pub(crate) ilk_gun: Option<NaiveDate>,
     /// Taleplerim satırının kalıcı kimliği (elle "Tamamlandı" işareti için; [`crate::icra_taleplerim`]). Öteki görünümlerde boş.
     pub anahtar: String,
+    /// Taleplerim satırının günlük iş raporu için bağları ([`crate::gunluk_rapor`]). Öteki görünümlerde `None`.
+    pub bag: Option<Box<TalepBag>>,
+}
+
+/// Taleplerim satırının günlük iş raporu için bağları: hangi evraklar, hangi gönderim kaydı, kim.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TalepBag {
+    /// Talebin birim evrak numarası (evrak listesindeki portal talebi; programdan gönderilip görülmeyende yok).
+    pub talep_evrak: Option<i32>,
+    /// Sonucun (tensip zaptı / reddiyat dekontu) birim evrak numarası; haciz zincirinde zincirin tensibi.
+    pub sonuc_evrak: Option<i32>,
+    /// Eşlenen gönderim kaydı (`haciz_talebi_gonderim.id`).
+    pub gonderim: Option<i64>,
+    /// Gönderen ve elle tamamlayan hesap (görünen ad değil).
+    pub gonderen_hesap: String,
+    pub tamamlayan_hesap: String,
 }
 
 pub(crate) fn gy(g: NaiveDate) -> String {
@@ -713,6 +729,7 @@ pub fn satir_kur(h: &Ham, d: &DosyaBilgi, bugun: NaiveDate) -> (Satir, Option<Sa
         alan,
         ilk_gun: h.ilk_gun,
         anahtar: String::new(),
+        bag: None,
     };
 
     // Bekleyen süreler: zincirin beklediği adım ya da düşmek üzere olan haciz.
@@ -1000,7 +1017,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
 }
 
 /// `talep_bas`: Taleplerim'de sonuçlananlar bu günden de gösterilsin (personel raporunun ilk günü).
-fn satirlari_oku_rapor<C: GenericClient>(c: &mut C, bugun: NaiveDate, talep_bas: Option<NaiveDate>) -> Result<Kapsam, String> {
+pub(crate) fn satirlari_oku_rapor<C: GenericClient>(c: &mut C, bugun: NaiveDate, talep_bas: Option<NaiveDate>) -> Result<Kapsam, String> {
     let hamlar: Vec<Ham> = c
         .query(&format!("SELECT {HAM_SUTUNLARI} FROM haciz_zincir z JOIN dosya d ON d.id = z.dosya_id WHERE {UYGUN}"), &[])
         .map_err(hata)?

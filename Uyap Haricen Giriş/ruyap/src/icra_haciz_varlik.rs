@@ -610,6 +610,7 @@ pub fn satir_kur(dosya: i64, d: &DosyaBilgi, borclu: &str, v: &Varlik, k: &Karar
         ],
         ilk_gun: Some(v.sorgu_gunu),
         anahtar: String::new(),
+        bag: None,
     }
 }
 
