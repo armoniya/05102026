@@ -8,6 +8,11 @@ metadata:
 Canlı program `ruyap\uyap_app.exe` (HKCU Run anahtarı `CokluUyap`; üst süreç explorer). Yayın derlemesi:
 `cargo build --release --bin uyap_app` → `C:\dev\target\release\uyap_app.exe` (≈5 dk).
 
+**10.12.2026:** canlı program DOĞRUDAN `ruyap\target\release\uyap_app.exe`'den çalışıyordu (yolu her seferinde
+`(Get-Process uyap_app).Path` ile bak). O zaman derleme "failed to remove file … Erişim engellendi" verir: önce çalışan
+exe'yi `uyap_app.exe.yedek-<gün>` adına taşı (Windows çalışan exe'nin adını değiştirmeye izin verir), sonra derle;
+artımlı derleme 15 sn sürdü. 2. ve 6. adım gerekmez.
+
 29.11.2026'da izlenen ve çalışan sıra:
 
 1. Süren toplu iş yok mu: `GET /__uyap_agent__/icra_guncelle` (jeton `%LOCALAPPDATA%\UyapIcra\gw_local_token`, başlık

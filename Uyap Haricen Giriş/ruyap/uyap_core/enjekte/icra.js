@@ -9014,7 +9014,12 @@
                 [e('span', { metin: 'Tür' }), turDugme('', 'Tümü')].concat(((l && l.turler) || []).map(function(t) { return turDugme(t.kod, t.etiket); }))),
             e('div', { sinif: 'i-is-grubu m-ek', role: 'group', 'aria-label': 'UYAP\'tan al' }, [
                 e('span', { sinif: 'i-is-etiket', metin: 'UYAP\'tan al:' }),
-                e('button', { sinif: 'i-d ana', type: 'button', metin: 'Haciz durumu…', 'aria-label': 'Haciz durumunu UYAP\'tan al', 'data-is': 'haciz', disabled: suruyor,
+                st.gorunum === 'talep'
+                    ? e('button', { sinif: 'i-d ana', type: 'button', metin: 'Talep sonuçları…', 'aria-label': 'Talep sonuçlarını UYAP\'tan al', 'data-is': 'haciz', disabled: suruyor,
+                        'aria-pressed': planAcik ? 'true' : null,
+                        title: suruyor ? SUREN_IS_IPUCU : 'Seçili dosyaların, seçim yoksa süzgeçteki satırların dosyalarının evrak listesi alınır: gelen tensip zaptları taleplerle eşleşir, sonuçlar (kabul, ret, kısmen kabul) güncellenir. Aynı listeyle tebligatlar ve haciz adımları da güncellenir. Başlamadan önce istek sayısı gösterilir.',
+                        onclick: hacizPlanAc })
+                    : e('button', { sinif: 'i-d ana', type: 'button', metin: 'Haciz durumu…', 'aria-label': 'Haciz durumunu UYAP\'tan al', 'data-is': 'haciz', disabled: suruyor,
                     'aria-pressed': planAcik ? 'true' : null,
                     title: suruyor ? SUREN_IS_IPUCU : 'Seçili dosyaların, seçim yoksa süzgeçteki satırların dosyalarının evrak listesi alınır; haciz adımları güncellenir, gereken belgeler okunur. Başlamadan önce istek sayısı ve okunacak belgeler gösterilir.',
                     onclick: hacizPlanAc })
@@ -9537,8 +9542,13 @@
         const n = p.idler.length, t = p.t;
         const kapat = function() { d.tebPlan = null; aktifCiz(); };
         const not = function(metin, koyu) { return e('div', { sinif: 'i-gt-not', stil: koyu ? 'color:var(--i-yazi)' : null, metin: metin }); };
-        const kutu = e('div', { sinif: 'sg-kutu teb-plan hz-plan', role: 'region', 'aria-label': 'Haciz durumunu UYAP\'tan al' });
-        kutu.appendChild(e('div', { stil: 'font-weight:600;margin-bottom:6px', metin: 'Haciz durumunu UYAP\'tan al — ' + kapsamMetni(p) }));
+        // Taleplerim'de aynı iş "Talep sonuçlarını UYAP'tan al" adıyla açılır (10.12.2026, kullanıcı: "Haciz durumu" adı
+        // kafa karıştırıcı; amaç süzülen dosyalarda talep sonuçlarını görmek). Tensipler aynı evrak listesinden gelir.
+        const talepte = d.hz && d.hz.gorunum === 'talep';
+        const baslik = talepte ? 'Talep sonuçlarını UYAP\'tan al' : 'Haciz durumunu UYAP\'tan al';
+        const kutu = e('div', { sinif: 'sg-kutu teb-plan hz-plan', role: 'region', 'aria-label': baslik });
+        kutu.appendChild(e('div', { stil: 'font-weight:600;margin-bottom:6px', metin: baslik + ' — ' + kapsamMetni(p) }));
+        if (talepte) kutu.appendChild(not('Talebin sonucu (kabul, ret, kısmen kabul) tensip zaptıyla gelir ve evrak listesinde yazar: her dosyanın evrak listesi alınınca Taleplerim güncellenir.', true));
         const ksec = planKapsamSecici(p); if (ksec) kutu.appendChild(ksec);
         if (!n) {
             kutu.appendChild(not('Süzgeçte dosya yok; UYAP\'a istek gitmeyecek.', true));

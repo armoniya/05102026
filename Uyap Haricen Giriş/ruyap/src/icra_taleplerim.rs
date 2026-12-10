@@ -150,6 +150,7 @@ pub fn kaynak_etiketi(kod: &str) -> &'static str {
         "uyap" => "UYAP evrak listesi",
         "program" => "Programdan (UYAP'ta görülmedi)",
         "portal" => "Portaldan gönderildi (evrak listesi alınmadı)",
+        "tensip" => "Tensibin ekinde (talep listede ayrı görünmüyor)",
         _ => "(boş)",
     }
 }
@@ -421,7 +422,16 @@ fn kokler(ad: &str) -> Vec<String> {
 /// sonuç veriyordu (09.12.2026, kullanıcı: reddedilen talep "Sonuçlandı"ya düşmüyor, sonucu "Ret" görünmüyor): haciz
 /// kaldırma talebinin reddi, ondan önce gönderilmiş başka bir talebe bağlanabiliyordu.
 fn tensip_bagla(l: &mut [GenelTensip], gun: NaiveDate, aciklama: &str) -> Option<(&'static str, NaiveDate, i32)> {
+    tensip_bagla_ile(l, gun, aciklama, false)
+}
+
+/// `yalniz_adla`: yalnız ekindeki talep adı talebin konusuyla eşleşen tensibe bağlar. Evrak listesinde görülmemiş,
+/// programdan gönderilen talep için: tahmine dayalı bağ kurulmaz.
+fn tensip_bagla_ile(l: &mut [GenelTensip], gun: NaiveDate, aciklama: &str, yalniz_adla: bool) -> Option<(&'static str, NaiveDate, i32)> {
     let talep = kokler(aciklama);
+    if yalniz_adla && talep.is_empty() {
+        return None;
+    }
     let adaylar = || l.iter().enumerate().filter(|(_, t)| !t.kullanildi && t.gun >= gun);
     let puan = |t: &GenelTensip| t.kokler.iter().filter(|k| talep.contains(k)).count();
     let secilen = if talep.is_empty() {
@@ -434,7 +444,7 @@ fn tensip_bagla(l: &mut [GenelTensip], gun: NaiveDate, aciklama: &str) -> Option
                 en = Some((i, p));
             }
         }
-        en.map(|(i, _)| i).or_else(|| adaylar().find(|(_, t)| t.kokler.is_empty()).map(|(i, _)| i))
+        en.map(|(i, _)| i).or_else(|| if yalniz_adla { None } else { adaylar().find(|(_, t)| t.kokler.is_empty()).map(|(i, _)| i) })
     }?;
     let t = &mut l[secilen];
     t.kullanildi = true;
@@ -670,6 +680,11 @@ pub fn satirlar<C: GenericClient>(
         if portal_evrak.get(&g.dosya).is_some_and(|l| l.iter().any(|(gun, _, _)| *gun >= g.gun)) {
             continue;
         }
+        // Daire talebi aynı gün karara bağlayınca talep evrak listesinde ayrı satır olarak görünmeyebilir; yalnız
+        // tensibin ekinde ("Kararla İlişkili Tensip - Genel Haciz Talebi-<talep adı>") yazar (10.12.2026, kullanıcı: İİK
+        // 121 yetki talebinin ret tensibi Taleplerim'e yansımadı). Haciz dışı talep, ekindeki ad konusuyla eşleşen
+        // tensibe bağlanır.
+        let sonuc = if g.haciz_mi() { None } else { tensipler.get_mut(&g.dosya).and_then(|l| tensip_bagla_ile(l, g.gun, &g.konu, true)) };
         // Portaldan gönderilen (vekil sunucuda yakalanan, `portal_talep`): talep grubu konu_anahtari'nda.
         let portal = g.kalem == "portal";
         let tur_metni = if portal {
@@ -684,13 +699,15 @@ pub fn satirlar<C: GenericClient>(
         if g.sonuc == "belirsiz" {
             konu_h = konu_h.ek(format!("Gönderimin UYAP'a ulaştığı kesin değil{}.", if g.mesaj.trim().is_empty() { String::new() } else { format!(" ({})", g.mesaj.trim()) }));
         }
-        let ek = if d.kontrol.is_some_and(|k| k >= g.gun) {
+        let ek = if sonuc.is_some() {
+            "Talep evrak listesinde ayrı satır olarak görünmüyor; ekinde bu talebin adı yazan tensip zaptına bağlandı, kararı tensibin açıklamasından."
+        } else if d.kontrol.is_some_and(|k| k >= g.gun) {
             "Evrak listesi gönderimden sonra alındı ama talep görünmüyor: UYAP'ta kontrol edin."
         } else {
-            "Evrak listesi gönderimden sonra alınmadı: “Haciz durumu…” ya da dosya penceresinde “Dosyayı UYAP'tan al”."
+            "Evrak listesi gönderimden sonra alınmadı: “Talep sonuçları…” ya da dosya penceresinde “Dosyayı UYAP'tan al”."
         };
         let son = Some(is_gunu_ekle(g.gun, KARAR_IS_GUNU));
-        let kaynak = if portal { "portal" } else { "program" };
+        let kaynak = if sonuc.is_some() { "tensip" } else if portal { "portal" } else { "program" };
         out.extend(k.satir(Talep {
             dosya: g.dosya,
             d,
@@ -704,10 +721,10 @@ pub fn satirlar<C: GenericClient>(
             kaynak_h: Hucre::metin(kaynak_etiketi(kaynak)).ek(ek),
             bekleyen: grup_bul(Some(g.gun), son, Some("gorulmedi"), bugun),
             anahtar: format!("g:{}", g.id),
-            oto: None,
+            oto: sonuc.map(|(kod, gun, _)| (kod, gun)),
             gonderen: g.yazan.clone(),
             talep_evrak: None,
-            sonuc_evrak: None,
+            sonuc_evrak: sonuc.map(|(_, _, n)| n),
             gonderim: Some(g.id),
         }));
     }
@@ -839,6 +856,22 @@ mod tests {
         // Talepten önceki tensip bağlanmaz; açıklamasız talep en eskiye.
         let mut l = vec![GenelTensip::kur(g(1), "Karar/Kabul", &[]).unwrap(), GenelTensip::kur(g(8), "Karar/ Kısmen Kabul", &ek("Haciz Kaldırma Talebi")).unwrap()];
         assert_eq!(tb(&mut l, g(2), ""), Some(("kismen", g(8))));
+    }
+
+    /// Evrak listesinde görülmeyen, programdan gönderilen talep yalnız ekindeki adı eşleşen tensibe bağlanır.
+    #[test]
+    fn gorulmeyen_talep_adla_baglanir() {
+        let g = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let ek = |s: &str| vec![format!("Kararla İlişkili Tensip - {s}")];
+        let mut l = vec![
+            GenelTensip::kur(g(9), "Karar/Kabul", &ek("Genel Haciz Talebi-103 Davetiyesinin Tebliğe Çıkartılması,")).unwrap(),
+            GenelTensip::kur(g(9), "Karar/Red", &ek("Genel Haciz Talebi-İİK.121. Maddeye Göre Yetki Verilmesi,")).unwrap(),
+            GenelTensip::kur(g(10), "", &[]).unwrap(),
+        ];
+        assert_eq!(tensip_bagla_ile(&mut l, g(9), "İİK.121. Maddeye Göre Yetki Verilmesi", true).map(|(k, d, _)| (k, d)), Some(("ret", g(9))));
+        // Adı eşleşmeyen ya da konusu boş talep, ekinde ad yazmayan tensibe tahminle bağlanmaz.
+        assert_eq!(tensip_bagla_ile(&mut l, g(9), "Dosyadaki Avansın İadesi", true), None);
+        assert_eq!(tensip_bagla_ile(&mut l, g(9), "", true), None);
     }
 
     #[test]
