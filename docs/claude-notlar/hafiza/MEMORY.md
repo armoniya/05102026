@@ -43,3 +43,16 @@
 - [Ekran 1366×768](ekran-1366x768.md) — kullanıcının ekranı küçük: yeni listeyi bu boyutta önizle; tablo üstü sıkı, önemli sütunlar solda
 - [İstek aralığı](istek-araligi.md) — UYAP istekleri arası 3–4 sn rastgele; ağ hatasında en çok 7 sn ve geri iner; "12 sn çok fazla"
 - [Dosya penceresi](dosya-penceresi.md) — kendi dosya penceremiz: Nedir / Ne oldu / Ne yapılacak; 1. aşama + 2. aşama (hesap / tahsilat, 3 istek) kaynakta
+- [XML düzenleyici](xml-duzenleyici.md) — bağımsız ruyap/araclar/xml_duzenle.html (10.12); entegre değil; UDF offset kendiliğinden kayar; Chrome ad denetimi tuzağı
+- [Kesinleştirme grupları](kesinlestirme-gruplari.md) — Kesinleştirilebilir yalnız günü belli ve gelmişse; 12.12 bulgusu, yerelde üretilemedi
+- [Yeni takip sorusu](yeni-takip-sorusu.md) — harç ödemesinden yakalanır, "UYAP'tan alayım mı?" kutusu; 12.12 kaynakta, exe'de değil, canlı denenmedi
+- [Günlük rapor bölümleri](gunluk-rapor-bolumleri.md) — 12.12: takip, görüşme, onay, UYAP işleri, taraflar; 13.12 exe ile düzenleme ekranı ve UYAP açılış tarihinden takipler canlı
+- [Dava takip](dava-takip.md) — 13.12: hukuk+idari+ceza, ayrı sayfa, öneri-onay (is_oneri), şema 0053, dava_veri.rs
+- [Taraf telefonları](taraf-telefon.md) — 12.12: şema 0051, kişiye bağlı çok numara, ulaşılamıyor işareti, görüşme notundaki numara kendiliğinden eklenir; kaynakta, exe'de değil
+- [Onaya sun, sorular](onaya-sun-sorular.md) — 12.12: yöneticiye soru sorarak onaya sun, yanıtlar, Sorular ve yanıtlar sekmesi, #cu-is bağlantısı; şema 0052; kaynakta, exe ve web yayını yok
+- [PDF görünümü](pdf-gorunumu.md) — 12.12: rapor ve Nedir/Ne oldu PDF'leri adaçayı, ızgarasız tablo, yinelenen başlık; udf_pdf'e yalnız cu… öznitelikleri; kaynakta
+- [UYAP'tan al seçimi](uyaptan-al-secimi.md) — üç "Dosyayı UYAP'tan al" + kart düğmesi aynı seçim kutusunu sorar
+- [Tek büro penceresi](buro-penceresi-tek.md) — ara panel kaldırıldı; toplu SGK alt sorgu seçimi
+- [Kesinleştirme 13.12 kuralları](kesinlestirme-gruplari-13-12.md) — fiilen kesinleşmiş, Kesinleşmiş say, yeni takip
+- [Çok avukatlı oturum](coklu-avukat-oturumu.md) — 13.12 taslak plan; iki kart aynı anda; iş yedek kopya klasörde; önce kart güvenliği
+- [UYAP arayüz biçimi](uyap-arayuz-bicim.md) — 13.12 plan: menü/uyarı/yazı/düğme/simge bizim biçimimize, tüm temalarda; dosya penceresi hariç

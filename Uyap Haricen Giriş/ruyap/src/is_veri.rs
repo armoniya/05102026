@@ -1478,6 +1478,9 @@ pub fn gorev_ayrinti<C: GenericClient>(c: &mut C, k: &Kisi, id: i64, bugun: Naiv
     v["kontrol"] = json!(kontrol.unwrap_or_default());
     v["yetki"] = json!({"calisabilir": yt.calisabilir, "onaylayabilir": yt.onaylayabilir, "yonetebilir": yt.yonetebilir});
     v["hatirlaticilar"] = json!(hatirlaticilar(c, k, Some(id))?);
+    // Soru sorarak onaya sunma (is_soru.rs): sorular ve yanıtlar; soran açınca yanıtları görmüş sayılır.
+    v["sorular"] = json!(crate::is_soru::gorev_sorulari(c, id)?);
+    crate::is_soru::goruldu_yaz(c, k, id)?;
     hatirlatma_ekle(c, k, std::slice::from_mut(&mut v))?;
     // Kişi işi gördü
     let son_olay: i64 = c
@@ -1518,8 +1521,10 @@ pub fn ozet<C: GenericClient>(c: &mut C, k: &Kisi, bugun: NaiveDate) -> Result<V
         .get(0);
     let (yeni, yeni_isler) = yeni_isler(c, k)?;
     let (hatirlatma_sayi, hatirlatma) = vadesi_gelen_hatirlaticilar(c, k)?;
+    let (yanit, yeni_yanitlar) = crate::is_soru::yeni_yanitlar(c, k)?;
     Ok(json!({"bugun": r.get::<_, i64>(0), "geciken": r.get::<_, i64>(1), "onay": r.get::<_, i64>(2), "erteleme": erteleme,
-              "yeni": yeni, "yeni_isler": yeni_isler, "hatirlatma_sayi": hatirlatma_sayi, "hatirlatma": hatirlatma}))
+              "yeni": yeni, "yeni_isler": yeni_isler, "hatirlatma_sayi": hatirlatma_sayi, "hatirlatma": hatirlatma,
+              "yanit": yanit, "yeni_yanitlar": yeni_yanitlar}))
 }
 
 /// Başkasının kişiye açtığı ya da kişiye devrettiği, kişinin henüz açıp bakmadığı işler (son 7 gün).

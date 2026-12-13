@@ -129,6 +129,8 @@ pub mod maas_haczi_gonder;
 pub mod banka_haczi_gonder;
 pub mod evrak_belge;
 pub mod talep_gonder;
+/// Taraf telefonları: kişiye bağlı, birden çok numara; görüşme notundaki numara kendiliğinden eklenir (şema 0051).
+pub mod taraf_telefon;
 pub mod icra_haciz_zincir;
 pub mod icra_mernis;
 pub mod uyap_proxy;
@@ -145,6 +147,7 @@ pub mod varlik_haczi_gonder;
 pub mod icra_taleplerim;
 pub mod gunluk_rapor;
 pub mod portal_talep;
+pub mod yeni_takip;
 pub mod icra_api;
 pub mod dosya_arama;
 pub mod iban;
@@ -155,6 +158,13 @@ pub mod icra_aktar;
 pub mod is_aktar;
 pub mod is_api;
 pub mod is_isaret;
+/// Soru sorarak onaya sunma: sorular ve yönetici yanıtları (şema 0052).
+pub mod is_soru;
+/// Dava Takip Süreçleri: duruşmalar, süreler, kararlar ve onay isteyen önerilen işler (şema 0053).
+pub mod dava_veri;
+/// Dava Takip Süreçleri uçları (`/__cu__/veri/is/dava_…`).
+pub mod dava_api;
+pub mod dava_liste;
 pub mod kimlik;
 
 // @p2p-net modülleri

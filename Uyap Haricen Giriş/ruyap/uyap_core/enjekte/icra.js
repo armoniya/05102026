@@ -380,7 +380,17 @@
             '#cu-dp .dp-hesap-bakiye b{font-size:1.05em}',
             '#cu-dp .dp-mali-al{margin-top:8px}',
             '#cu-dp .dp-nf{border:1px solid var(--i-kenar);border-radius:10px;padding:10px 12px;margin-bottom:10px;background:var(--i-yuzey)}',
-            '#cu-dp .dp-nf-satir{display:grid;grid-template-columns:190px 130px minmax(0,1fr) minmax(0,1fr);gap:8px}',
+            '#cu-dp .dp-nf-satir{display:grid;grid-template-columns:190px 130px minmax(0,1fr) 150px minmax(0,1fr);gap:8px}',
+            // Taraf telefonları (taraf_telefon.rs): numara kesilmez; ulaşılamayan numaranın üstü çizili.
+            '#cu-dp .dp-tel{display:flex;flex-direction:column;gap:4px;font-size:12.5px;min-width:150px}',
+            '#cu-dp .dp-tel-sat{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}',
+            '#cu-dp .dp-tel-no{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}',
+            '#cu-dp .dp-tel-sat.kapali .dp-tel-no{text-decoration:line-through;font-weight:400;color:var(--i-soluk)}',
+            '#cu-dp .dp-tel button.dp-tel-is{all:unset;cursor:pointer;font-size:11.5px;color:var(--i-soluk);text-decoration:underline;text-underline-offset:2px}',
+            '#cu-dp .dp-tel button.dp-tel-is:focus-visible{outline:2px solid var(--i-vurgu);outline-offset:1px}',
+            '@media (hover:hover) and (pointer:fine){#cu-dp .dp-tel button.dp-tel-is:hover{color:var(--i-yazi)}}',
+            '#cu-dp .dp-tel-form{display:flex;gap:6px;flex-wrap:wrap;align-items:center}',
+            '#cu-dp .dp-tel-form input{font:inherit;font-size:12.5px;background:var(--i-yuzey);color:var(--i-yazi);border:1px solid var(--i-kenar);border-radius:6px;padding:3px 6px;width:130px;box-sizing:border-box}',
             '@media (max-width:900px){#cu-dp .dp-nf-satir{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}',
             '#cu-dp .dp-nf-alan{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--i-yazi);min-width:0}',
             '#cu-dp .dp-nf > .dp-nf-alan{margin-top:8px}',
@@ -690,6 +700,8 @@
             '#cu-icra .sg-kutu input[type=checkbox],#cu-icra table.sgt .sec input{accent-color:var(--i-vurgu)}',
             '#cu-icra .sg-kutu > .i-gt-not{margin-top:6px}',
             '#cu-icra .sg-turler small,#cu-icra .sg-secenek small{display:block;color:var(--i-soluk);font-size:12px}',
+            '#cu-icra .sg-sgk-alt{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 14px;margin:0 0 4px 22px;padding:6px 10px;border-left:2px solid var(--i-kenar)}',
+            '#cu-icra .sg-sgk-alt label{font-size:12.5px;align-items:center}',
             '#cu-icra .sg-tahmin{background:var(--i-serit);border-radius:9px;padding:9px 12px;margin:8px 0;display:flex;flex-direction:column;gap:3px;font-variant-numeric:tabular-nums}',
             '#cu-icra .sg-tahmin b{font-weight:600}',
             // Şerit zemininde soluk yazı "uyap" temasında 4,2'ye düşüyordu (karşıtlık taraması 28.11.2026): not da asıl yazı renginde.
@@ -1194,6 +1206,8 @@
         if (sayac) sayac.textContent = n ? sayi(n) + ' borçlu seçili' : 'Seçili borçlu yok';
         const birak = kok.querySelector('.i-secim-birak');
         if (birak) birak.disabled = !n;
+        const elle = kok.querySelector('.i-ks-elle');
+        if (elle) elle.disabled = !n;
         const not = kok.querySelector('.i-secim-not');
         if (not) not.textContent = n ? '· Toplu işler ve liste düğmeleri yalnız seçililere işler.' : '· Seçim yoksa toplu işler ve liste düğmeleri süzgeçtekilere işler.';
         listeCubuguYenile();
@@ -2827,6 +2841,9 @@
             let mh = null;
             try { mh = await istek('maas_haczi?dosya=' + id); } catch (x) {}
             d.secili = { id: id, veri: v, gecmis: g, sorgu: sg, haciz: hz, maas: mh };
+            // 13.12.2026 (kullanıcı: "üç büro penceresine gerek yok"): ara panel kaldırıldı; satıra tıklayınca doğrudan
+            // dosya penceresi (Nedir / Ne oldu / Ne yapılacak) açılır. Pencere zaten bu dosyadaysa yalnız yeniden çizilir.
+            if (!d.dp || d.dp.id !== id) { dpAc(id); return; }
             aktifCiz();
         } catch (x) { bildir(x.message, 'hata'); }
     }
@@ -2863,6 +2880,20 @@
     // Toplu taramayı beklemez; istek sayısı az, sonuç birkaç saniyede gelir. (icra_guncelle.rs Mod::Dosya)
     let dosyaIsZaman = null;
     function dosyaIsSuruyor(id) { const x = d.dosyaIs; return !!(x && x.dosya === id && x.t && GT_SON.indexOf(x.t.durum) < 0); }
+    // "Dosyayı UYAP'tan al" (pencere başlığı, Ne yapılacak, panel; 13.12.2026): önce hangi parçaların alınacağı sorulur
+    // (UYAP kartındaki "Büroda güncelle" ile aynı seçim kutusu, buroya_ekle.js; seçim ortak hatırlanır). Döner: iş başladı mı.
+    async function dosyaAlSor(k) {
+        const B = window.__cuBuroyaEkle;
+        if (dosyaIsSuruyor(k.id)) { bildir('Bu dosyada süren bir işlem var; bitince yeniden deneyin.'); return false; }
+        if (!B || !B.sor) { await dosyaGuncelle(k.id, { taraf: true, tebligat: true, kesinlesme: true }); return true; }
+        const sec = await B.sor({ baslik: 'Dosyayı UYAP\'tan al', dosya: [k.birim, k.dosya_no].filter(Boolean).join(' ') });
+        if (!sec) return false;
+        const govde = B.istekGovdesi({}, sec);
+        delete govde.ekle; delete govde.kart;
+        if (!Object.keys(govde).some(function(a) { return !!govde[a]; })) { bildir('Hiçbir parça seçilmedi.'); return false; }
+        await dosyaGuncelle(k.id, govde);
+        return true;
+    }
     async function dosyaGuncelle(id, govde) {
         // Aynı dosyada süren iş varken ikincisi başlatılmaz: sunucu süren işi döndürür, yeni istek sessizce yutulur
         // (ör. "Banka sorgula" sürerken "Araç sorgula": araç sorgusu hiç yapılmazdı).
@@ -2872,7 +2903,7 @@
         try {
             const t = await gtIstek('/dosya', Object.assign({ dosya: id }, govde));
             d.dosyaIs = { dosya: id, t: t,
-                baslik: govde.maas_haczi ? 'Maaş haczi talebi gönderiliyor…' : govde.varlik_haczi ? (govde.varlik_haczi.onizleme ? 'Haciz talebi hazırlanıyor (göndermeden)…' : 'Haciz talebi gönderiliyor…') : govde.alacak_haczi ? (govde.alacak_haczi.onizleme ? 'Alacak haczi talebi hazırlanıyor (göndermeden)…' : 'Alacak haczi talebi gönderiliyor…') : govde.sorgu ? 'Borçlu sorgusu yapılıyor…' : govde.mali ? 'Dosya hesabı ve tahsilatlar UYAP\'tan alınıyor…' : govde.taraf ? 'Dosya UYAP\'tan alınıyor…' : 'Tebligatlar UYAP\'tan alınıyor…' };
+                baslik: govde.maas_haczi ? 'Maaş haczi talebi gönderiliyor…' : govde.varlik_haczi ? (govde.varlik_haczi.onizleme ? 'Haciz talebi hazırlanıyor (göndermeden)…' : 'Haciz talebi gönderiliyor…') : govde.alacak_haczi ? (govde.alacak_haczi.onizleme ? 'Alacak haczi talebi hazırlanıyor (göndermeden)…' : 'Alacak haczi talebi gönderiliyor…') : govde.sorgu ? 'Borçlu sorgusu yapılıyor…' : govde.taraf ? 'Dosya UYAP\'tan alınıyor…' : govde.mali ? 'Dosya hesabı ve tahsilatlar UYAP\'tan alınıyor…' : 'Tebligatlar UYAP\'tan alınıyor…' };
             dosyaIsCizYerinde();
             dosyaIsYokla();
         } catch (x) { bildir(x.message, 'hata'); }
@@ -3020,16 +3051,24 @@
     const DP_SEKIL = { telefon: 'Telefon', yuz_yuze: 'Yüz yüze', eposta: 'E-posta', whatsapp: 'WhatsApp', diger: 'Diğer' };
     function dpNotFormu(ic, v) {
         const dp = d.dp, n = dp.notlar;
-        if (!dp.notTaslak) dp.notTaslak = { zaman: dpSimdi(), sekil: 'telefon', gorusulen: '', gorusen: (n && n.ben && n.ben.ad) || '', metin: '' };
+        if (!dp.notTaslak) dp.notTaslak = { zaman: dpSimdi(), sekil: 'telefon', gorusulen: '', telefon: '', gorusen: (n && n.ben && n.ben.ad) || '', metin: '' };
         const t = dp.notTaslak, kod = 'dp-not-' + dp.id;
         // Taslak, notlar okunmadan açıldıysa "görüşmeyi yapan" sonradan oturumdaki kişiyle dolar.
         if (!t.gorusen && n && n.ben && n.ben.ad && !t.elle) t.gorusen = n.ben.ad;
         const alan = function(ad, etiket, girdi) { girdi.id = kod + '-' + ad; return e('label', { sinif: 'dp-nf-alan', for: girdi.id }, [e('span', { metin: etiket }), girdi]); };
-        const yaz = function(ad) { return function(ev) { t[ad] = ev.target.value; if (ad === 'gorusen') t.elle = true; }; };
+        const yaz = function(ad) { return function(ev) { t[ad] = ev.target.value; if (ad === 'gorusen') t.elle = true; if (ad === 'gorusulen') telListesi(); }; };
         const sekil = e('select', { onchange: yaz('sekil') }, Object.keys(DP_SEKIL).map(function(x) { return e('option', { value: x, metin: DP_SEKIL[x], selected: x === t.sekil }); }));
         // Görüşülen: dosyanın tarafları öneri olarak (yazılabilir de); görüşmeyi yapan: büro kullanıcıları (varsayılan: ben).
         const taraflar = (v.taraflar || []).map(function(x) { return x.ad + (x.rol_etiket ? ' (' + x.rol_etiket + ')' : ''); });
         const listeT = e('datalist', { id: kod + '-taraflar' }, taraflar.map(function(x) { return e('option', { value: x }); }));
+        // Telefon: görüşülen dosyanın bir tarafıysa onun kayıtlı numaraları öneri olur; yazılan numara ona kendiliğinden eklenir.
+        const eslesen = function() { return (v.taraflar || []).find(function(x) { return t.gorusulen === x.ad + (x.rol_etiket ? ' (' + x.rol_etiket + ')' : ''); }); };
+        const listeTel = e('datalist', { id: kod + '-telefonlar' });
+        const telListesi = function() {
+            const x = eslesen();
+            listeTel.replaceChildren.apply(listeTel, ((x && x.telefonlar) || []).map(function(p) { return e('option', { value: p.metin, label: [p.aciklama, p.ulasilamiyor ? 'ulaşılamıyor' : ''].filter(Boolean).join(' · ') || null }); }));
+        };
+        telListesi();
         const listeK = e('datalist', { id: kod + '-kullanicilar' }, ((n && n.kullanicilar) || []).map(function(x) { return e('option', { value: x.ad }); }));
         const metin = e('textarea', { rows: 3, maxlength: 20000, placeholder: 'Görüşmede ne konuşuldu?', oninput: yaz('metin') });
         metin.value = t.metin;
@@ -3043,7 +3082,9 @@
             if (t.isAta && (!String(t.isBaslik || '').trim() || !t.isGun)) { hataYaz('Atanacak işin başlığını ve son gününü girin.'); return; }
             // Görüşülen bir borçluysa iş o borçluya bağlanır.
             const borclu = (v.taraflar || []).find(function(x) { return x.rol === 'borclu' && t.gorusulen === x.ad + (x.rol_etiket ? ' (' + x.rol_etiket + ')' : ''); });
-            const govde = { dosya: dp.id, zaman: t.zaman, sekil: t.sekil, gorusulen: t.gorusulen, gorusen: t.gorusen, metin: t.metin, taraf_id: borclu ? borclu.bag : null };
+            const taraf = eslesen();
+            const govde = { dosya: dp.id, zaman: t.zaman, sekil: t.sekil, gorusulen: t.gorusulen, gorusen: t.gorusen, metin: t.metin, taraf_id: borclu ? borclu.bag : null,
+                            telefon: t.telefon || '', taraf_bag: taraf ? taraf.bag : null };
             if (t.odeme) govde.odeme = { tarih: t.odemeGun, tutar: t.odemeTutar };
             if (t.isAta) govde.is = { baslik: t.isBaslik, son_tarih: t.isGun, sorumlu_id: t.isSorumlu || null };
             dp.notKaydediliyor = true; dp.notHata = ''; aktifCiz();
@@ -3051,7 +3092,8 @@
                 const r = await istek('iletisim_notu', govde);
                 if (d.dp !== dp) return;
                 dp.notTaslak = null;
-                bildir('İletişim notu kaydedildi' + (r && r.odeme_gorev ? '; ödeme sözü İş Listesi\'ne yazıldı' : '') + (r && r.gorev ? '; iş atandı' : '') + '.');
+                bildir('İletişim notu kaydedildi' + (r && r.odeme_gorev ? '; ödeme sözü İş Listesi\'ne yazıldı' : '') + (r && r.gorev ? '; iş atandı' : '') + (r && r.telefon_eklendi ? '; numara tarafın telefonlarına eklendi' : '') + '.');
+                if (r && r.telefon_eklendi) seciliyiTazele();
                 dp.notKaydediliyor = false;
                 if (r && (r.odeme_gorev || r.gorev)) dpIslerAl(dp);
                 await dpNotlarAl(dp.id);
@@ -3066,8 +3108,9 @@
                 alan('zaman', 'Tarih ve saat', e('input', { type: 'datetime-local', value: t.zaman, max: dpSimdi(), required: true, oninput: yaz('zaman') })),
                 alan('sekil', 'Görüşme şekli', sekil),
                 alan('gorusulen', 'Görüşülen', e('input', { type: 'text', value: t.gorusulen, list: listeT.id, maxlength: 300, placeholder: 'Taraf seçin ya da ad yazın', oninput: yaz('gorusulen') })),
+                alan('telefon', 'Telefon', e('input', { type: 'tel', value: t.telefon || '', list: listeTel.id, maxlength: 25, placeholder: 'İsteğe bağlı', oninput: yaz('telefon') })),
                 alan('gorusen', 'Görüşmeyi yapan', e('input', { type: 'text', value: t.gorusen, list: listeK.id, maxlength: 200, oninput: yaz('gorusen') })),
-                listeT, listeK]),
+                listeT, listeTel, listeK]),
             alan('metin', 'Not', metin),
             dpNotEkleri(t, n, kod),
             hataKutu,
@@ -3114,7 +3157,8 @@
         ic.appendChild(dpTablo('notlar', [
             { ad: 'Tarih', m: function(x) { return x.zaman; }, s: function(x) { return x.sira; } },
             { ad: 'Şekil', m: function(x) { return DP_SEKIL[x.sekil] || x.sekil; } },
-            { ad: 'Görüşülen', m: function(x) { return x.gorusulen; } },
+            { ad: 'Görüşülen', m: function(x) { return x.gorusulen + (x.telefon ? ' ' + x.telefon : ''); },
+              h: function(x) { return e('div', {}, [x.gorusulen, x.telefon ? e('div', { sinif: 'alt', stil: 'white-space:nowrap', metin: x.telefon }) : null]); } },
             { ad: 'Görüşmeyi yapan', m: function(x) { return x.gorusen; } },
             { ad: 'Not', m: function(x) { return x.metin; }, h: function(x) { return e('div', { sinif: 'dp-nf-metin', metin: x.metin }); } },
             { ad: 'Ödeme sözü / iş', m: function(x) { return dpNotIsMetni(x); }, h: function(x) {
@@ -3848,9 +3892,16 @@
             acik.length > 2 ? e('button', { sinif: 'i-d kucuk', type: 'button', metin: dp.seritAcik ? 'Daha az' : '+' + (acik.length - 2) + ' iş daha', 'aria-expanded': dp.seritAcik ? 'true' : 'false',
                 onclick: function() { dp.seritAcik = !dp.seritAcik; aktifCiz(); } }) : null,
             e('span', { sinif: 'i-bosluk' }),
+            window.__cuOnayaSun ? e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Onaya sun…', title: 'Bu dosya için yöneticiye soru sorarak onaya sun (İş Listesi\'nde açılır)', onclick: dpOnayaSun }) : null,
             e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: '+ İş ata', title: 'Bu dosyaya iş ata (pencerenin içinde)', onclick: function() { dpIsAta({}); } })]));
         goster.forEach(function(t) { kap.appendChild(dpIsSatiri(t)); });
         return kap;
+    }
+    // Soru sorarak onaya sun (12.12.2026; isler.js `__cuOnayaSun`, is_soru.rs): form İş Listesi'nde, bu dosyaya bağlı açılır.
+    function dpOnayaSun() {
+        const dp = d.dp;
+        const k = d.secili && d.secili.id === dp.id ? d.secili.veri.kunye : null;
+        window.__cuOnayaSun({ dosya_id: dp.id, birim_adi: k ? k.birim : '', dosya_no: k ? k.dosya_no : dp.no });
     }
     // Ne yapılacak → İş listesi: bu dosyanın bütün işleri (açık + biten); açıklar üstte.
     // Açılır kart (Ne oldu bölümleri gibi): kapalıyken tek satır özet; açık / kapalı durumu pencere boyunca korunur.
@@ -3886,6 +3937,7 @@
         ], l));
         ic.appendChild(e('div', { sinif: 'dp-is-alt' }, [
             e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: '+ İş ata', onclick: function() { dpIsAta({}); } }),
+            window.__cuOnayaSun ? e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Onaya sun…', title: 'Bu dosya için yöneticiye soru sorarak onaya sun (İş Listesi\'nde açılır)', onclick: dpOnayaSun }) : null,
             e('span', { sinif: 'dp-not', stil: 'margin:0', metin: 'Bu dosyaya bağlı işler (UYAP kartından ya da İş Listesi\'nden açılanlar dahil). UYAP\'a istek gitmez.' })]));
     }
     // Kesinleşme: borçlunun aşamasına göre sıradaki adım (mevcut hazır şablonlar). Dönüş: [{anahtar, son_tarih?}].
@@ -4157,6 +4209,7 @@
         const zaman = iki(simdi.getDate()) + '.' + iki(simdi.getMonth() + 1) + '.' + simdi.getFullYear() + ' ' + iki(simdi.getHours()) + ':' + iki(simdi.getMinutes());
         const ad = (k.birim + ' ' + k.dosya_no + ' ' + adlar).replace(/[\\/:*?"<>|]+/g, '-').trim() + '.pdf';
         const model = {
+            ust: 'Çoklu UYAP · Dosya özeti · ' + adlar,
             baslik: k.dosya_no + ' · ' + k.birim,
             alt: [k.tur, k.acik ? 'UYAP: Açık' : 'UYAP: ' + (k.durum || 'Kapalı'), 'Büro: ' + (k.islem_durumu_etiket || ''), adlar, 'Hazırlandı: ' + zaman].filter(Boolean).join(' · '),
             sayfa_alti: k.dosya_no + ' · ' + k.birim, dosya_adi: ad.replace(/\.pdf$/, ''), bloklar: dpPdfIcerik(s, sekmeler) };
@@ -4177,7 +4230,8 @@
     }
     // Görev çubuğu (diğer pencereler gibi): pencere küçülünce durum yerinde kalır; düğmeye basınca geri gelir.
     function dpOnde() { return !!(d.dp && !d.dp.kucuk && gorunum === 'acik' && !kartAcikMi() && d.secili && d.secili.id === d.dp.id); }
-    function dpKapat() { d.dp = null; aktifCiz(); gorevGuncelle(true); }
+    // Pencere kapanınca seçim de kalkar: yenileme yolları (seciliyiTazele, toplu iş sonu) pencereyi yeniden açmasın.
+    function dpKapat() { d.dp = null; d.secili = null; aktifCiz(); gorevGuncelle(true); }
     function dpKucult() { if (!d.dp) return; d.dp.kucuk = true; d.dp.isPencere = null; aktifCiz(); gorevGuncelle(true); }
     function dpGorevTikla() {
         if (!d.dp) return;
@@ -4256,8 +4310,8 @@
                 dpHap('Büro: ' + k.islem_durumu_etiket, k.islem_durumu === 'aktif' ? 'iyi' : 'uyari')]),
             e('div', { sinif: 'dp-dugmeler' }, [
                 e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Dosyayı UYAP\'tan al', disabled: dosyaIsSuruyor(k.id),
-                    title: 'Yalnız bu dosya: durumu, tarafları, tebligatları ve evrak listesi UYAP\'tan alınır (dosya panelindeki düğmenin aynısı); bitince pencere yenilenir. Kesinleştirme talebi için ayrıca onayınız istenir.',
-                    onclick: async function() { await dosyaGuncelle(k.id, { taraf: true, tebligat: true, kesinlesme: true }); if (d.dp && d.dp.id === k.id) { d.dp.isKarti = 'genel'; aktifCiz(); } } }),
+                    title: 'Bu dosyanın bilgilerini UYAP\'tan büroya alır. Önce neyin alınacağı sorulur: taraflar, tebligatlar ve PTT, kesinleşme, haciz durumu (işveren / banka cevapları), hesap ve tahsilatlar, safahat, evrak listesi ve belgeler. Kesinleştirme talebi için ayrıca onayınız istenir.',
+                    onclick: async function() { if (await dosyaAlSor(k) && d.dp && d.dp.id === k.id) { d.dp.isKarti = 'genel'; aktifCiz(); } } }),
                 e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'UYAP\'ta aç', title: 'Dosyayı UYAP\'ta bulup kartını açar', onclick: function() { uyaptaAc(k.uyap); } }),
                 e('button', { sinif: 'i-d kucuk dp-kucult', type: 'button', metin: '–', title: 'Görev çubuğuna küçült (kaldığınız yer korunur)', 'aria-label': 'Küçült',
                     stil: 'min-width:32px;font-weight:700', onclick: dpKucult }),
@@ -4278,6 +4332,51 @@
         if (dp.kaydir) { const y = dp.kaydir; setTimeout(function() { ic.scrollTop = y; }, 0); }
         dpPencereCiz(kok);
         return kok;
+    }
+
+    // Taraf telefonları (12.12.2026; taraf_telefon.rs). Numara kişiye bağlıdır, kişinin bütün dosyalarında görünür. Yanlış
+    // numara silinmez, "Ulaşılamıyor" diye işaretlenir (geri alınabilir). Görüşme notundaki numara kendiliğinden eklenir.
+    function dpTelefonHucresi(x) {
+        const dp = d.dp, l = x.telefonlar || [];
+        const kap = e('div', { sinif: 'dp-tel' });
+        l.forEach(function(t) {
+            const ipucu = (t.kaynak === 'gorusme' ? 'Görüşme notundan' : 'Elle') + ' eklendi' + (t.ekleyen ? ' · ' + t.ekleyen : '') + (t.eklendi ? ' · ' + t.eklendi : '')
+                + (t.ulasilamiyor ? '\nUlaşılamıyor diye işaretlendi: ' + t.ulasilamiyor + (t.isaretleyen ? ' · ' + t.isaretleyen : '') : '');
+            kap.appendChild(e('div', { sinif: 'dp-tel-sat' + (t.ulasilamiyor ? ' kapali' : ''), title: ipucu }, [
+                e('span', { sinif: 'dp-tel-no', metin: t.metin }),
+                t.aciklama ? e('span', { sinif: 'alt', metin: t.aciklama }) : null,
+                t.ulasilamiyor ? e('span', { sinif: 'alt', metin: 'Ulaşılamıyor' }) : null,
+                e('button', { type: 'button', sinif: 'dp-tel-is', metin: t.ulasilamiyor ? 'Geri al' : 'Ulaşılamıyor',
+                    'aria-label': t.metin + (t.ulasilamiyor ? ': ulaşılamıyor işaretini kaldır' : ': ulaşılamıyor diye işaretle'),
+                    onclick: async function() {
+                        try { await istek('taraf_telefon_durum', { id: t.id, ulasilamiyor: !t.ulasilamiyor }); seciliyiTazele(); }
+                        catch (er) { bildir(er.message, 'hata'); }
+                    } })]));
+        });
+        if (dp.telEkle !== x.bag) {
+            kap.appendChild(e('div', {}, [e('button', { type: 'button', sinif: 'dp-tel-is', metin: 'Numara ekle', 'aria-label': x.ad + ': numara ekle',
+                onclick: function() { dp.telEkle = x.bag; aktifCiz(); } })]));
+            return kap;
+        }
+        const no = e('input', { type: 'tel', placeholder: '0532 123 45 67', maxlength: 25, 'aria-label': 'Telefon numarası' });
+        const ac = e('input', { type: 'text', placeholder: 'Açıklama (cep, iş…)', maxlength: 100, 'aria-label': 'Açıklama' });
+        const kaydet = async function() {
+            if (!no.value.trim()) { no.focus(); return; }
+            try {
+                const r = await istek('taraf_telefon', { bag: x.bag, numara: no.value, aciklama: ac.value });
+                dp.telEkle = null;
+                bildir(r && r.yeni === false ? 'Bu numara zaten kayıtlı.' : 'Numara kaydedildi.', 'tamam');
+                seciliyiTazele();
+            } catch (er) { bildir(er.message, 'hata'); no.focus(); }
+        };
+        const enter = function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); kaydet(); } else if (ev.key === 'Escape') { ev.stopPropagation(); dp.telEkle = null; aktifCiz(); } };
+        no.addEventListener('keydown', enter);
+        ac.addEventListener('keydown', enter);
+        kap.appendChild(e('div', { sinif: 'dp-tel-form' }, [no, ac,
+            e('button', { type: 'button', sinif: 'i-d kucuk ana', metin: 'Kaydet', onclick: kaydet }),
+            e('button', { type: 'button', sinif: 'i-d kucuk', metin: 'Vazgeç', onclick: function() { dp.telEkle = null; aktifCiz(); } })]));
+        setTimeout(function() { if (document.activeElement === document.body || !document.activeElement) no.focus(); }, 0);
+        return kap;
     }
 
     // Nedir: dosya bilgileri, dosya hesabı, taraflar (borçlunun büro durumu, kesinleşmesi, adresleri).
@@ -4346,6 +4445,8 @@
         else kap.appendChild(dpTablo('taraflar', [
             { ad: 'Rol', m: function(x) { return x.rol_etiket; } },
             { ad: 'Ad', m: function(x) { return x.ad; }, h: function(x) { return e('div', {}, [e('b', { metin: x.ad }), x.uyapta_gorulmedi ? e('div', { sinif: 'alt', metin: 'UYAP\'ta artık görünmüyor' }) : null]); } },
+            { ad: 'Telefon', m: function(x) { return (x.telefonlar || []).map(function(t) { return t.metin + (t.aciklama ? ' ' + t.aciklama : ''); }).join(' '); },
+              h: function(x) { return dpTelefonHucresi(x); } },
             { ad: 'Kimlik', m: function(x) { return x.kimlik || ''; } },
             { ad: 'Vekil', m: function(x) { return x.vekiller || ''; } },
             { ad: 'Büro durumu', m: function(x) { return x._sg ? ({ aktif: 'Aktif', pasif: 'Pasif', beklemede: 'Beklemede' }[x._sg.islem_durumu] || x._sg.islem_durumu) : ''; },
@@ -5280,7 +5381,7 @@
         sayfa.appendChild(e('section', { sinif: 'i-kart dp-kart' }, [e('h3', { metin: 'Dosyanın işleri' }),
             e('div', { sinif: 'i-eylem', stil: 'flex-wrap:wrap' }, [
                 e('button', { sinif: 'i-d ana', type: 'button', metin: 'Dosyayı UYAP\'tan al', disabled: calisiyor,
-                    title: 'Durumu, takip türünü, tarafları ve tebligatları UYAP\'tan alır; barkodları PTT\'de sorgular.', onclick: function() { dosyaGuncelle(k.id, { taraf: true, tebligat: true, kesinlesme: true }); } }),
+                    title: 'Bu dosyanın bilgilerini UYAP\'tan büroya alır. Önce neyin alınacağı sorulur: taraflar, tebligatlar ve PTT, kesinleşme, haciz durumu (işveren / banka cevapları), hesap ve tahsilatlar, safahat, evrak listesi ve belgeler. Kesinleştirme talebi için ayrıca onayınız istenir.', onclick: function() { dosyaAlSor(k); } }),
                 e('button', { sinif: 'i-d', type: 'button', metin: 'Yalnız tebligatları al', disabled: calisiyor, onclick: function() { dosyaGuncelle(k.id, { taraf: false, tebligat: true }); } }),
                 dpMaliDugmesi(k, false),
                 dpSafahatDugmesi(k, false)
@@ -5311,6 +5412,10 @@
     }
 
     function panelCiz() {
+        // Ara panel kaldırıldı (13.12.2026): yalnız dosya penceresi çizilir. Aşağıdaki eski panel kodu artık çalışmaz;
+        // ayrı bir temizlikte silinecek.
+        if (d.dp && d.dp.id === d.secili.id && !d.dp.kucuk) govde.appendChild(dpCiz(d.secili));
+        if (d.secili) return;
         const s = d.secili, v = s.veri, k = v.kunye, t = v.takip;
         const panel = e('div', { sinif: 'i-panel' });
         const rozetler = [k.acik ? 'UYAP: Açık' : 'UYAP: ' + (k.durum || 'Kapalı'), 'İşlem: ' + k.islem_durumu_etiket];
@@ -5328,8 +5433,8 @@
                     e('button', { sinif: 'i-d kucuk i-dp-ac', metin: 'Dosya penceresi', title: 'Dosyanın tam ekran penceresi: Nedir, Ne oldu, Ne yapılacak. UYAP\'a istek atmaz.',
                         onclick: function() { dpAc(k.id); } }),
                     e('button', { sinif: 'i-d kucuk ana i-dosya-guncelle', metin: 'Dosyayı UYAP\'tan al', disabled: dosyaIsSuruyor(k.id),
-                        title: 'Yalnız bu dosya: durumu, takip türü, tarafları ve tebligatları UYAP\'tan alınır, barkodlar PTT\'de sorgulanır. UYAP\'ta kesinleşmesi henüz görülmemiş borçluların kesinleşme durumu da alınır; kesinleştirme talebi için ayrıca onayınız istenir. Toplu işlemi beklemez.',
-                        onclick: function() { dosyaGuncelle(k.id, { taraf: true, tebligat: true, kesinlesme: true }); } }),
+                        title: 'Bu dosyanın bilgilerini UYAP\'tan büroya alır. Önce neyin alınacağı sorulur: taraflar, tebligatlar ve PTT, kesinleşme, haciz durumu (işveren / banka cevapları), hesap ve tahsilatlar, safahat, evrak listesi ve belgeler. Kesinleştirme talebi için ayrıca onayınız istenir.',
+                        onclick: function() { dosyaAlSor(k); } }),
                     e('button', { sinif: 'i-d kucuk i-dosya-teb', metin: 'Yalnız tebligatları al', disabled: dosyaIsSuruyor(k.id),
                         title: 'Yalnız bu dosyanın tebligatları UYAP\'tan alınır: evrak listesi, yeni tebligat belgeleri ve PTT durumu. Taraflar ve kesinleşme durumu alınmaz.',
                         onclick: function() { dosyaGuncelle(k.id, { taraf: false, tebligat: true }); } }),
@@ -7701,7 +7806,7 @@
     d.ks = { secim: new Set(), filtre: ksFiltreBos(), liste: null, acik: null, yazi: '', onay: null, cizimImzasi: '',
              sutun: KS_SUTUN, suzgecler: KS_SUZGECLER, bos: ksFiltreBos };
     const KS_GRUP_RENK = { kesinlestirilebilir: 'var(--i-vurgu)', talep_sonucsuz: '#b84444', talep_gonderildi: '#3f7fa3',
-                           sure_isliyor: '#b8901f', bekleniyor: '#8a877e', uyap_kesinlesti: '#4f8a57', durdu: '#7a5fb0' };
+                           sure_isliyor: '#b8901f', bekleniyor: '#8a877e', uyap_kesinlesti: '#4f8a57', fiilen_kesinlesti: '#4f8a57', durdu: '#7a5fb0' };
     // KS_ISLER: işin tam adı (kutu başlığı, okuyucu adı); KS_KISA: araç çubuğunda grup etiketinin ("Kesinleşme:",
     // "İade dönenler:") yanındaki düğme yazısı. "…" = önce onay kutusu açılır.
     const KS_ISLER = { kesinlesme: 'Kesinleşme durumunu UYAP\'tan al', talep: 'Kesinleştirme talebi gönder',
@@ -7716,6 +7821,18 @@
         try { d.ks.onay = { is: is, t: await istek('kesinlestirme_istek?' + dlSorgusu(true) + '&is=' + is, d.ks.secim.size ? { secim: Array.from(d.ks.secim) } : undefined) }; }
         catch (x) { bildir(x.message, 'hata'); return; }
         ksCiz();
+    }
+    // Seçili borçluları "UYAP'ta kesinleşmiş" diye işaretler (13.12.2026; mazbatayı UYAP'ta elle bağlayıp kesinleştirdiyseniz).
+    // UYAP'a istek atmaz; sonraki UYAP okuması kesinleşen listesinde görmese de kesinleşmiş kalır.
+    async function ksElleKesinlesti() {
+        const secim = Array.from(d.ks.secim);
+        if (!secim.length) { bildir('Önce listeden borçluları seçin.'); return; }
+        try {
+            const v = await istek('kesinlesti_isaretle', { borclular: secim });
+            d.ks.secim.clear();
+            bildir(sayi(v.isaretlenen) + ' borçlu UYAP\'ta kesinleşmiş olarak işaretlendi.', 'tamam');
+        } catch (x) { bildir(x.message, 'hata'); }
+        yukle();
     }
     async function ksBaslat(is) {
         d.ks.onay = null;
@@ -7838,7 +7955,10 @@
             e('div', { sinif: 'i-bosluk' }), mAracDugmesi(ana),
             grup('Kesinleşme', [
                 dugme('kesinlesme', kapsamSoz(true) + ' dosyalarda takibin UYAP\'ta kesinleşip kesinleşmediği alınır (dosya başına 1 istek; sorgu hakkı harcanmaz, UYAP\'ta bir şey değişmez).'),
-                dugme('talep', kapsamSoz(true) + ' kesinleştirilebilir borçlulara "Takibin Kesinleşmesi" talebi e-imzayla gönderilir; gönderilen talep geri alınamaz. Önce kaç borçlu olduğu gösterilir ve onayınız istenir.', true)]),
+                dugme('talep', kapsamSoz(true) + ' kesinleştirilebilir borçlulara "Takibin Kesinleşmesi" talebi e-imzayla gönderilir; gönderilen talep geri alınamaz. Önce kaç borçlu olduğu gösterilir ve onayınız istenir.', true),
+                e('button', { sinif: 'i-d m-ek i-ks-elle', type: 'button', metin: 'Kesinleşmiş say', disabled: !d.ks.secim.size,
+                    title: 'Seçili borçluları "UYAP\'ta kesinleşmiş" diye işaretler (ör. mazbatayı UYAP\'ta elle bağlayıp kesinleştirdiyseniz). UYAP\'a istek atmaz; sonraki UYAP okuması bunu geri almaz. Önce satırları seçin.',
+                    onclick: ksElleKesinlesti })]),
             grup('İade dönenler', [
                 dugme('mernis', 'Ödeme emri iade dönen borçluların Mernis adresi sorgulanır ve ilk giden tebligatın adresiyle karşılaştırılır (talep gönderilmez).'),
                 dugme('teblig', 'Mernis karşılaştırması yapılmış borçlulara yeniden tebliğ talebi: adres aynıysa T.K. 21/2 şerhli, farklıysa Mernis adresine normal tebligat. ÜCRETLİDİR, e-imzalıdır, geri alınamaz; tutar onay kutusunda gösterilir.')])
@@ -7933,10 +8053,12 @@
                 case 'kesinlesme': {
                     if (!s.kesinlesme_tarihi) return e('td', {}, [silik(s.kesinlesme_etiket || '—', 'Kesinleşme günü hesaplanamadı (tebliğ tarihi ya da mazbata yok)')]);
                     return e('td', { sinif: 'say', title: s.kesinlesme_etiket + (s.elle_tarih ? ' (gün elle girildi)' : '') }, [gunMetni(s.kesinlesme_tarihi),
-                        s.kalan_gun != null ? e('div', { sinif: 'alt', metin: s.kalan_gun + ' gün kaldı' }) : null,
+                        s.kalan_gun != null ? e('div', { sinif: 'alt', metin: s.kalan_gun + ' gün kaldı' }) : s.teblig_bekleniyor ? e('div', { sinif: 'alt', metin: 'Tebliğ bekleniyor' }) : null,
                         s.elle_tarih ? e('div', { sinif: 'alt', metin: 'elle girildi' }) : null]);
                 }
-                case 'grup': return e('td', {}, [e('span', { sinif: 'chip', stil: '--r:' + (KS_GRUP_RENK[s.grup] || '#8a877e'), metin: s.grup_etiket })]);
+                case 'grup': return e('td', { title: s.fiili === 'sorgu' ? 'Bu borçluya kesinleşme isteyen bir UYAP sorgusu yapılmış: UYAP takibi kesinleşmiş saymış.'
+                        : s.fiili === 'haciz' ? 'Dosyada haciz kabulü, haciz yazısı ya da haciz cevabı var (tek borçlu): takip kesinleşmiş.' : null },
+                    [e('span', { sinif: 'chip', stil: '--r:' + (KS_GRUP_RENK[s.grup] || '#8a877e'), metin: s.grup_etiket })]);
                 case 'uyap': {
                     if (s.uyap === true) return e('td', { title: 'UYAP\'tan alındı: ' + saat(s.uyap_zamani) }, ['Kesinleşti', s.uyap_gunu ? e('div', { sinif: 'alt', metin: 'görüldü ' + gunMetni(s.uyap_gunu) }) : null]);
                     if (s.uyap === false) return e('td', { title: 'UYAP\'tan alındı: ' + saat(s.uyap_zamani) }, [silik('Kesinleşmedi'), e('div', { sinif: 'alt', metin: saat(s.uyap_zamani) })]);
@@ -8037,7 +8159,7 @@
     // Öncelik sırası sunucudan gelir (liste.oncelik); bu yedektir.
     const SG_ONCELIK = ['sgk', 'arac', 'tapu', 'banka', 'sgk_haciz', 'posta_ceki', 'firma', 'icra_dosyasi'];
     // Plan kutusundaki ad ve açıklama.
-    const SG_PLAN = { sgk: ['SGK', 'yedi alt sorgu; ücretsiz hak harcamaz'], arac: ['Araç', 'EGM; mahrumiyet, otopark ve plaka ile'],
+    const SG_PLAN = { sgk: ['SGK', 'alt sorgular aşağıda seçilir; ücretsiz hak harcamaz'], arac: ['Araç', 'EGM; mahrumiyet, otopark ve plaka ile'],
                       tapu: ['Tapu', 'TAKBİS; hisse ve takyidat ile'], banka: ['Banka', 'hesabı olan bankalar'], sgk_haciz: ['SGK Haciz', 'SGK haciz kayıtları'],
                       posta_ceki: ['Posta Çeki', 'PTT posta çeki hesabı'], firma: ['Firma', 'ortaklık ve temsil; yalnız kişi borçluda'],
                       icra_dosyasi: ['İcra Dosyası', 'alacaklı olduğu dosyalar; kurum borçluda dosya kartından'] };
@@ -8046,8 +8168,10 @@
     function sgIstekGovdesi() {
         const p = d.sg.plan, suzgec = {};
         new URLSearchParams(dlSorgusu(true)).forEach(function(v, k) { suzgec[k] = v; });
-        if (d.sg.alt) return { alt: d.sg.alt, suzgec: suzgec, eksik: p.eksik, kesinlesme_denetle: !!p.denetle };
-        return { suzgec: suzgec, turler: Array.from(p.turler), eksik: p.eksik, secim: Array.from(d.sg.secim), kesinlesme_denetle: !!p.denetle };
+        // SGK alt sorguları (13.12.2026): seçim yapılmadıysa sunucu kayıtlı seçimi kullanır.
+        const sgkAlt = p.sgkAlt ? Array.from(p.sgkAlt) : undefined;
+        if (d.sg.alt) return { alt: d.sg.alt, suzgec: suzgec, eksik: p.eksik, kesinlesme_denetle: !!p.denetle, sgk_alt: sgkAlt };
+        return { suzgec: suzgec, turler: Array.from(p.turler), eksik: p.eksik, secim: Array.from(d.sg.secim), kesinlesme_denetle: !!p.denetle, sgk_alt: sgkAlt };
     }
     // Tahmin: kaç sorgu, kaçı bugün, kaç istek, ne kadar süre (UYAP'a istek atmaz).
     async function sgPlanHesapla() {
@@ -8056,12 +8180,15 @@
         const n = ++p.sayac;
         p.hata = '';
         if (!d.sg.alt && !p.turler.size) { p.t = null; p.hata = 'En az bir sorgu türü seçin.'; sgCiz(); return; }
+        if (p.sgkAlt && !p.sgkAlt.size && (d.sg.alt === 'sgk' || (!d.sg.alt && p.turler.has('sgk')))) { p.t = null; p.hata = 'SGK için en az bir alt sorgu seçin.'; sgCiz(); return; }
         const govdeP = sgIstekGovdesi();
         p.imza = JSON.stringify(govdeP);             // tahminin hangi kapsam için yapıldığı (sgPlanTazele)
         try {
             const t = await istek('sorgu_plani', govdeP);
             if (d.sg.plan !== p || p.sayac !== n) return;
             p.t = t;
+            if (!p.sgkAlt && Array.isArray(t.sgk_alt_secili)) p.sgkAlt = new Set(t.sgk_alt_secili);
+            if (!p.sgkAltlari && Array.isArray(t.sgk_altlari)) p.sgkAltlari = t.sgk_altlari;
         } catch (x) {
             if (d.sg.plan !== p || p.sayac !== n) return;
             p.t = null; p.hata = x.message;
@@ -8091,7 +8218,8 @@
             if (l && l.turler) d.sg.planSec.turler = turler;
         }
         d.sg.sira = null;
-        d.sg.plan = { turler: d.sg.alt ? new Set([d.sg.alt]) : turler, eksik: d.sg.planSec.eksik, denetle: !!d.sg.planSec.denetle, t: null, hata: '', sayac: 0, gonderiliyor: false };
+        d.sg.plan = { turler: d.sg.alt ? new Set([d.sg.alt]) : turler, eksik: d.sg.planSec.eksik, denetle: !!d.sg.planSec.denetle, t: null, hata: '', sayac: 0, gonderiliyor: false,
+                      sgkAlt: d.sg.planSec.sgkAlt || null, sgkAltlari: null };
         sgCiz();
         sgPlanHesapla();
     }
@@ -8161,6 +8289,20 @@
             return e('label', {}, [kutu, e('span', {}, [(i + 1) + '. ' + ad[0], adet ? e('b', { title: 'Bu türde sıraya alınacak sorgu', metin: ' · ' + sayi(adet.adet) }) : null,
                 e('small', { metin: ad[1] })])]);
         };
+        // SGK alt sorguları: her biri dosya başına ayrı istek; kurum borçluda yalnız iş yeri yapılır.
+        const sgkAltKutusu = function() {
+            if (!p.sgkAltlari || !p.sgkAlt) return null;
+            return e('div', { sinif: 'sg-sgk-alt', role: 'group', 'aria-label': 'SGK alt sorguları' }, [e('small', { stil: 'flex-basis:100%;color:var(--i-soluk)',
+                metin: 'SGK alt sorguları (her biri dosya başına ayrı istek; kurum borçluda yalnız iş yeri):' })].concat(p.sgkAltlari.map(function(a) {
+                const k = e('input', { type: 'checkbox', checked: p.sgkAlt.has(a.kod) });
+                k.addEventListener('change', function() {
+                    if (k.checked) p.sgkAlt.add(a.kod); else p.sgkAlt.delete(a.kod);
+                    d.sg.planSec.sgkAlt = p.sgkAlt;
+                    sgPlanHesapla();
+                });
+                return e('label', {}, [k, e('span', { metin: a.ad })]);
+            })));
+        };
         const eksik = e('input', { type: 'checkbox', checked: p.eksik });
         eksik.addEventListener('change', function() { p.eksik = d.sg.planSec.eksik = eksik.checked; sgPlanHesapla(); });
         const tazelik = (t && t.tazelik_gun) || (l && l.tazelik_gun) || 30;
@@ -8221,7 +8363,12 @@
                 + (n ? 'seçili ' + sayi(t && t.satir != null ? t.satir : n) + ' borçlu' + (t && t.satir != null && t.satir < n ? ' (seçtiğiniz ' + sayi(n) + ' borçludan süzgeçte olanlar)' : '')
                      : 'süzgeçteki ' + sayi(t ? t.satir : (l ? (alt ? l.borclu_sayisi : l.toplam) : 0)) + ' borçlu') }),
             alt ? e('div', { sinif: 'sg-tek-tur', stil: 'margin:8px 0' }, ['Bu alt sekmede yalnız ', b(altAdi), ' sorgulanır (' + (SG_PLAN[alt] || [alt, ''])[1] + '). Öteki türler için “Tümü” alt sekmesini kullanın.'])
-                : e('div', { sinif: 'sg-turler', role: 'group', 'aria-label': 'Sorgu türleri (öncelik sırasıyla)' }, oncelik.map(turKutusu)),
+                : e('div', { sinif: 'sg-turler', role: 'group', 'aria-label': 'Sorgu türleri (öncelik sırasıyla)' }, oncelik.reduce(function(a, k, i) {
+                    a.push(turKutusu(k, i));
+                    if (k === 'sgk' && p.turler.has('sgk')) a.push(sgkAltKutusu());
+                    return a;
+                }, [])),
+            alt === 'sgk' ? e('div', { sinif: 'sg-turler' }, [sgkAltKutusu()]) : null,
             e('label', { sinif: 'sg-secenek' }, [eksik, e('span', {}, ['Yalnız eksik ve eskiyen sorgular',
                 e('small', { metin: 'Son ' + tazelik + ' gün içinde sonucu olan tür yeniden sorulmaz. Kapatırsanız yalnız bugün sorgulananlar atlanır.' })])]),
             denetleSatiri,
@@ -8824,6 +8971,23 @@
     setInterval(function() { talepImzaDenetle(false); }, 5000);
     window.addEventListener('focus', function() { talepImzaDenetle(false); });
     document.addEventListener('visibilitychange', function() { if (!document.hidden) talepImzaDenetle(false); });
+    // Dosya başka sekmede ya da UYAP'ın ödeme kutusunda büroya eklenince (buroya_ekle.js, kanal "cokluuyap-buro")
+    // gösterilen liste yenilenir (kullanıcı 12.12.2026: "liste kendiliğinden yenilensin"). Kullanıcı bir alana yazarken
+    // ya da süzgeç kutusu açıkken, sayfa gizliyken beklenir; sonra bir kez yenilenir.
+    let buroYenilenecek = false;
+    function buroDegistiyse() {
+        if (!buroYenilenecek) return;
+        if (!govde) { buroYenilenecek = false; return; }   // sayfa kapalı: açılınca zaten yüklenir
+        const a = document.activeElement;
+        if (document.hidden || d.kutu || (a && a.closest && a.closest('#cu-icra') && a.matches('input,select,textarea'))) return;
+        buroYenilenecek = false;
+        yukle();
+    }
+    let buroKanali = null;
+    try { buroKanali = new BroadcastChannel('cokluuyap-buro'); } catch (x) {}
+    if (buroKanali) buroKanali.onmessage = function() { buroYenilenecek = true; buroDegistiyse(); };
+    setInterval(buroDegistiyse, 3000);
+    document.addEventListener('visibilitychange', buroDegistiyse);
     function talepRaporKapat() {
         const st = hzDurum('talep');
         st.rapor = null;
@@ -10131,6 +10295,6 @@
         ac(true);
         if (d.dp && d.dp.id === id) { d.dp.kucuk = false; if (!d.secili || d.secili.id !== id) await dosyaAc(id); else aktifCiz(); gorevGuncelle(true); return; }
         if (!d.secili || d.secili.id !== id) await dosyaAc(id);
-        if (d.secili && d.secili.id === id) dpAc(id);
+        if (d.secili && d.secili.id === id && (!d.dp || d.dp.id !== id)) dpAc(id);
     };
 })();

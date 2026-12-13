@@ -262,6 +262,7 @@ async fn _gw_forward(
     Ok((status, headers, bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn _fetch_uyap(
     method: &str,
     path: &str,
@@ -270,6 +271,7 @@ async fn _fetch_uyap(
     fwd_headers: &HashMap<String, String>,
     proxy_base: &str,
     store: bool,
+    hesap: Option<String>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
     let gw = uyap_proxy::get_gw().ok_or_else(|| "UYAP oturumu hazır değil (gw=None)".to_string())?;
     let mut target = format!("{}/{}", uyap_proxy::UYAP_BASE, path);
@@ -298,6 +300,10 @@ async fn _fetch_uyap(
     // Belge yanıtları (uyap_proxy.rs "Belge yanıtları"): KEP kabuğu yerine cevabı taşıyan ek, sade içerik türü; belgenin
     // gövdesine dokunulmaz.
     uyap_proxy::_ekleri_ogren(path, status, &resp_body);
+    {
+        let istek_turu = fwd_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()).unwrap_or("");
+        crate::yeni_takip::yakala(path, &method.to_ascii_uppercase(), status, istek_turu, body, &resp_body, hesap);
+    }
     let ek = match uyap_proxy::_kabuk_eki_sorgusu(path, query, status, &orig_ctype, &resp_body) {
         Some(sorgu) => {
             let _izi = uyap_istek_izi().await;
@@ -334,7 +340,7 @@ async fn _background_refresh(
         }
         set.insert(path.clone());
     }
-    let _ = _fetch_uyap(&method, &path, &query, &body, &fwd_headers, &proxy_base, true).await;
+    let _ = _fetch_uyap(&method, &path, &query, &body, &fwd_headers, &proxy_base, true, None).await;
     REFRESHING.lock().remove(&path);
 }
 
@@ -539,9 +545,9 @@ pub async fn handle_uyap_request(
 
     let result = if is_write_method(&method) {
         let _w = interactive_write().await;
-        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable)).await
+        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable, hesap.clone())).await
     } else {
-        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable)).await
+        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable, hesap.clone())).await
     };
 
     if let Some(n) = notify_guard {

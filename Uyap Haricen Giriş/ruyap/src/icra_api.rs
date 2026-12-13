@@ -673,6 +673,13 @@ pub fn dosya_ayrintisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Option
         }));
     }
 
+    // Tarafların telefonları (kişiye bağlı; `taraf_telefon`).
+    let mut telefonlar = crate::taraf_telefon::dosya_telefonlari(c, dosya)?;
+    for t in taraflar.iter_mut() {
+        let bag = t["bag"].as_i64().unwrap_or_default();
+        t["telefonlar"] = Value::Array(telefonlar.remove(&bag).unwrap_or_default());
+    }
+
     // Borçluların Mernis kıyası ve son yeniden tebliğ talebi (sağ tık menüsü ve kart).
     for s in c
         .query(
@@ -1764,6 +1771,15 @@ fn dagit(c: &mut postgres::Client, yontem: &str, uc: &str, q: &HashMap<String, S
             f.secim = secim_oku(g)?;
             kesin::istek_tahmini(c, &f, q.get("is").map(String::as_str).unwrap_or(""), bugun)?
         }
+        // Seçili borçlular elle "UYAP'ta kesinleşmiş" (13.12.2026): {borclular: [dosya_taraf]}.
+        ("POST", "kesinlesti_isaretle") => {
+            let borclular: Vec<i64> = g["borclular"]
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= SECIM_EN_COK)
+                .and_then(|a| a.iter().map(|x| x.as_i64().filter(|n| *n > 0)).collect::<Option<_>>())
+                .ok_or("Borçlu seçilmedi.")?;
+            json!({"isaretlenen": kesin::elle_kesinlesti(c, &borclular, bugun)?})
+        }
         ("POST", "tur_eslestir") => {
             let liste: Vec<(String, String)> = g
                 .get("eslesmeler")
@@ -2086,14 +2102,40 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
         };
     }
     // Günlük iş raporunun PDF'i (gunluk_rapor.rs): ekrandaki raporla aynı kapsam ve yetki; `gun` verilirse arşivden.
-    // `kok`: istemcinin adresi (location.origin); PDF'teki dosya bağlantıları oraya gider.
-    if yontem == "GET" && uc == "gunluk_rapor_pdf" {
+    // PDF'teki dosya bağlantıları `gunluk_rapor::BAGLANTI_KOKU`'na gider; `bolumler`: yazılacak bölümler (virgüllü).
+    // POST (12.12.2026, PDF öncesi düzenleme ekranı): gövde `{rapor, bolumler, duzen: {cikan, degisen}}`; rapor ekranda
+    // düzenlenmiş (satır çıkarılmış / metin değiştirilmiş) rapordur. Üye yalnız kendi raporunu yazdırır (başkası süzülür);
+    // düzenleme PDF'in sonunda not olarak yazar (kullanıcı kararı). Veritabanı ve arşiv değişmez.
+    if (yontem == "GET" || yontem == "POST") && uc == "gunluk_rapor_pdf" {
         let hesap = hesap.map(str::to_string);
+        let govde: Value = if yontem == "POST" {
+            match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) => return yanit(400, json!({"ok": false, "error": "İstek gövdesi JSON değil."})),
+            }
+        } else {
+            Value::Null
+        };
         let sonuc = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
             let mut c = crate::veritabani::baglanti()?;
             let c: &mut postgres::Client = &mut c;
             let (ben, yonetici) = rapor_yetkisi(c, hesap.as_deref())?;
             let bugun = chrono::Local::now().date_naive();
+            if govde.is_object() {
+                let mut v = govde["rapor"].clone();
+                if !v["kisiler"].is_array() {
+                    return Err("Rapor gövdesi eksik.".into());
+                }
+                if !yonetici {
+                    v = crate::gunluk_rapor::suz(v, Some(&ben));
+                }
+                v["duzenleme"] = json!({"cikan": govde["duzen"]["cikan"].as_u64().unwrap_or(0), "degisen": govde["duzen"]["degisen"].as_u64().unwrap_or(0)});
+                // Çıkarılan satırlar özet sayılarından da düşer.
+                crate::gunluk_rapor::ozet_yeniden(&mut v);
+                let ad = format!("Gunluk_Is_Raporu_{}.pdf", v["bas"].as_str().unwrap_or(""));
+                let bolumler = crate::gunluk_rapor::bolum_secimi(govde["bolumler"].as_str());
+                return Ok((crate::gunluk_rapor::pdf(&v, crate::gunluk_rapor::BAGLANTI_KOKU, &bolumler)?, ad));
+            }
             let v = match q.get("gun").filter(|g| !g.trim().is_empty()) {
                 Some(g) => {
                     let gun = crate::icra_veri::tarih::gun_coz(g).ok_or("Gün anlaşılamadı.")?;
@@ -2111,7 +2153,9 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
                 }
             };
             let ad = format!("Gunluk_Is_Raporu_{}.pdf", v["bas"].as_str().unwrap_or(""));
-            Ok((crate::gunluk_rapor::pdf(&v, q.get("kok").map(String::as_str).unwrap_or(""))?, ad))
+            // Bağlantılar her zaman cokluuyap.com'a (12.12.2026; eskiden istemcinin adresiydi, ofiste 127.0.0.1 açılıyordu).
+            let bolumler = crate::gunluk_rapor::bolum_secimi(q.get("bolumler").map(String::as_str));
+            Ok((crate::gunluk_rapor::pdf(&v, crate::gunluk_rapor::BAGLANTI_KOKU, &bolumler)?, ad))
         })
         .await;
         return match sonuc {
@@ -2162,6 +2206,18 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
         match (yontem.as_str(), uc.as_str()) {
             ("GET", "iletisim_notlari") => return crate::icra_iletisim::oku(&mut *c, sorgu_tam(&q, "dosya")?, hesap.as_deref()).map(Some),
             ("POST", "iletisim_notu") => return crate::icra_iletisim::ekle(&mut *c, &g, hesap.as_deref()).map(Some),
+            // Taraf telefonları (`taraf_telefon`): ekleyen / işaretleyen oturumdaki kişi.
+            ("POST", "taraf_telefon") | ("POST", "taraf_telefon_durum") => {
+                let kim = crate::icra_iletisim::ben(&mut *c, hesap.as_deref())?.map(|k| k.1).unwrap_or_default();
+                return if uc == "taraf_telefon" {
+                    let bag = g.get("bag").and_then(Value::as_i64).ok_or("Dosya tarafı geçersiz.")?;
+                    crate::taraf_telefon::ekle(&mut *c, bag, &teb::metin(&g, "numara"), &teb::metin(&g, "aciklama"), "elle", &kim)
+                } else {
+                    let id = g.get("id").and_then(Value::as_i64).ok_or("Numara kimliği geçersiz.")?;
+                    crate::taraf_telefon::durum(&mut *c, id, g.get("ulasilamiyor").and_then(Value::as_bool).unwrap_or(false), &kim)
+                }
+                .map(Some);
+            }
             // Günlük iş raporu (gunluk_rapor.rs): yönetici herkesi ya da seçtiği kişiyi, üye yalnız kendini görür.
             ("GET", "gunluk_rapor") => {
                 let (ben, yonetici) = rapor_yetkisi(&mut *c, hesap.as_deref())?;
@@ -2199,6 +2255,16 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
                     return Err("Arşiv saatini yalnız yönetici değiştirebilir.".into());
                 }
                 return crate::gunluk_rapor::arsiv_saati_yaz(&mut *c, &teb::metin(&g, "arsiv_saati")).map(Some);
+            }
+            // Elle yazılan iş kaydı: kişi oturumdan; yalnız kendi kaydını ekler ve siler.
+            ("POST", "gunluk_is_kaydi") => {
+                let (ben, _) = rapor_yetkisi(&mut *c, hesap.as_deref())?;
+                return crate::gunluk_rapor::elle_ekle(&mut *c, &ben, &g, chrono::Local::now().date_naive()).map(Some);
+            }
+            ("POST", "gunluk_is_kaydi_sil") => {
+                let (ben, _) = rapor_yetkisi(&mut *c, hesap.as_deref())?;
+                let id = g.get("id").and_then(Value::as_i64).ok_or("Kayıt kimliği geçersiz.")?;
+                return crate::gunluk_rapor::elle_sil(&mut *c, &ben, id).map(Some);
             }
             // Taleplerim: elle "Tamamlandı" işareti ve geri alma; işaretleyen oturumun hesabı (personel raporu).
             ("POST", "talep_tamam") => {

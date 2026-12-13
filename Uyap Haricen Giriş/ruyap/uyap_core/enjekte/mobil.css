@@ -164,6 +164,22 @@ html.cu-mobil .dosya-sorgula-popup .dx-popup-title .ms-auto > .dx-button .dx-ico
 html.cu-mobil .dosya-sorgula-popup .dx-popup-title [data-cu-tam] { display: none !important; }
 html.cu-mobil .dosya-sorgula-popup .dx-popup-title [data-isata] .dx-button-content > span:not(.dx-icon):not([data-rozet]),
 html.cu-mobil .dosya-sorgula-popup .dx-popup-title [data-tumevrak] [data-metin] { display: none; }
+/* Sonradan eklenen düğmeler de (Editörde yaz, Büro penceresi, Büroya ekle…) telefonda yalnız simge; adları ipucunda.
+   Kullanıcı bildirimi 13.12.2026: yazılı düğmeler başlığı taşırıyor, küçült ve kapat ekran dışında kalıyordu. Düğmeler
+   yine sığmazsa ikinci satıra geçer (başlık sarar); küçült ve kapat en sonda olduğundan hep görünür. */
+html.cu-mobil .dosya-sorgula-popup .dx-popup-title > .d-flex { flex-wrap: wrap !important; row-gap: 4px; }
+html.cu-mobil .dosya-sorgula-popup .dx-popup-title h4 { flex: 1 1 120px; }
+html.cu-mobil .dosya-sorgula-popup .dx-popup-title .ms-auto { flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; }
+html.cu-mobil .dosya-sorgula-popup .dx-popup-title .ms-auto > .dx-button .dx-button-content > span:not(.dx-icon):not([data-rozet]),
+html.cu-mobil .dosya-sorgula-popup .dx-popup-title .ms-auto > .dx-button [data-metin] { display: none !important; }
+html.cu-mobil .dosya-sorgula-popup .dx-popup-title .ms-auto > .dx-button { margin-right: 0 !important; }
+/* Kart görev çubuğunun üstüne taşmasın (kullanıcı bildirimi 13.12.2026): telefonda yüzde yükseklik görünen alandan
+   büyük çıkabiliyor; sarmalayıcı ekranın üstüyle görev çubuğunun üst kenarı arasına sabitlenir. */
+html.cu-mobil .dx-overlay-wrapper.dosya-sorgula-popup {
+    position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: var(--cu-cubuk-yuk, 52px) !important;
+    width: auto !important; height: auto !important; }
+html.cu-mobil .dx-overlay-wrapper.dosya-sorgula-popup > .dx-overlay-content { max-height: 100% !important; }
+html.cu-mobil .dx-overlay-wrapper.dosya-sorgula-popup > .dx-overlay-content.dx-popup-fullscreen { height: 100% !important; width: 100% !important; }
 html.cu-mobil .dosya-sorgula-popup .dx-popup-title [data-isata] [data-rozet],
 html.cu-mobil .dosya-sorgula-popup .dx-popup-title [data-tumevrak][data-cu-say]:not([data-cu-say=""])::after {
     position: absolute; top: -6px; right: -5px; margin: 0 !important; min-width: 18px; padding: 0 5px; border-radius: 999px;

@@ -3,10 +3,17 @@
 //! Tarayıcı, pencerede görünen içeriği sade bir belge modeline çevirir (düğmeler, formlar, süzgeçler atılır; bütün
 //! bölümler açık; tablo süzgeci uygulanmaz) ve `POST /__cu__/veri/dosya_pdf` ile gönderir. Burada model UDF içeriğine
 //! (content.xml) çevrilir ve Armonia Yazı'nın da kullandığı `udf_pdf::udf_pdf_uret` ile PDF yapılır. UYAP'a istek gitmez,
-//! bir şey kaydedilmez.
+//! bir şey kaydedilmez. Günlük iş raporunun PDF'i de (`gunluk_rapor.rs`) bu modelle yazılır.
 //!
-//! Model: `{baslik, alt, dosya_adi, bloklar: [{t: "h1"|"h2"|"h3", m}, {t: "p", m, k?: küçük}, {t: "kv", s: [[ad, değer]]},
-//! {t: "tablo", b: [başlıklar], s: [[hücreler]]}]}`. Yedi ya da daha çok sütunlu tablo varsa sayfa yatay olur.
+//! Model: `{ust?, baslik, alt, dosya_adi, sayfa_alti, bloklar: [{t: "h1"|"h2"|"h3", m}, {t: "p", m, k?: küçük, l?: bağlantı},
+//! {t: "kv", s: [[ad, değer]]}, {t: "tablo", b: [başlıklar], s: [[hücreler]], o?: oranlar, boyut?},
+//! {t: "kartlar", s: [[sayı, ad]]}]}`. Hücre: dizgi ya da `{m, l?: bağlantı, r?: "RRGGBB" yazı rengi, k?: kalın}`.
+//! Yedi ya da daha çok sütunlu tablo varsa sayfa yatay olur.
+//!
+//! Görünüm (12.12.2026, kullanıcı: "daha şık"; renk kararı: Armonia adaçayı): başlık üstünde küçük üst yazı, altında
+//! adaçayı çizgi; h1 altında ince çizgi; tablolar ızgarasız, başlık satırı açık adaçayı zeminli ve her sayfada yinelenir,
+//! satırlar bir açık bir beyaz, aralarında ince gri çizgi. Bunlar `udf_pdf`'in yalnız bizim belgelerimizin kullandığı
+//! `cu…` öznitelikleridir; UYAP evrakının çizimi değişmez.
 
 use serde_json::Value;
 use std::io::{Cursor, Write};
@@ -15,9 +22,22 @@ const AILE: &str = "Arial";
 const SINIR_BLOK: usize = 6000;
 const SINIR_HUCRE: usize = 3000;
 const SINIR_METIN: usize = 3_000_000;
-const GRI: i32 = 0xFF55_5555_u32 as i32;
-const KOYU: i32 = 0xFF1F_2937_u32 as i32;
-const MAVI: i32 = 0xFF1D_4ED8_u32 as i32;
+
+/// UDF `foreground` değeri (ARGB, işaretli).
+const fn renk(rgb: u32) -> i32 {
+    (0xFF00_0000 | rgb) as i32
+}
+// Armonia paleti (DESIGN.md: adaçayı #7D9A7D, koyu #1F2A24); basımda gri tonlara iner, okunur kalır.
+const KOYU: i32 = renk(0x1F2A24);
+const GRI: i32 = renk(0x5B655E);
+const SOLUK: i32 = renk(0x7A847D);
+const ADACAYI_KOYU: i32 = renk(0x4A6B4C);
+const BAG: i32 = renk(0x2F6B4F);
+const C_ADACAYI: &str = "7D9A7D";
+const C_BASLIK_ZEMIN: &str = "E4ECE2";
+const C_ZEBRA: &str = "F5F8F3";
+const C_CIZGI: &str = "DCE3D9";
+const C_KART: &str = "EEF3EC";
 
 struct Yazici {
     metin: String,
@@ -30,6 +50,15 @@ struct Kosu {
     boyut: f64,
     kalin: bool,
     renk: Option<i32>,
+}
+
+/// Tablo hücresi: metin, isteğe bağlı bağlantı, yazı rengi ve kalınlık.
+#[derive(Clone, Default)]
+struct Hucre {
+    m: String,
+    l: Option<String>,
+    r: Option<i32>,
+    k: bool,
 }
 
 fn temiz(s: &str) -> String {
@@ -58,10 +87,10 @@ impl Yazici {
         self.paragraf_bagli(metin, k, ust, alt, None)
     }
 
-    /// Bağlantılı paragraf (`link`: http(s) adresi; PDF'te tıklanır, mavi yazılır).
+    /// Bağlantılı paragraf (`link`: http(s) adresi; PDF'te tıklanır, koyu yeşil ve altı çizili yazılır).
     fn paragraf_bagli(&mut self, metin: &str, k: Kosu, ust: f64, alt: f64, link: Option<&str>) -> String {
         let link = link.map(str::trim).filter(|l| l.starts_with("http://") || l.starts_with("https://"));
-        let k = if link.is_some() && k.renk.is_none() { Kosu { renk: Some(MAVI), ..k } } else { k };
+        let k = if link.is_some() { Kosu { renk: Some(BAG), ..k } } else { k };
         let baglanti = link.map(|l| format!(" link=\"{}\" underline=\"true\"", xml_kac(l))).unwrap_or_default();
         let mut out = String::new();
         let satirlar: Vec<String> = temiz(metin).split('\n').map(|x| x.trim_end().to_string()).collect();
@@ -84,36 +113,97 @@ impl Yazici {
         out
     }
 
-    /// Tablo. `baglar`: satır satır hücre bağlantıları (yoksa bağlantısız).
-    fn tablo(&mut self, basliklar: &[String], satirlar: &[Vec<String>], boyut: f64, oranlar: &[f64], baglar: &[Vec<Option<String>>]) -> String {
+    /// Yatay çizgi (başlık ve h1 altında): yüksekliği sıfır, tek hücreli tablo.
+    fn cizgi(&mut self, renk: &str, kalin: f64, ust: f64, alt: f64) -> String {
+        format!(
+            "<table columnCount=\"1\" columnSpans=\"1.0\" border=\"borderNone\" cuPad=\"0,0\" SpaceAbove=\"{ust}\" SpaceBelow=\"{alt}\"><row rowType=\"dataRow\" height=\"0\" cuAlt=\"{renk}:{kalin}\"><cell></cell></row></table>"
+        )
+    }
+
+    /// Liste tablosu: zeminli başlık satırı (her sayfada yinelenir), açık / beyaz satırlar, aralarında ince çizgi.
+    fn tablo(&mut self, basliklar: &[String], satirlar: &[Vec<Hucre>], boyut: f64, oranlar: &[f64]) -> String {
         let spans = oranlar.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join(",");
-        let mut out = format!("<table columnCount=\"{}\" columnSpans=\"{spans}\" border=\"borderCell\" SpaceAbove=\"2\" SpaceBelow=\"8\">", oranlar.len());
-        let mut satir_yaz = |me: &mut Yazici, hucreler: &[String], kalin: bool, bag: Option<&Vec<Option<String>>>| {
-            let mut r = String::from("<row rowType=\"dataRow\">");
-            for i in 0..oranlar.len() {
-                let h = hucreler.get(i).map(String::as_str).unwrap_or("");
-                let l = bag.and_then(|b| b.get(i)).and_then(|x| x.as_deref());
-                r.push_str("<cell>");
-                r.push_str(&me.paragraf_bagli(&kirp(h, SINIR_HUCRE), Kosu { boyut, kalin, renk: None }, 0.0, 0.0, l));
-                r.push_str("</cell>");
-            }
-            r.push_str("</row>");
-            r
-        };
+        let tekrar = if basliklar.is_empty() { "" } else { " cuBaslikTekrar=\"true\"" };
+        let mut out = format!(
+            "<table columnCount=\"{}\" columnSpans=\"{spans}\" border=\"borderNone\" cuPad=\"4,2.6\" cuCizgi=\"{C_CIZGI}:0.4\"{tekrar} SpaceAbove=\"3\" SpaceBelow=\"10\">",
+            oranlar.len()
+        );
         if !basliklar.is_empty() {
-            let r = satir_yaz(self, basliklar, true, None);
-            out.push_str(&r);
+            out.push_str(&format!("<row rowType=\"dataRow\" cuBaslik=\"true\" cuZemin=\"{C_BASLIK_ZEMIN}\" cuAlt=\"{C_ADACAYI}:0.9\">"));
+            for i in 0..oranlar.len() {
+                let h = basliklar.get(i).map(String::as_str).unwrap_or("");
+                out.push_str("<cell>");
+                out.push_str(&self.paragraf(&kirp(h, 200), Kosu { boyut: (boyut - 0.3).max(6.0), kalin: true, renk: Some(KOYU) }, 0.0, 0.0));
+                out.push_str("</cell>");
+            }
+            out.push_str("</row>");
         }
-        for (i, s) in satirlar.iter().enumerate() {
-            let r = satir_yaz(self, s, false, baglar.get(i));
-            out.push_str(&r);
+        for (si, s) in satirlar.iter().enumerate() {
+            let zemin = if si % 2 == 1 { format!(" cuZemin=\"{C_ZEBRA}\"") } else { String::new() };
+            out.push_str(&format!("<row rowType=\"dataRow\"{zemin}>"));
+            for i in 0..oranlar.len() {
+                let h = s.get(i).cloned().unwrap_or_default();
+                out.push_str("<cell>");
+                out.push_str(&self.paragraf_bagli(&kirp(&h.m, SINIR_HUCRE), Kosu { boyut, kalin: h.k, renk: Some(h.r.unwrap_or(KOYU)) }, 0.0, 0.0, h.l.as_deref()));
+                out.push_str("</cell>");
+            }
+            out.push_str("</row>");
         }
         out.push_str("</table>");
         out
     }
+
+    /// Ad: değer satırları: ızgarasız iki sütun; ad gri ve küçük, değer koyu; aralarında ince çizgi.
+    fn kv(&mut self, satirlar: &[Vec<Hucre>]) -> String {
+        let mut out = format!("<table columnCount=\"2\" columnSpans=\"1.0,2.6\" border=\"borderNone\" cuPad=\"4,2.4\" cuCizgi=\"{C_CIZGI}:0.4\" SpaceAbove=\"2\" SpaceBelow=\"9\">");
+        for s in satirlar {
+            let ad = s.first().cloned().unwrap_or_default();
+            let deger = s.get(1).cloned().unwrap_or_default();
+            out.push_str("<row rowType=\"dataRow\"><cell>");
+            out.push_str(&self.paragraf(&kirp(&ad.m, 300), Kosu { boyut: 8.0, kalin: false, renk: Some(GRI) }, 0.0, 0.0));
+            out.push_str("</cell><cell>");
+            out.push_str(&self.paragraf_bagli(&kirp(&deger.m, SINIR_HUCRE), Kosu { boyut: 8.6, kalin: deger.k, renk: Some(deger.r.unwrap_or(KOYU)) }, 0.0, 0.0, deger.l.as_deref()));
+            out.push_str("</cell></row>");
+        }
+        out.push_str("</table>");
+        out
+    }
+
+    /// Sayı kartları (günlük raporun özeti): satır başına en çok beş kart, aralarında boşluk.
+    fn kartlar(&mut self, kartlar: &[(String, String)]) -> String {
+        const SATIR: usize = 5;
+        let mut out = String::new();
+        let parca: Vec<&[(String, String)]> = kartlar.chunks(SATIR).collect();
+        let son = parca.len();
+        for (pi, p) in parca.into_iter().enumerate() {
+            let spans = (0..SATIR).map(|i| if i == 0 { "10.0" } else { "0.8,10.0" }).collect::<Vec<_>>().join(",");
+            out.push_str(&format!(
+                "<table columnCount=\"{}\" columnSpans=\"{spans}\" border=\"borderNone\" cuPad=\"7,4.5\" SpaceAbove=\"{}\" SpaceBelow=\"{}\"><row rowType=\"dataRow\">",
+                SATIR * 2 - 1,
+                if pi == 0 { 4 } else { 0 },
+                if pi + 1 == son { 10 } else { 4 }
+            ));
+            for i in 0..SATIR {
+                if i > 0 {
+                    out.push_str("<cell></cell>");
+                }
+                match p.get(i) {
+                    Some((sayi, ad)) => {
+                        out.push_str(&format!("<cell cuZemin=\"{C_KART}\">"));
+                        out.push_str(&self.paragraf(&kirp(sayi, 20), Kosu { boyut: 15.0, kalin: true, renk: Some(KOYU) }, 0.0, 0.0));
+                        out.push_str(&self.paragraf(&kirp(ad, 60), Kosu { boyut: 7.4, kalin: false, renk: Some(GRI) }, 0.5, 0.0));
+                        out.push_str("</cell>");
+                    }
+                    None => out.push_str("<cell></cell>"),
+                }
+            }
+            out.push_str("</row></table>");
+        }
+        out
+    }
 }
 
-/// Hücre metni: dizgi ya da `{"m": metin, "l": bağlantı}` (bağlantılı hücre).
+/// Hücre metni: dizgi ya da `{"m": metin, ...}`.
 fn metin_al(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -123,13 +213,27 @@ fn metin_al(v: &Value) -> String {
     }
 }
 
+/// `RRGGBB` (başında # olabilir) → UDF rengi.
+fn renk_coz(s: &str) -> Option<i32> {
+    let h = s.trim().trim_start_matches('#');
+    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(renk)
+}
+
+fn hucre(v: &Value) -> Hucre {
+    Hucre {
+        m: metin_al(v),
+        l: v["l"].as_str().map(str::to_string),
+        r: v["r"].as_str().and_then(renk_coz),
+        k: v["k"].as_bool().unwrap_or(false),
+    }
+}
+
 fn dizi(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().map(metin_al).collect()).unwrap_or_default()
 }
 
-/// Satırın hücre bağlantıları (`{"m", "l"}` hücrelerinde).
-fn bag_dizi(v: &Value) -> Vec<Option<String>> {
-    v.as_array().map(|a| a.iter().map(|h| h["l"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+fn hucreler(v: &Value) -> Vec<Hucre> {
+    v.as_array().map(|a| a.iter().map(hucre).collect()).unwrap_or_default()
 }
 
 /// Sütun oranları: en uzun hücre sözcüğü ve ortalama uzunluk birlikte (4–40 arası); dar sütun ezilmesin.
@@ -166,45 +270,65 @@ pub fn udf_icerigi(model: &Value) -> Result<(String, bool), String> {
         b["s"].as_array().and_then(|s| s.iter().map(|r| r.as_array().map_or(0, |x| x.len())).max()).unwrap_or(0)) >= 7);
     let mut y = Yazici::yeni();
     let mut govde = String::new();
+    // Üst yazı (küçük, adaçayı): belgenin türü; yoksa programın adı.
+    let ust = metin_al(&model["ust"]);
+    let ust = if ust.trim().is_empty() { "Çoklu UYAP".to_string() } else { ust };
+    govde.push_str(&y.paragraf(&kirp(&ust, 120), Kosu { boyut: 7.5, kalin: true, renk: Some(ADACAYI_KOYU) }, 0.0, 1.5));
     let baslik = metin_al(&model["baslik"]);
     if !baslik.trim().is_empty() {
-        govde.push_str(&y.paragraf(&baslik, Kosu { boyut: 15.0, kalin: true, renk: Some(KOYU) }, 0.0, 2.0));
+        govde.push_str(&y.paragraf(&baslik, Kosu { boyut: 16.0, kalin: true, renk: Some(KOYU) }, 0.0, 2.0));
     }
     let alt = metin_al(&model["alt"]);
     if !alt.trim().is_empty() {
-        govde.push_str(&y.paragraf(&alt, Kosu { boyut: 8.5, kalin: false, renk: Some(GRI) }, 0.0, 8.0));
+        govde.push_str(&y.paragraf(&alt, Kosu { boyut: 8.3, kalin: false, renk: Some(GRI) }, 0.0, 0.0));
     }
+    govde.push_str(&y.cizgi(C_ADACAYI, 1.6, 5.0, 8.0));
     for b in bloklar {
         let t = b["t"].as_str().unwrap_or("");
         match t {
-            "h1" => govde.push_str(&y.paragraf(&metin_al(&b["m"]), Kosu { boyut: 13.0, kalin: true, renk: Some(KOYU) }, 12.0, 4.0)),
-            "h2" => govde.push_str(&y.paragraf(&metin_al(&b["m"]), Kosu { boyut: 11.0, kalin: true, renk: Some(KOYU) }, 9.0, 3.0)),
-            "h3" => govde.push_str(&y.paragraf(&metin_al(&b["m"]), Kosu { boyut: 9.5, kalin: true, renk: None }, 5.0, 2.0)),
+            "h1" => {
+                govde.push_str(&y.paragraf(&metin_al(&b["m"]), Kosu { boyut: 12.5, kalin: true, renk: Some(KOYU) }, 14.0, 0.0));
+                govde.push_str(&y.cizgi(C_ADACAYI, 0.7, 3.0, 5.0));
+            }
+            "h2" => govde.push_str(&y.paragraf(&metin_al(&b["m"]), Kosu { boyut: 10.0, kalin: true, renk: Some(ADACAYI_KOYU) }, 10.0, 3.0)),
+            "h3" => govde.push_str(&y.paragraf(&metin_al(&b["m"]), Kosu { boyut: 9.0, kalin: true, renk: Some(KOYU) }, 6.0, 2.0)),
             "p" => {
                 let kucuk = b["k"].as_bool().unwrap_or(false);
-                let k = if kucuk { Kosu { boyut: 8.0, kalin: false, renk: Some(GRI) } } else { Kosu { boyut: 9.0, kalin: false, renk: None } };
-                govde.push_str(&y.paragraf_bagli(&kirp(&metin_al(&b["m"]), 20_000), k, 1.0, 2.0, b["l"].as_str()));
+                let k = if kucuk { Kosu { boyut: 7.8, kalin: false, renk: Some(SOLUK) } } else { Kosu { boyut: 8.8, kalin: false, renk: Some(KOYU) } };
+                govde.push_str(&y.paragraf_bagli(&kirp(&metin_al(&b["m"]), 20_000), k, 1.0, 3.0, b["l"].as_str()));
             }
             "kv" => {
-                let satirlar: Vec<Vec<String>> = b["s"].as_array().map(|a| a.iter().map(dizi).collect()).unwrap_or_default();
+                let satirlar: Vec<Vec<Hucre>> = b["s"].as_array().map(|a| a.iter().map(hucreler).collect()).unwrap_or_default();
                 if !satirlar.is_empty() {
-                    let baglar: Vec<Vec<Option<String>>> = b["s"].as_array().map(|a| a.iter().map(bag_dizi).collect()).unwrap_or_default();
-                    govde.push_str(&y.tablo(&[], &satirlar, 8.5, &[1.0, 2.2], &baglar));
+                    govde.push_str(&y.kv(&satirlar));
+                }
+            }
+            "kartlar" => {
+                let k: Vec<(String, String)> = b["s"]
+                    .as_array()
+                    .map(|a| a.iter().map(|x| (metin_al(&x[0]), metin_al(&x[1]))).collect())
+                    .unwrap_or_default();
+                if !k.is_empty() {
+                    govde.push_str(&y.kartlar(&k));
                 }
             }
             "tablo" => {
                 let basliklar = dizi(&b["b"]);
-                let satirlar: Vec<Vec<String>> = b["s"].as_array().map(|a| a.iter().map(dizi).collect()).unwrap_or_default();
+                let satirlar: Vec<Vec<Hucre>> = b["s"].as_array().map(|a| a.iter().map(hucreler).collect()).unwrap_or_default();
                 let n = basliklar.len().max(satirlar.iter().map(Vec::len).max().unwrap_or(0));
                 if n == 0 {
                     continue;
                 }
                 // Sütun oranları modelde verilebilir ("o"; günlük iş raporu: metin sütunları geniş).
                 let verilen: Vec<f64> = b["o"].as_array().map(|a| a.iter().filter_map(Value::as_f64).filter(|x| *x > 0.0).collect()).unwrap_or_default();
-                let o = if verilen.len() == n { verilen } else { oranlar(&basliklar, &satirlar, n) };
-                let boyut = b["boyut"].as_f64().filter(|x| (6.0..=11.0).contains(x)).unwrap_or(if n >= 9 { 7.0 } else { 7.5 });
-                let baglar: Vec<Vec<Option<String>>> = b["s"].as_array().map(|a| a.iter().map(bag_dizi).collect()).unwrap_or_default();
-                govde.push_str(&y.tablo(&basliklar, &satirlar, boyut, &o, &baglar));
+                let o = if verilen.len() == n {
+                    verilen
+                } else {
+                    let metinler: Vec<Vec<String>> = satirlar.iter().map(|s| s.iter().map(|h| h.m.clone()).collect()).collect();
+                    oranlar(&basliklar, &metinler, n)
+                };
+                let boyut = b["boyut"].as_f64().filter(|x| (6.0..=11.0).contains(x)).unwrap_or(if n >= 9 { 7.0 } else { 7.6 });
+                govde.push_str(&y.tablo(&basliklar, &satirlar, boyut, &o));
             }
             _ => {}
         }
@@ -213,18 +337,19 @@ pub fn udf_icerigi(model: &Value) -> Result<(String, bool), String> {
         }
     }
     let dosya_no = kirp(&temiz(&metin_al(&model["sayfa_alti"])).replace('\n', " "), 120);
-    let on_ek = xml_kac(&if dosya_no.is_empty() { "Sayfa".to_string() } else { format!("{dosya_no} · Sayfa") });
+    let on_ek = xml_kac(&if dosya_no.is_empty() { "Çoklu UYAP · Sayfa".to_string() } else { format!("Çoklu UYAP · {dosya_no} · Sayfa") });
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<template format_id=\"1.8\" >\n<content><![CDATA[{}]]></content>\
-         <properties><pageFormat mediaSizeName=\"1\" leftMargin=\"36.0\" rightMargin=\"36.0\" topMargin=\"36.0\" bottomMargin=\"40.0\" \
-         paperOrientation=\"{}\" headerFOffset=\"20.0\" footerFOffset=\"20.0\" /></properties>\n<elements resolver=\"hvl-default\" >\n\
+         <properties><pageFormat mediaSizeName=\"1\" leftMargin=\"40.0\" rightMargin=\"40.0\" topMargin=\"38.0\" bottomMargin=\"44.0\" \
+         paperOrientation=\"{}\" headerFOffset=\"20.0\" footerFOffset=\"22.0\" /></properties>\n<elements resolver=\"hvl-default\" >\n\
          <footer background=\"-1\" foreground=\"-16777216\" pageNumber-spec=\"BOTTOM_RIGHT_2112\" pageNumber-foreStr=\"{on_ek}\" \
-         pageNumber-fontFace=\"{AILE}\" pageNumber-fontSize=\"7.5\" pageNumber-color=\"{GRI}\" pageNumber-seperator=\" / \"></footer>\n{govde}\n</elements>\n</template>",
+         pageNumber-fontFace=\"{AILE}\" pageNumber-fontSize=\"7.2\" pageNumber-color=\"{SOLUK}\" pageNumber-seperator=\" / \"></footer>\n{govde}\n</elements>\n</template>",
         y.metin,
         if yatay { "0" } else { "1" }
     );
     Ok((xml, yatay))
 }
+
 
 fn xml_kac(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")

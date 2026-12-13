@@ -4,11 +4,14 @@
 //! kullanıcısı not ekler: tarih-saat, görüşme şekli, görüşülen kişi, görüşmeyi yapan, not. Kullanıcı kararı
 //! (30.11.2026): not şimdilik silinemez ve düzeltilemez; bu yüzden yalnız iki uç var:
 //!   - `GET  iletisim_notlari?dosya=` → `{notlar: [...], kullanicilar: [...], ben: {id, ad}|null}`
-//!   - `POST iletisim_notu` `{dosya, zaman: "YYYY-MM-DDTHH:MM", sekil, gorusulen, gorusen, metin, taraf_id?,
+//!   - `POST iletisim_notu` `{dosya, zaman: "YYYY-MM-DDTHH:MM", sekil, gorusulen, gorusen, metin, taraf_id?, telefon?, taraf_bag?,
 //!      odeme?: {tarih: "YYYY-MM-DD", tutar, sorumlu_id?}, is?: {baslik, son_tarih?, sorumlu_id?, sablon_id?}}`
 //!
 //! 4. aşama (30.11.2026): nottan iş atanabilir; ödeme sözü ayrı iş listesi kalemidir ("Ödeme Sözü" etiketi, şablon
 //! `h-odeme-sozu`, son günü söz günü). Not ve işler tek işlemde yazılır; not yine silinemez / düzeltilemez.
+//!
+//! 12.12.2026: notta görüşülen numara (`telefon`) saklanır. Görüşülen dosyanın bir tarafıysa (`taraf_bag`, dosya tarafı
+//! kimliği) numara o kişinin numaralarına kendiliğinden eklenir (`taraf_telefon`, kaynak "gorusme").
 //!
 //! Notu yazan, isteği yapan oturumdan alınır (gövdeden değil). UYAP'a istek gitmez.
 
@@ -26,7 +29,7 @@ fn hata(e: postgres::Error) -> String {
 }
 
 /// Oturumdaki hesaptan büro kullanıcısı (id, ad). Hesap yoksa (yerel, oturumsuz istek) `None`.
-fn ben<C: GenericClient>(c: &mut C, hesap: Option<&str>) -> Result<Option<(i64, String)>, String> {
+pub(crate) fn ben<C: GenericClient>(c: &mut C, hesap: Option<&str>) -> Result<Option<(i64, String)>, String> {
     let Some(h) = hesap.map(str::trim).filter(|h| !h.is_empty()) else { return Ok(None) };
     let k = crate::is_api::kisi_getir(c, h)?;
     let ad: String = c.query_one("SELECT ad FROM kullanici WHERE id = $1", &[&k.id]).map_err(hata)?.get(0);
@@ -39,7 +42,7 @@ pub fn oku<C: GenericClient>(c: &mut C, dosya: i64, hesap: Option<&str>) -> Resu
             "SELECT n.id, to_char(n.zaman, 'DD.MM.YYYY HH24:MI'), to_char(n.zaman, 'YYYY-MM-DD HH24:MI'), n.sekil, n.gorusulen,
                     n.gorusen_ad, n.metin, n.yazan_ad, to_char(n.olusturulma, 'DD.MM.YYYY HH24:MI'),
                     to_char(n.odeme_tarihi, 'DD.MM.YYYY'), n.odeme_tutari::float8, n.odeme_gorev_id, og.durum, og.sonuc,
-                    n.gorev_id, g.baslik, g.durum
+                    n.gorev_id, g.baslik, g.durum, n.telefon
                FROM iletisim_notu n
                LEFT JOIN gorev og ON og.id = n.odeme_gorev_id
                LEFT JOIN gorev g ON g.id = n.gorev_id
@@ -57,6 +60,7 @@ pub fn oku<C: GenericClient>(c: &mut C, dosya: i64, hesap: Option<&str>) -> Resu
                     "tarih": t, "tutar": s.get::<_, Option<f64>>(10), "gorev_id": s.get::<_, Option<i64>>(11),
                     "durum": s.get::<_, Option<String>>(12), "sonuc": s.get::<_, Option<String>>(13)})),
                 "is": s.get::<_, Option<i64>>(14).map(|id| json!({"id": id, "baslik": s.get::<_, Option<String>>(15), "durum": s.get::<_, Option<String>>(16)})),
+                "telefon": crate::taraf_telefon::numara_metni(&s.get::<_, String>(17)),
             })
         })
         .collect();
@@ -186,16 +190,31 @@ pub fn ekle<C: GenericClient>(c: &mut C, g: &Value, hesap: Option<&str>) -> Resu
         None => None,
     };
     let taraf_id = g["taraf_id"].as_i64();
+    // Görüşülen numara: yazıldıysa geçerli olmalı. Görüşülen bu dosyanın bir tarafıysa numara ona da eklenir.
+    let telefon = teb::metin(g, "telefon");
+    let telefon = if telefon.trim().is_empty() { String::new() } else { crate::taraf_telefon::numara_coz(&telefon)? };
+    let taraf_bag: Option<i64> = match g["taraf_bag"].as_i64() {
+        Some(b) => c
+            .query_opt("SELECT id FROM dosya_taraf WHERE id = $1 AND dosya_id = $2", &[&b, &dosya])
+            .map_err(hata)?
+            .map(|s| s.get(0)),
+        None => None,
+    };
     let mut tx = c.transaction().map_err(hata)?;
     let c = &mut tx;
     let id: i64 = c
         .query_one(
-            "INSERT INTO iletisim_notu (dosya_id, zaman, sekil, gorusulen, gorusen_id, gorusen_ad, metin, yazan_id, yazan_ad)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
-            &[&dosya, &zaman, &sekil, &gorusulen, &gorusen_id, &gorusen_ad, &metin, &yazan_id, &yazan_ad],
+            "INSERT INTO iletisim_notu (dosya_id, zaman, sekil, gorusulen, gorusen_id, gorusen_ad, metin, yazan_id, yazan_ad, telefon)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+            &[&dosya, &zaman, &sekil, &gorusulen, &gorusen_id, &gorusen_ad, &metin, &yazan_id, &yazan_ad, &telefon],
         )
         .map_err(hata)?
         .get(0);
+    let mut telefon_eklendi = false;
+    if let (Some(bag), false) = (taraf_bag, telefon.is_empty()) {
+        let r = crate::taraf_telefon::ekle(c, bag, &telefon, "", "gorusme", &yazan_ad)?;
+        telefon_eklendi = r["yeni"].as_bool().unwrap_or(false);
+    }
     let kisi = match hesap.map(str::trim).filter(|h| !h.is_empty()) {
         Some(h) => Some(crate::is_api::kisi_getir(c, h)?),
         None => None,
@@ -246,7 +265,7 @@ pub fn ekle<C: GenericClient>(c: &mut C, g: &Value, hesap: Option<&str>) -> Resu
         is_gorev = Some(gid);
     }
     tx.commit().map_err(hata)?;
-    Ok(json!({"id": id, "odeme_gorev": odeme_gorev, "gorev": is_gorev}))
+    Ok(json!({"id": id, "odeme_gorev": odeme_gorev, "gorev": is_gorev, "telefon_eklendi": telefon_eklendi}))
 }
 
 /// Gerçek veritabanı üzerinde senaryo; `icra_api::tests` senaryosundan çağrılır.
@@ -314,6 +333,41 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client, dosya: i64) {
     assert_eq!(n0["odeme"]["tutar"], 12500.5);
     assert_eq!(n0["odeme"]["durum"], "acik");
     assert_eq!(n0["is"]["baslik"], "Borçlu aranacak");
+
+    // 12.12.2026: görüşülen numara notta saklanır ve görüşülen tarafa kendiliğinden eklenir (bir kez).
+    let bag: i64 = c
+        .query_one("SELECT dt.id FROM dosya_taraf dt JOIN taraf t ON t.id = dt.taraf_id WHERE dt.dosya_id = $1 AND dt.rol = 'borclu' ORDER BY dt.id LIMIT 1", &[&dosya])
+        .unwrap()
+        .get(0);
+    assert!(ekle(c, &json!({"dosya": dosya, "zaman": "2026-11-30T11:00", "metin": "x", "telefon": "12ab"}), hesap).is_err(), "bozuk numara");
+    let r = ekle(c, &json!({"dosya": dosya, "zaman": "2026-11-30T11:00", "metin": "Aradım, açmadı.", "telefon": "+90 532 123 45 67", "taraf_bag": bag}), hesap).unwrap();
+    assert_eq!(r["telefon_eklendi"], true);
+    let r = ekle(c, &json!({"dosya": dosya, "zaman": "2026-11-30T11:30", "metin": "Tekrar aradım.", "telefon": "05321234567", "taraf_bag": bag}), hesap).unwrap();
+    assert_eq!(r["telefon_eklendi"], false, "aynı numara ikinci kez eklenmez");
+    // Başka dosyanın tarafı verilirse numara notta kalır, tarafa eklenmez.
+    let r = ekle(c, &json!({"dosya": dosya, "zaman": "2026-11-30T11:40", "metin": "Yanlış bağ.", "telefon": "0532 999 88 77", "taraf_bag": -5}), hesap).unwrap();
+    assert_eq!(r["telefon_eklendi"], false);
+    assert_eq!(oku(c, dosya, hesap).unwrap()["notlar"][0]["telefon"], "0532 999 88 77");
+    let tel = crate::taraf_telefon::dosya_telefonlari(c, dosya).unwrap();
+    let liste = &tel[&bag];
+    assert_eq!(liste.len(), 1, "{liste:?}");
+    assert_eq!((&liste[0]["metin"], &liste[0]["kaynak"], &liste[0]["ekleyen"]), (&json!("0532 123 45 67"), &json!("gorusme"), &json!(ben_ad.as_str())));
+    // Elle ekleme: açıklama boşsa yazılır; ulaşılamıyor işareti konur ve kaldırılır.
+    let r = crate::taraf_telefon::ekle(c, bag, "0532 123 45 67", "Cep", "elle", "x").unwrap();
+    assert_eq!(r["yeni"], false);
+    let id = r["id"].as_i64().unwrap();
+    crate::taraf_telefon::ekle(c, bag, "0312 444 55 66", "İş", "elle", "x").unwrap();
+    crate::taraf_telefon::durum(c, id, true, "Patron").unwrap();
+    let tel = crate::taraf_telefon::dosya_telefonlari(c, dosya).unwrap();
+    let liste = &tel[&bag];
+    assert_eq!(liste.len(), 2);
+    assert_eq!(liste[0]["aciklama"], "İş", "ulaşılabilen önce");
+    assert_eq!((&liste[1]["aciklama"], &liste[1]["isaretleyen"]), (&json!("Cep"), &json!("Patron")));
+    assert!(liste[1]["ulasilamiyor"].is_string());
+    crate::taraf_telefon::durum(c, id, false, "Patron").unwrap();
+    assert!(crate::taraf_telefon::dosya_telefonlari(c, dosya).unwrap()[&bag].iter().all(|t| t["ulasilamiyor"].is_null()));
+    assert!(crate::taraf_telefon::durum(c, -1, true, "x").is_err());
+
     assert_eq!(tutar_coz(&json!("5.000")), Some(5000.0));
     assert_eq!(tutar_coz(&json!("5000.25")), Some(5000.25));
     assert_eq!(tutar_coz(&json!(" 1.234.567,8 TL")), Some(1234567.8));

@@ -316,8 +316,8 @@
     <div class="msg" id="status" style="display:none"><span class="dot warn"></span>Başlatılıyor…</div>
 
     <div id="bag-baska" role="status">
-      <div class="t">Dosya açık olan sekmede açıldı</div>
-      <div class="n">Bu tarayıcıda Çoklu UYAP'a girilmiş bir sekme var; dosyanın penceresi orada açıldı. O sekmeye geçebilirsiniz.</div>
+      <div class="t">Bağlantı açık olan sekmede açıldı</div>
+      <div class="n">Bu tarayıcıda Çoklu UYAP'a girilmiş bir sekme var; bağlantıdaki dosya ya da iş orada açıldı. O sekmeye geçebilirsiniz.</div>
       <div class="eylem">
         <button type="button" class="ana" id="bag-kapat">Bu sekmeyi kapat</button>
         <button type="button" id="bag-burada">Bu sekmede giriş yap</button>
@@ -330,7 +330,7 @@
       <input id="login-pass" name="password" type="password" placeholder="Parola" required />
       <button id="login-btn" type="submit">Bağlan</button>
       <div class="hint" id="login-hint">Büronuzdan aldığınız kimlikle girin — ör. <b>ahmet@kemal-hukuk</b>.</div>
-      <div class="hint" id="login-bag" style="display:none">Giriş yapınca UYAP kendiliğinden açılır ve bağlantıdaki dosyanın penceresi gelir.</div>
+      <div class="hint" id="login-bag" style="display:none">Giriş yapınca UYAP kendiliğinden açılır ve bağlantıdaki dosya ya da iş gelir.</div>
     </form>
 
     <!-- Ana sayfa (pano): giriş doğrulanınca dönen ekran YERİNE bu görünüm açılır.
@@ -474,9 +474,10 @@
       // formu hemen gelir; tünel hazır olunca UYAP zaten kendiliğinden açılır (render → openApp).
       var bagliDosya = null;
       try {
-        var bm = /^#cu-dosya=(\d{1,15})$/.exec(location.hash || "");
+        // 12.12.2026: #cu-is=<id> de (soru sorulan onay işi; İş Listesi'nde açılır). Saklanan değer "is:<id>".
+        var bm = /^#cu-(dosya|is)=(\d{1,15})$/.exec(location.hash || "");
         if (bm) {
-          bagliDosya = bm[1];
+          bagliDosya = bm[1] === "is" ? "is:" + bm[2] : bm[2];
           sessionStorage.setItem("cuRaporDosya", bagliDosya);
           history.replaceState(null, "", location.pathname + location.search);
         }
@@ -770,7 +771,9 @@
           var zaman = setTimeout(function () { bitir(false); }, 1200);
           function bitir(v) { clearTimeout(zaman); try { k.close(); } catch (_) {} sonuc(v); }
           k.onmessage = function (ev) { if (ev.data && ev.data.tur === "alindi" && ev.data.id === id) bitir(true); };
-          k.postMessage({ tur: "rapor-dosya", dosya: Number(dosya), id: id, kaynak: "giris" });
+          var ism = /^is:(\d+)$/.exec(String(dosya));
+          k.postMessage(ism ? { tur: "rapor-is", is: Number(ism[1]), id: id, kaynak: "giris" }
+                            : { tur: "rapor-dosya", dosya: Number(dosya), id: id, kaynak: "giris" });
         });
       }
       if (bagliDosya) {

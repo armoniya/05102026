@@ -1,0 +1,1358 @@
+<!DOCTYPE html>
+<!--
+  XML Düzenleyici (10.12.2026) — bağımsız tek sayfa; henüz ruyap'a bağlı değil.
+  Genel XML, UDF (zip içindeki content.xml), UYAP toplu takip XML'i ve kurum cevabı XML'leri için.
+  Dışa bağımlılık yok: DOMParser / XMLSerializer, ZIP için DecompressionStream / CompressionStream ('deflate-raw').
+  Kaydetme: Chrome'da açılan dosyanın üzerine (File System Access API); olmayan tarayıcıda indirme.
+  Kodlama korunur: UTF-8 (BOM dahil), UTF-16, windows-1254 / ISO-8859-9 dosya aynı kodlamayla yazılır.
+  Tasarım: DESIGN.md (Armonia paleti, :active scale(.97), beliren 200 ms / kaybolan 140 ms, ✓ / ! bildirim).
+-->
+<html lang="tr" data-cu-tema="armonia">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XML Düzenleyici</title>
+<style>
+:root {
+  /* tema.css'teki Armonia değerleri; ruyap'a girince oradaki değişkenler geçerli olur */
+  --cu-vurgu: #5e7d63; --cu-vurgu-koyu: #4c6851; --cu-vurgu-acik: #d3e2d3; --cu-vurgu-zemin: #e4ebe0;
+  --cu-vurgu-kenar: #a9bfa9; --cu-vurgu-yazi: #3f5a44; --cu-vurgu-uzeri: #fff;
+  --cu-t-zemin: #f1eee8; --cu-t-yuzey: #fcfbf8; --cu-t-serit: #f3efe7; --cu-t-kenar: #e8e2d7; --cu-t-yazi: #43423d;
+  --cu-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --soluk: #6f6d66; --hata: #b3261e; --nitelik: #8a5a2b; --deger: #2f6b5a; --yorum: #7a776f;
+  --eslesme: #f6e7b0;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; display: flex; flex-direction: column;
+  font: 13px/1.4 "Segoe UI", system-ui, sans-serif; background: var(--cu-t-zemin); color: var(--cu-t-yazi);
+}
+button, input, textarea { font: inherit; color: inherit; }
+button {
+  border: 1px solid var(--cu-t-kenar); background: var(--cu-t-yuzey); border-radius: 6px; padding: 4px 10px;
+  cursor: pointer; white-space: nowrap;
+  transition: transform 120ms var(--cu-ease-out), background-color 120ms var(--cu-ease-out);
+}
+button:active:not(:disabled) { transform: scale(.97); }
+button:disabled { opacity: .45; cursor: default; }
+button.ana { background: var(--cu-vurgu); border-color: var(--cu-vurgu); color: var(--cu-vurgu-uzeri); }
+button.tehlike { color: var(--hata); }
+button.secik { background: var(--cu-vurgu-zemin); border-color: var(--cu-vurgu-kenar); color: var(--cu-vurgu-yazi); font-weight: 600; }
+button.kucuk { padding: 2px 7px; }
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) { background: var(--cu-vurgu-zemin); }
+  button.ana:hover:not(:disabled) { background: var(--cu-vurgu-koyu); }
+  .satir:hover { background: var(--cu-t-serit); }
+}
+
+/* Araç çubuğu */
+header {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px;
+  background: var(--cu-t-yuzey); border-bottom: 1px solid var(--cu-t-kenar);
+}
+header .ayrac { width: 1px; align-self: stretch; background: var(--cu-t-kenar); margin: 2px 4px; }
+header .bosluk { flex: 1; }
+.segment { display: inline-flex; }
+.segment button { border-radius: 0; }
+.segment button:first-child { border-radius: 6px 0 0 6px; }
+.segment button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+.arama { display: inline-flex; align-items: center; gap: 4px; }
+.arama input {
+  width: 210px; padding: 4px 8px; border: 1px solid var(--cu-t-kenar); border-radius: 6px; background: #fff;
+}
+.arama input:focus, .girdi:focus { outline: 2px solid var(--cu-vurgu-kenar); outline-offset: -1px; }
+#aramaSayac { min-width: 54px; color: var(--soluk); text-align: center; font-variant-numeric: tabular-nums; }
+
+/* Ana alan */
+main { flex: 1; display: flex; min-height: 0; position: relative; }
+#sol { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#agac {
+  flex: 1; overflow: auto; padding: 4px 0; outline: none; user-select: none;
+  font: 13px/22px Consolas, "Cascadia Mono", monospace; background: var(--cu-t-yuzey);
+}
+.satir { white-space: nowrap; padding-right: 14px; cursor: default; min-width: max-content; }
+.satir.secili { background: var(--cu-vurgu-acik); }
+#agac:focus .satir.secili { box-shadow: inset 3px 0 0 var(--cu-vurgu); }
+.satir.eslesme:not(.secili) { background: var(--eslesme); }
+.ok { display: inline-block; width: 16px; text-align: center; color: var(--soluk); cursor: pointer; }
+.e-ad { color: var(--cu-vurgu-yazi); font-weight: 600; }
+.e-nad { color: var(--nitelik); }
+.e-ndeger { color: var(--deger); }
+.e-isaret { color: var(--soluk); }
+.e-metin { color: var(--cu-t-yazi); }
+.e-yorum { color: var(--yorum); font-style: italic; }
+.rozet { color: var(--soluk); margin-left: 6px; font-size: 11px; }
+.daha { padding: 2px 0; }
+.daha button { font: 12px "Segoe UI", system-ui, sans-serif; padding: 1px 8px; }
+
+#kaynakKutu { flex: 1; display: none; flex-direction: column; min-height: 0; background: var(--cu-t-yuzey); }
+#kaynak {
+  flex: 1; width: 100%; border: 0; resize: none; padding: 8px 10px; outline: none; background: var(--cu-t-yuzey);
+  font: 13px/20px Consolas, "Cascadia Mono", monospace; white-space: pre; tab-size: 2;
+}
+.kaynak-cubuk {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--cu-t-kenar);
+}
+#kaynakHata { flex: 1; color: var(--hata); min-height: 1.4em; }
+
+/* Düzenleme paneli */
+#panel {
+  width: 420px; flex: none; overflow: auto; padding: 12px 14px;
+  border-left: 1px solid var(--cu-t-kenar); background: var(--cu-t-zemin);
+}
+.p-ust { display: flex; align-items: baseline; gap: 8px; margin-bottom: 10px; min-width: 0; }
+.p-tur {
+  flex: none; font-size: 11px; font-weight: 600; letter-spacing: .02em; padding: 1px 8px; border-radius: 10px;
+  background: var(--cu-vurgu-zemin); color: var(--cu-vurgu-yazi);
+}
+.p-yol { color: var(--soluk); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.islemler { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 14px; }
+.alan { display: flex; flex-direction: column; gap: 3px; margin-bottom: 4px; }
+.alan > span, .bolum > span { font-size: 12px; font-weight: 600; color: var(--soluk); }
+.girdi {
+  width: 100%; padding: 5px 8px; border: 1px solid var(--cu-t-kenar); border-radius: 6px; background: #fff;
+  font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px;
+}
+.girdi.hatali { border-color: var(--hata); outline-color: var(--hata); }
+.alan-hata { color: var(--hata); font-size: 12px; min-height: 1.2em; margin-bottom: 8px; }
+.bolum { display: flex; align-items: center; justify-content: space-between; margin: 6px 0 5px; }
+.nitelikler { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+.nitelik { display: grid; grid-template-columns: 38% 1fr auto; gap: 4px; align-items: center; }
+textarea.girdi { resize: vertical; min-height: 120px; line-height: 1.45; white-space: pre-wrap; }
+.soluk { color: var(--soluk); }
+.not { font-size: 12px; color: var(--soluk); margin: 6px 0 0; }
+
+/* Boş durum */
+#bos {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; background: var(--cu-t-zemin); text-align: center;
+}
+#bos[hidden] { display: none; }
+#bos .kutu {
+  padding: 28px 36px; border: 2px dashed var(--cu-vurgu-kenar); border-radius: 14px; background: var(--cu-t-yuzey);
+}
+#bos h1 { font-size: 18px; margin: 0 0 6px; color: var(--cu-vurgu-yazi); }
+#bos p { margin: 0 0 16px; color: var(--soluk); }
+body.surukle #bos .kutu, body.surukle #agac { outline: 3px solid var(--cu-vurgu); outline-offset: -3px; }
+
+/* Durum çubuğu */
+footer {
+  display: flex; gap: 14px; align-items: center; padding: 3px 10px; font-size: 12px; color: var(--soluk);
+  background: var(--cu-t-yuzey); border-top: 1px solid var(--cu-t-kenar); white-space: nowrap; overflow: hidden;
+}
+footer .degisti { color: var(--hata); font-weight: 600; }
+footer .bosluk { flex: 1; }
+
+/* Bildirim (✓ / !) */
+#bildirim {
+  position: fixed; right: 16px; top: 50px; max-width: 460px; padding: 8px 14px; border-radius: 8px;
+  background: var(--cu-vurgu-koyu); color: #fff; box-shadow: 0 4px 16px rgba(0, 0, 0, .15);
+  opacity: 0; transform: translateY(-6px) scale(.98); pointer-events: none;
+  transition: opacity 140ms var(--cu-ease-out), transform 140ms var(--cu-ease-out);
+}
+#bildirim.gor { opacity: 1; transform: none; transition-duration: 200ms; }
+#bildirim.hata { background: var(--hata); }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <button id="bYeni" title="Boş bir XML belgesi">Yeni</button>
+  <button id="bAc" title="Ctrl+O">Aç</button>
+  <button id="bKaydet" class="ana" title="Ctrl+S — açılan dosyanın üzerine yazar">Kaydet</button>
+  <button id="bFarkli" title="Ctrl+Shift+S">Farklı kaydet</button>
+  <span class="ayrac"></span>
+  <button id="bGeri" title="Geri al (Ctrl+Z)">↶ Geri al</button>
+  <button id="bIleri" title="Yinele (Ctrl+Y)">↷ Yinele</button>
+  <span class="ayrac"></span>
+  <button id="bBicim" title="Girintileri düzenler; metin içeriğine dokunmaz">Biçimlendir</button>
+  <button id="bDaralt" title="Bütün dalları kapatır">Tümünü daralt</button>
+  <span class="segment">
+    <button id="gAgac" class="secik" title="Ağaç görünümü">Ağaç</button>
+    <button id="gKaynak" title="Ham XML metni">Kaynak</button>
+  </span>
+  <span class="bosluk"></span>
+  <span class="arama">
+    <input id="ara" type="search" placeholder="Ara (Ctrl+F)" title="Etiket adında, niteliklerde ve metinde arar" spellcheck="false">
+    <span id="aramaSayac"></span>
+    <button id="aOnceki" class="kucuk" title="Önceki (Shift+Enter)">▲</button>
+    <button id="aSonraki" class="kucuk" title="Sonraki (Enter)">▼</button>
+  </span>
+</header>
+
+<main>
+  <div id="sol">
+    <div id="agac" tabindex="0" role="tree" aria-label="XML ağacı"></div>
+    <div id="kaynakKutu">
+      <textarea id="kaynak" spellcheck="false" wrap="off" aria-label="XML kaynağı"></textarea>
+      <div class="kaynak-cubuk">
+        <span id="kaynakHata"></span>
+        <button id="kUygula" class="ana" title="Metni ağaca aktarır">Ağaca uygula</button>
+      </div>
+    </div>
+  </div>
+  <aside id="panel" aria-label="Düzenleme"></aside>
+  <div id="bos">
+    <div class="kutu">
+      <h1>XML Düzenleyici</h1>
+      <p>XML ya da UDF dosyasını buraya bırakın veya açın.</p>
+      <button id="bosAc" class="ana">Dosya aç</button>
+      <button id="bosYeni">Yeni belge</button>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <span id="dAd"></span><span id="dTur"></span><span id="dKod"></span><span id="dSay"></span>
+  <span id="dDegisti" class="degisti"></span>
+  <span class="bosluk"></span>
+  <span id="dNot"></span>
+</footer>
+<div id="bildirim" role="status" aria-live="polite"></div>
+<input id="dosyaGirdi" type="file" accept=".xml,.udf,.xsd,.xsl,.xslt,.kml,.svg,.config,application/xml,text/xml" hidden>
+
+<script>
+'use strict';
+// ───────────────────────────── Ortak ─────────────────────────────
+const $ = (s) => document.querySelector(s);
+const SAYFA = 300;                       // bir dalda ilk çizilen düğüm sayısı (büyük toplu takip dosyaları için)
+const GERI_SINIR = 100, GERI_BOYUT = 40e6; // geri alma: en çok 100 adım ya da toplam ~40 milyon karakter
+const XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+
+const durum = {
+  doc: null, hamMetin: null, ad: 'yeni.xml', handle: null,
+  zip: null, zipXmlAdi: null,               // UDF / ZIP: bütün girdiler + düzenlenen XML'in adı
+  kodlama: 'utf-8', bom: false, crlf: false, bildirim: '',
+  secili: null, acik: new Set(), goster: new WeakMap(),
+  degisti: false, geri: [], ileri: [], gorunum: 'agac',
+  eslesme: [], eslesmeKume: new Set(), eslesmeSira: -1,
+};
+const satirlar = new WeakMap();           // XML düğümü → ağaç satırı
+let kaynakKirli = false, grupAcik = false;
+
+function e(etiket, oz = {}, ...cocuklar) {
+  const d = document.createElement(etiket);
+  for (const [k, v] of Object.entries(oz)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'sinif') d.className = v;
+    else if (k === 'metin') d.textContent = v;
+    else if (k === 'value') d.value = v;
+    else if (k.startsWith('on')) d.addEventListener(k.slice(2), v);
+    else d.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of cocuklar) if (c != null && c !== false) d.append(c);
+  return d;
+}
+const dugme = (metin, fn, ipucu, sinif) => e('button', { metin, onclick: fn, title: ipucu, sinif });
+const kisalt = (s, n) => {
+  s = s.replace(/\s+/g, ' ').trim();
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+};
+
+let bildirimZaman;
+function bildir(metin, tur = 'tamam') {
+  const b = $('#bildirim');
+  b.textContent = (tur === 'hata' ? '! ' : '✓ ') + metin;
+  b.className = 'gor' + (tur === 'hata' ? ' hata' : '');
+  clearTimeout(bildirimZaman);
+  bildirimZaman = setTimeout(() => { b.className = tur === 'hata' ? 'hata' : ''; }, tur === 'hata' ? 5000 : 2600);
+}
+
+// ───────────────────────────── XML yardımcıları ─────────────────────────────
+function gorunur(n) {
+  switch (n.nodeType) {
+    case 1: case 4: case 7: case 8: case 10: return true;
+    case 3: return n.data.trim() !== '';
+  }
+  return false;
+}
+const gorunenCocuklar = (n) => Array.prototype.filter.call(n.childNodes, gorunur);
+// Yaprak öğe: yalnız metin / CDATA içerir (ya da boştur); metni sağ panelde düzenlenir, ağaçta satır içinde görünür.
+function yaprakMi(el) {
+  for (const c of el.childNodes) if (c.nodeType !== 3 && c.nodeType !== 4) return false;
+  return true;
+}
+// Yaprak öğenin metin düğümü ağaçta ayrı satır değildir; aramada ve seçimde öğenin kendisi kullanılır.
+function gosterimDugumu(n) {
+  const p = n.parentNode;
+  if ((n.nodeType === 3 || n.nodeType === 4) && p && p.nodeType === 1 && yaprakMi(p)) return p;
+  return n;
+}
+function girintiSec(n) {
+  const o = n.previousSibling;
+  return o && o.nodeType === 3 && !o.data.trim() ? o.data : null;
+}
+
+function cozumle(metin) {
+  const doc = new DOMParser().parseFromString(metin, 'application/xml');
+  const hata = doc.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'parsererror')[0]
+    || (doc.documentElement && doc.documentElement.localName === 'parsererror' ? doc.documentElement : null);
+  if (hata) {
+    const ham = hata.textContent.replace(/Below is a rendering of the page.*$/s, '');
+    const m = ham.match(/line (\d+) at column (\d+):\s*([^\n]+)/i) || ham.match(/(?:Line|Satır) Number (\d+), Column (\d+):\s*([^\n]*)/i);
+    const err = new Error(m ? `Satır ${m[1]}, sütun ${m[2]}: ${m[3].trim()}` : kisalt(ham, 300));
+    if (m) { err.satir = +m[1]; err.sutun = +m[2]; }
+    throw err;
+  }
+  return doc;
+}
+const bildirimAl = (metin) => { const m = metin.match(/^﻿?\s*(<\?xml\s[^?]*\?>)/); return m ? m[1] : ''; };
+
+// Chrome'un serileştiricisi bildirimi kendisi de yazabilir (kökle aynı satırda); asıl bildirim kendi satırında korunur.
+function metinHali() {
+  const s = new XMLSerializer().serializeToString(durum.doc).replace(/^<\?xml\s[^?]*\?>\s*/, '');
+  return durum.bildirim ? durum.bildirim + '\n' + s : s;
+}
+// XML 1.0 "Name" (önekli ad: tek ':'). Güncel Chrome createElementNS / createAttributeNS'te bunu artık denetlemiyor.
+const AD_BAS = 'A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C\\u200D' +
+  '\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
+const AD_PARCA = `[${AD_BAS}][${AD_BAS}\\-.0-9\\u00B7\\u0300-\\u036F\\u203F\\u2040]*`;
+const XML_AD = new RegExp(`^${AD_PARCA}(?::${AD_PARCA})?$`, 'u');
+
+function yol(n) {
+  const y = [];
+  while (n.parentNode) { y.unshift(Array.prototype.indexOf.call(n.parentNode.childNodes, n)); n = n.parentNode; }
+  return y;
+}
+function dugumBul(y) {
+  let n = durum.doc;
+  for (const i of y) { n = n && n.childNodes[i]; if (!n) return null; }
+  return n;
+}
+function yolMetni(n) {
+  const p = [];
+  for (let c = n; c && c.nodeType !== 9; c = c.parentNode) {
+    let ad;
+    if (c.nodeType === 1) {
+      ad = c.nodeName;
+      if (c.parentNode) {
+        const ayni = Array.prototype.filter.call(c.parentNode.children, (x) => x.nodeName === c.nodeName);
+        if (ayni.length > 1) ad += `[${ayni.indexOf(c) + 1}]`;
+      }
+    } else ad = { 3: 'text()', 4: 'text()', 7: 'processing-instruction()', 8: 'comment()', 10: 'doctype' }[c.nodeType];
+    p.unshift(ad);
+  }
+  return '/' + p.join('/');
+}
+
+// ───────────────────────────── Kodlama ─────────────────────────────
+function baytCoz(b) {
+  if (b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF) return { metin: new TextDecoder('utf-8').decode(b), kodlama: 'utf-8', bom: true };
+  if (b[0] === 0xFF && b[1] === 0xFE) return { metin: new TextDecoder('utf-16le').decode(b), kodlama: 'utf-16le', bom: true };
+  if (b[0] === 0xFE && b[1] === 0xFF) return { metin: new TextDecoder('utf-16be').decode(b), kodlama: 'utf-16be', bom: true };
+  const bas = String.fromCharCode.apply(null, b.subarray(0, 300));
+  const m = bas.match(/<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']/i);
+  let kod = 'utf-8', uyari = null;
+  if (m) {
+    try { kod = new TextDecoder(m[1]).encoding; } catch { uyari = `"${m[1]}" kodlaması tanınmadı; UTF-8 olarak açıldı.`; }
+  }
+  if (kod === 'utf-8') {
+    try { return { metin: new TextDecoder('utf-8', { fatal: true }).decode(b), kodlama: 'utf-8', uyari }; }
+    catch {
+      return { metin: new TextDecoder('windows-1254').decode(b), kodlama: 'windows-1254', kodDuzelt: true,
+        uyari: 'Dosya geçerli UTF-8 değil; Türkçe (windows-1254) olarak açıldı ve öyle kaydedilecek.' };
+    }
+  }
+  return { metin: new TextDecoder(kod).decode(b), kodlama: kod, uyari };
+}
+
+const tekBaytHarita = new Map();
+function tekBaytKodla(metin, kodlama) {
+  let h = tekBaytHarita.get(kodlama);
+  if (!h) {
+    h = new Map(); const d = new TextDecoder(kodlama);
+    for (let b = 0; b < 256; b++) { const c = d.decode(new Uint8Array([b])); if (c !== '�' && !h.has(c)) h.set(c, b); }
+    tekBaytHarita.set(kodlama, h);
+  }
+  const out = []; let kayip = 0;
+  for (const c of metin) {
+    const b = h.get(c);
+    if (b !== undefined) out.push(b);
+    else { kayip++; for (const k of `&#${c.codePointAt(0)};`) out.push(k.charCodeAt(0)); }
+  }
+  return { bayt: new Uint8Array(out), kayip };
+}
+function baytaCevir(metin) {
+  if (durum.crlf) metin = metin.replace(/\r?\n/g, '\r\n');
+  const k = durum.kodlama;
+  if (k === 'utf-8') {
+    const g = new TextEncoder().encode(metin);
+    if (!durum.bom) return g;
+    const s = new Uint8Array(g.length + 3); s.set([0xEF, 0xBB, 0xBF]); s.set(g, 3); return s;
+  }
+  if (k === 'utf-16le' || k === 'utf-16be') {
+    const s = new Uint8Array(2 + metin.length * 2); const dv = new DataView(s.buffer);
+    dv.setUint16(0, 0xFEFF, k === 'utf-16le');
+    for (let i = 0; i < metin.length; i++) dv.setUint16(2 + i * 2, metin.charCodeAt(i), k === 'utf-16le');
+    return s;
+  }
+  const r = tekBaytKodla(metin, k);
+  if (r.kayip) bildir(`${r.kayip} karakter ${k} kodlamasında yok; &#…; olarak yazıldı.`, 'hata');
+  return r.bayt;
+}
+
+// ───────────────────────────── ZIP (UDF) ─────────────────────────────
+const CRC_T = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(b) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+async function akis(bayt, donusturucu) {
+  const s = new Blob([bayt]).stream().pipeThrough(donusturucu);
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+function zipOku(b) {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let son = -1;
+  for (let i = b.length - 22; i >= Math.max(0, b.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { son = i; break; }
+  if (son < 0) throw new Error('ZIP dizini bulunamadı; dosya bozuk olabilir.');
+  const sayi = dv.getUint16(son + 10, true);
+  let o = dv.getUint32(son + 16, true);
+  const girdiler = [];
+  for (let k = 0; k < sayi; k++) {
+    if (dv.getUint32(o, true) !== 0x02014b50) throw new Error('ZIP dizini bozuk.');
+    const bayrak = dv.getUint16(o + 8, true), adU = dv.getUint16(o + 28, true);
+    const ekU = dv.getUint16(o + 30, true), yorumU = dv.getUint16(o + 32, true), yerel = dv.getUint32(o + 42, true);
+    if (bayrak & 1) throw new Error('Şifreli ZIP açılamaz.');
+    const adBayt = b.slice(o + 46, o + 46 + adU);
+    const veriBas = yerel + 30 + dv.getUint16(yerel + 26, true) + dv.getUint16(yerel + 28, true);
+    const sikisik = dv.getUint32(o + 20, true);
+    girdiler.push({
+      ad: new TextDecoder('utf-8').decode(adBayt), adBayt, bayrak,
+      yontem: dv.getUint16(o + 10, true), saat: dv.getUint16(o + 12, true), tarih: dv.getUint16(o + 14, true),
+      crc: dv.getUint32(o + 16, true), boyut: dv.getUint32(o + 24, true), veri: b.slice(veriBas, veriBas + sikisik),
+    });
+    o += 46 + adU + ekU + yorumU;
+  }
+  return girdiler;
+}
+async function zipAc(g) {
+  if (g.yontem === 0) return g.veri;
+  if (g.yontem === 8) return akis(g.veri, new DecompressionStream('deflate-raw'));
+  throw new Error(`Desteklenmeyen sıkıştırma yöntemi (${g.yontem}).`);
+}
+function zipYaz(girdiler) {
+  const parca = [], merkez = []; let o = 0;
+  for (const g of girdiler) {
+    const bayrak = g.bayrak & ~0x8; // boyutlar yerel başlıkta yazılı; veri tanımlayıcısı yok
+    const y = new Uint8Array(30 + g.adBayt.length), yv = new DataView(y.buffer);
+    yv.setUint32(0, 0x04034b50, true); yv.setUint16(4, 20, true); yv.setUint16(6, bayrak, true);
+    yv.setUint16(8, g.yontem, true); yv.setUint16(10, g.saat, true); yv.setUint16(12, g.tarih, true);
+    yv.setUint32(14, g.crc, true); yv.setUint32(18, g.veri.length, true); yv.setUint32(22, g.boyut, true);
+    yv.setUint16(26, g.adBayt.length, true); y.set(g.adBayt, 30);
+    const m = new Uint8Array(46 + g.adBayt.length), mv = new DataView(m.buffer);
+    mv.setUint32(0, 0x02014b50, true); mv.setUint16(4, 20, true); mv.setUint16(6, 20, true); mv.setUint16(8, bayrak, true);
+    mv.setUint16(10, g.yontem, true); mv.setUint16(12, g.saat, true); mv.setUint16(14, g.tarih, true);
+    mv.setUint32(16, g.crc, true); mv.setUint32(20, g.veri.length, true); mv.setUint32(24, g.boyut, true);
+    mv.setUint16(28, g.adBayt.length, true); mv.setUint32(42, o, true); m.set(g.adBayt, 46);
+    parca.push(y, g.veri); merkez.push(m); o += y.length + g.veri.length;
+  }
+  const mBoy = merkez.reduce((a, m) => a + m.length, 0);
+  const s = new Uint8Array(22), sv = new DataView(s.buffer);
+  sv.setUint32(0, 0x06054b50, true); sv.setUint16(8, girdiler.length, true); sv.setUint16(10, girdiler.length, true);
+  sv.setUint32(12, mBoy, true); sv.setUint32(16, o, true);
+  return new Blob([...parca, ...merkez, s], { type: 'application/octet-stream' });
+}
+
+// ───────────────────────────── Dosya aç / kaydet ─────────────────────────────
+async function yukleBayt(ad, bayt, handle) {
+  let zip = null, zipXmlAdi = null, xmlBayt = bayt;
+  if (bayt.length > 4 && bayt[0] === 0x50 && bayt[1] === 0x4B && bayt[2] === 3 && bayt[3] === 4) {
+    zip = zipOku(bayt);
+    const g = zip.find((x) => x.ad.toLowerCase() === 'content.xml') || zip.find((x) => /\.xml$/i.test(x.ad));
+    if (!g) throw new Error('Arşivin içinde XML yok.');
+    xmlBayt = await zipAc(g); zipXmlAdi = g.ad;
+  }
+  const c = baytCoz(xmlBayt);
+  let bildirimMetni = bildirimAl(c.metin);
+  if (c.kodDuzelt && bildirimMetni) bildirimMetni = bildirimMetni.replace(/encoding\s*=\s*["'][^"']*["']/i, 'encoding="windows-1254"');
+  Object.assign(durum, {
+    ad, handle, zip, zipXmlAdi, kodlama: c.kodlama, bom: !!c.bom, crlf: c.metin.includes('\r\n'), bildirim: bildirimMetni,
+    geri: [], ileri: [], degisti: false, secili: null, acik: new Set(), goster: new WeakMap(), doc: null, hamMetin: null,
+  });
+  grupAcik = false;
+  aramaTemizle();
+  $('#bos').hidden = true;
+  try {
+    durum.doc = cozumle(c.metin);
+    durum.acik.add(durum.doc.documentElement);
+    gorunumGoster('agac');
+    agaciCiz();
+    sec(durum.doc.documentElement);
+    $('#agac').focus({ preventScroll: true });
+    if (c.uyari) bildir(c.uyari, 'hata');
+    else bildir(zip ? `${ad} açıldı (${zipXmlAdi}).` : `${ad} açıldı.`);
+  } catch (err) {
+    durum.hamMetin = c.metin;
+    $('#kaynak').value = c.metin;
+    kaynakKirli = true;
+    gorunumGoster('kaynak');
+    $('#agac').textContent = '';
+    paneliCiz();
+    hataGoster(err);
+    bildir('XML hatalı; kaynak görünümünde düzeltip "Ağaca uygula"ya basın.', 'hata');
+  }
+  tumunuYenile();
+}
+
+async function dosyaAc(dosya, handle) {
+  try { await yukleBayt(dosya.name, new Uint8Array(await dosya.arrayBuffer()), handle || null); }
+  catch (err) { console.error(err); bildir('Dosya açılamadı: ' + err.message, 'hata'); }
+}
+const vazgec = () => durum.degisti && !confirm('Kaydedilmemiş değişiklikler var. Yine de devam edilsin mi?');
+
+async function acDiyalog() {
+  if (vazgec()) return;
+  if (window.showOpenFilePicker) {
+    try {
+      const [h] = await showOpenFilePicker({
+        types: [{ description: 'XML ve UDF', accept: { 'application/xml': ['.xml', '.udf', '.xsd', '.xsl', '.kml', '.config'] } }],
+      });
+      await dosyaAc(await h.getFile(), h);
+      return;
+    } catch (err) { if (err.name === 'AbortError') return; }
+  }
+  $('#dosyaGirdi').click();
+}
+
+function yeniBelge() {
+  if (vazgec()) return;
+  const metin = '<?xml version="1.0" encoding="UTF-8"?>\n<kok>\n</kok>';
+  yukleBayt('yeni.xml', new TextEncoder().encode(metin), null);
+}
+
+async function kaydet(farkli) {
+  if (durum.gorunum === 'kaynak' && (kaynakKirli || !durum.doc) && !kaynakUygula()) return;
+  if (!durum.doc) return;
+  let bayt = baytaCevir(metinHali()), blob;
+  if (durum.zip) {
+    const g = durum.zip.find((x) => x.ad === durum.zipXmlAdi);
+    g.veri = await akis(bayt, new CompressionStream('deflate-raw'));
+    g.crc = crc32(bayt); g.boyut = bayt.length; g.yontem = 8;
+    const d = new Date();
+    g.saat = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    g.tarih = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    blob = zipYaz(durum.zip);
+  } else blob = new Blob([bayt], { type: 'application/xml' });
+
+  try {
+    if (!farkli && durum.handle && durum.handle.createWritable) {
+      await yaz(durum.handle, blob);
+    } else if (window.showSaveFilePicker) {
+      const uzanti = (durum.ad.match(/\.[^.]+$/) || ['.xml'])[0].toLowerCase();
+      const h = await showSaveFilePicker({
+        suggestedName: durum.ad,
+        types: [{ description: durum.zip ? 'Belge' : 'XML dosyası', accept: { [durum.zip ? 'application/octet-stream' : 'application/xml']: [uzanti] } }],
+      });
+      await yaz(h, blob);
+      durum.handle = h; durum.ad = h.name;
+    } else {
+      const a = e('a', { href: URL.createObjectURL(blob), download: durum.ad });
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    console.error(err); bildir('Kaydedilemedi: ' + err.message, 'hata'); return;
+  }
+  durum.degisti = false;
+  tumunuYenile();
+  bildir(`${durum.ad} kaydedildi.`);
+}
+async function yaz(h, blob) { const w = await h.createWritable(); await w.write(blob); await w.close(); }
+
+// ───────────────────────────── Ağaç ─────────────────────────────
+function agaciCiz() {
+  const kap = $('#agac'), st = kap.scrollTop, sl = kap.scrollLeft;
+  kap.textContent = '';
+  if (!durum.doc) return;
+  const frag = document.createDocumentFragment();
+  for (const c of gorunenCocuklar(durum.doc)) dalCiz(c, 0, frag);
+  kap.appendChild(frag);
+  kap.scrollTop = st; kap.scrollLeft = sl;
+  seciliIsaretle();
+}
+function dalCiz(n, d, hedef) {
+  hedef.appendChild(satirYap(n, d));
+  if (n.nodeType === 1 && !yaprakMi(n) && durum.acik.has(n)) {
+    const cocuk = gorunenCocuklar(n), p = pencere(n);
+    const bas = Math.min(p.bas, Math.max(0, cocuk.length - 1)), son = Math.min(cocuk.length, bas + p.adet);
+    const kutu = e('div', { sinif: 'cocuklar', role: 'group' });
+    const dahaSatiri = (metin, yeni) => e('div', { sinif: 'daha', style: `padding-left:${(d + 1) * 16 + 20}px` },
+      dugme(metin, () => { durum.goster.set(n, yeni); yenidenCiz(n); }));
+    const sayi = (x) => x.toLocaleString('tr');
+    if (bas > 0) {
+      const k = Math.min(SAYFA, bas);
+      kutu.appendChild(dahaSatiri(`↑ önceki ${sayi(k)} düğümü göster (üstte ${sayi(bas)})`, { bas: bas - k, adet: p.adet + k }));
+    }
+    for (let i = bas; i < son; i++) dalCiz(cocuk[i], d + 1, kutu);
+    if (son < cocuk.length) {
+      const kalan = cocuk.length - son;
+      kutu.appendChild(dahaSatiri(`↓ ${sayi(Math.min(SAYFA, kalan))} düğüm daha göster (altta ${sayi(kalan)})`, { bas, adet: p.adet + SAYFA }));
+    }
+    hedef.appendChild(kutu);
+  }
+}
+// Bir dalda çizilen düğüm aralığı: büyük dosyada yalnız bu pencere çizilir (varsayılan: ilk SAYFA düğüm).
+const pencere = (n) => durum.goster.get(n) || { bas: 0, adet: SAYFA };
+function satirYap(n, d) {
+  const s = e('div', { sinif: 'satir', role: 'treeitem', style: `padding-left:${d * 16 + 4}px` });
+  s.dataset.d = d; s._n = n; satirlar.set(n, s);
+  const acilir = n.nodeType === 1 && !yaprakMi(n);
+  const ok = e('span', { sinif: 'ok' });
+  if (acilir) { const a = durum.acik.has(n); ok.textContent = a ? '▾' : '▸'; s.setAttribute('aria-expanded', a); }
+  s.appendChild(ok);
+  etiketYaz(s, n);
+  if (acilir && !durum.acik.has(n) && n.childElementCount) s.appendChild(e('span', { sinif: 'rozet', metin: `${n.childElementCount.toLocaleString('tr')} öğe` }));
+  if (durum.eslesmeKume.has(n)) s.classList.add('eslesme');
+  if (n === durum.secili) s.classList.add('secili');
+  return s;
+}
+function etiketYaz(s, n) {
+  const p = (sinif, metin) => s.appendChild(e('span', { sinif, metin }));
+  switch (n.nodeType) {
+    case 1: {
+      p('e-isaret', '<'); p('e-ad', n.nodeName);
+      const nit = n.attributes;
+      for (let i = 0; i < nit.length && i < 4; i++) {
+        p('e-nad', ' ' + nit[i].name); p('e-isaret', '="'); p('e-ndeger', kisalt(nit[i].value, 40)); p('e-isaret', '"');
+      }
+      if (nit.length > 4) p('e-isaret', ` …+${nit.length - 4}`);
+      if (yaprakMi(n)) {
+        const m = n.textContent;
+        if (m === '' ) p('e-isaret', '/>');
+        else { p('e-isaret', '>'); p('e-metin', kisalt(m, 90)); p('e-isaret', '</'); p('e-ad', n.nodeName); p('e-isaret', '>'); }
+      } else p('e-isaret', '>');
+      break;
+    }
+    case 3: p('e-metin', '"' + kisalt(n.data, 100) + '"'); break;
+    case 4: p('e-isaret', '<![CDATA['); p('e-metin', kisalt(n.data, 90)); p('e-isaret', ']]>'); break;
+    case 7: p('e-isaret', '<?'); p('e-ad', n.target); p('e-metin', ' ' + kisalt(n.data, 80)); p('e-isaret', '?>'); break;
+    case 8: p('e-yorum', '<!-- ' + kisalt(n.data, 100) + ' -->'); break;
+    case 10: p('e-isaret', '<!DOCTYPE ' + n.name + '>'); break;
+  }
+}
+// Bir düğümü (ve açıksa alt dalını) yerinde yeniden çizer; belge düzeyindeyse bütün ağacı.
+function yenidenCiz(n) {
+  const s = n && satirlar.get(n);
+  if (!n || n.nodeType === 9 || !s || !s.isConnected || !n.isConnected) { agaciCiz(); return; }
+  const sonraki = s.nextElementSibling;
+  if (sonraki && sonraki.classList.contains('cocuklar')) sonraki.remove();
+  const frag = document.createDocumentFragment();
+  dalCiz(n, +s.dataset.d, frag);
+  s.replaceWith(frag);
+  seciliIsaretle();
+}
+// Yalnız satırın kendisini (etiket metnini) yeniler; alt dal kutusu yerinde kalır.
+function satiriYenile(n) {
+  const s = satirlar.get(n);
+  if (s && s.isConnected) s.replaceWith(satirYap(n, +s.dataset.d));
+}
+function seciliIsaretle() {
+  const kap = $('#agac');
+  for (const s of kap.querySelectorAll('.satir.secili')) { s.classList.remove('secili'); s.removeAttribute('aria-selected'); }
+  const s = durum.secili && satirlar.get(durum.secili);
+  if (s && s.isConnected) { s.classList.add('secili'); s.setAttribute('aria-selected', 'true'); }
+}
+function sec(n, { kaydir = true, blok = 'nearest' } = {}) {
+  durum.secili = n;
+  // Seçilen düğüm kapalı bir dalda ya da çizilen pencerenin dışındaysa önce görünür yap
+  if (n && n.isConnected && !satirlar.get(gosterimDugumu(n))?.isConnected) { gorunurYap(n); agaciCiz(); }
+  seciliIsaretle();
+  paneliCiz();
+  const s = n && satirlar.get(n);
+  if (kaydir && s && s.isConnected) s.scrollIntoView({ block: blok, inline: 'nearest' });
+}
+function acKapat(n) {
+  if (durum.acik.has(n)) durum.acik.delete(n); else durum.acik.add(n);
+  yenidenCiz(n);
+}
+// Düğümün bütün atalarını açar; düğüm çizilen pencerenin dışındaysa pencereyi oraya kaydırır. Ağaç değiştiyse true.
+function gorunurYap(n) {
+  let degisti = false;
+  for (let c = n, p = n.parentNode; p && p.nodeType === 1; c = p, p = p.parentNode) {
+    if (!durum.acik.has(p)) { durum.acik.add(p); degisti = true; }
+    const i = gorunenCocuklar(p).indexOf(c), w = pencere(p);
+    if (i < w.bas || i >= w.bas + w.adet) { durum.goster.set(p, { bas: Math.floor(i / SAYFA) * SAYFA, adet: SAYFA }); degisti = true; }
+  }
+  return degisti;
+}
+function altAgaciAc(el) {
+  let say = 0;
+  const w = durum.doc.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
+  for (let n = el; n; n = w.nextNode()) {
+    if (!yaprakMi(n)) { durum.acik.add(n); if (++say >= 3000) break; }
+  }
+  yenidenCiz(el);
+  if (say >= 3000) bildir('Dal çok büyük; ilk 3.000 alt dal açıldı.', 'hata');
+}
+
+// ───────────────────────────── Geri al / yinele ─────────────────────────────
+function anlik() {
+  return {
+    xml: new XMLSerializer().serializeToString(durum.doc), bildirim: durum.bildirim,
+    secili: durum.secili && durum.secili.isConnected ? yol(durum.secili) : null,
+    acik: [...durum.acik].filter((n) => n.isConnected).map(yol),
+  };
+}
+function kaydetGeri() {
+  durum.geri.push(anlik());
+  durum.ileri = [];
+  let t = 0;
+  for (let i = durum.geri.length - 1; i >= 0; i--) {
+    t += durum.geri[i].xml.length;
+    if (t > GERI_BOYUT || durum.geri.length - i > GERI_SINIR) { durum.geri.splice(0, i + 1); break; }
+  }
+}
+function anligaDon(a) {
+  durum.doc = cozumle(a.xml);
+  durum.bildirim = a.bildirim;
+  durum.acik = new Set(a.acik.map(dugumBul).filter(Boolean));
+  durum.goster = new WeakMap();
+  durum.secili = (a.secili && dugumBul(a.secili)) || durum.doc.documentElement;
+  if ($('#ara').value) aramaYap($('#ara').value, false); else agaciCiz();
+  sec(durum.secili);
+  degisiklikVar();
+}
+function geriAl() {
+  if (!durum.geri.length) return;
+  grupAcik = false;
+  durum.ileri.push(anlik());
+  anligaDon(durum.geri.pop());
+}
+function yinele() {
+  if (!durum.ileri.length) return;
+  grupAcik = false;
+  durum.geri.push(anlik());
+  anligaDon(durum.ileri.pop());
+}
+// Ayrık işlem (ekle, sil, taşı…): önce anlık görüntü alınır.
+function islem(fn) { grupAcik = false; kaydetGeri(); fn(); degisiklikVar(); }
+// Yazarak yapılan değişiklik: bir alana odaklanıp yazılan her şey tek geri alma adımıdır.
+function canliDegisiklik(fn) { if (!grupAcik) { kaydetGeri(); grupAcik = true; } fn(); degisiklikVar(); }
+
+function degisiklikVar() { durum.degisti = true; tumunuYenile(); }
+
+// ───────────────────────────── Düzenleme işlemleri ─────────────────────────────
+function yeniOge(baglam) { return durum.doc.createElementNS(baglam.lookupNamespaceURI(null), 'yeni'); }
+
+function altOgeEkle(el) {
+  const yeni = yeniOge(el), doc = durum.doc;
+  islem(() => {
+    const son = el.lastElementChild;
+    if (son) {
+      const ws = girintiSec(son);
+      el.insertBefore(yeni, son.nextSibling);
+      if (ws) el.insertBefore(doc.createTextNode(ws), yeni);
+    } else if (yaprakMi(el) && !el.textContent.trim()) {
+      const ws = girintiSec(el) || '\n';
+      while (el.firstChild) el.removeChild(el.firstChild);
+      el.append(doc.createTextNode(ws + '  '), yeni, doc.createTextNode(ws));
+    } else el.appendChild(yeni);
+    durum.acik.add(el);
+  });
+  yenidenCiz(el);
+  sec(yeni);
+  adaOdaklan();
+}
+function sonrasinaEkle(n, yeni) {
+  const p = n.parentNode, ws = girintiSec(n);
+  yeni = yeni || yeniOge(p.nodeType === 1 ? p : n);
+  islem(() => {
+    p.insertBefore(yeni, n.nextSibling);
+    if (ws) p.insertBefore(durum.doc.createTextNode(ws), yeni);
+  });
+  yenidenCiz(p);
+  sec(yeni);
+  return yeni;
+}
+function cogalt(n) {
+  if (n.parentNode === durum.doc) return;
+  const kopya = n.cloneNode(true);
+  sonrasinaEkle(n, kopya);
+  bildir('Kopyası altına eklendi.');
+}
+function sil(n) {
+  const p = n.parentNode;
+  if (!p || p === durum.doc) { bildir('Belge düzeyindeki düğüm silinemez.', 'hata'); return; }
+  const kardes = gorunenCocuklar(p), i = kardes.indexOf(n);
+  const sonra = kardes[i + 1] || kardes[i - 1] || p;
+  islem(() => {
+    if (girintiSec(n) !== null) p.removeChild(n.previousSibling);
+    p.removeChild(n);
+    durum.acik.delete(n);
+  });
+  yenidenCiz(p);
+  sec(sonra);
+  $('#agac').focus({ preventScroll: true });
+  bildir('Silindi. Ctrl+Z ile geri alınır.');
+}
+function tasi(n, yon) {
+  const p = n.parentNode;
+  if (!p || p === durum.doc) return;
+  const kardes = gorunenCocuklar(p), hedef = kardes[kardes.indexOf(n) + yon];
+  if (!hedef) return;
+  islem(() => {  // yalnız iki düğüm yer değiştirir, aradaki girinti yerinde kalır
+    const yer = durum.doc.createTextNode('');
+    p.replaceChild(yer, n); p.replaceChild(n, hedef); p.replaceChild(hedef, yer);
+  });
+  yenidenCiz(p);
+  sec(n);
+}
+function yenidenAdlandir(el, ad) {
+  ad = ad.trim();
+  if (ad === el.nodeName) return true;
+  if (!ad) return 'Etiket adı boş olamaz.';
+  if (!XML_AD.test(ad)) return `"${ad}" geçerli bir etiket adı değil (harf ya da _ ile başlar; boşluk içermez).`;
+  const onek = ad.includes(':') ? ad.split(':')[0] : null;
+  let yeni;
+  try { yeni = durum.doc.createElementNS(el.lookupNamespaceURI(onek), ad); }
+  catch { return onek && !el.lookupNamespaceURI(onek) ? `"${onek}" öneki tanımlı değil.` : `"${ad}" geçerli bir etiket adı değil.`; }
+  islem(() => {
+    for (const a of [...el.attributes]) yeni.setAttributeNodeNS(a.cloneNode(true));
+    while (el.firstChild) yeni.appendChild(el.firstChild);
+    el.parentNode.replaceChild(yeni, el);
+    if (durum.acik.delete(el)) durum.acik.add(yeni);
+  });
+  durum.secili = yeni;
+  yenidenCiz(yeni.parentNode);
+  return true;
+}
+function nitelikAdNs(el, ad) {
+  if (ad === 'xmlns' || ad.startsWith('xmlns:')) return { ns: XMLNS_NS };
+  if (!ad.includes(':')) return { ns: null };
+  const on = ad.split(':')[0], ns = on === 'xml' ? XML_NS : el.lookupNamespaceURI(on);
+  return ns ? { ns } : { hata: `"${on}" öneki tanımlı değil.` };
+}
+// Nitelik ekler ya da adını değiştirir (sıra korunur). Başarıda yeni Attr, hatada açıklama döner.
+function nitelikAdiYaz(el, attr, yeniAd, deger) {
+  if (!XML_AD.test(yeniAd)) return `"${yeniAd}" geçerli bir nitelik adı değil (harf ya da _ ile başlar; boşluk içermez).`;
+  const r = nitelikAdNs(el, yeniAd);
+  if (r.hata) return r.hata;
+  if ([...el.attributes].some((x) => x.name === yeniAd && x !== attr)) return `"${yeniAd}" adlı nitelik zaten var.`;
+  try { durum.doc.createAttributeNS(r.ns, yeniAd); } catch { return `"${yeniAd}" geçerli bir nitelik adı değil.`; }
+  let sonuc;
+  islem(() => {
+    if (!attr) { el.setAttributeNS(r.ns, yeniAd, deger); sonuc = el.attributes[el.attributes.length - 1]; return; }
+    const liste = [...el.attributes].map((x) => (x === attr ? { ns: r.ns, ad: yeniAd, deger: x.value, yeni: true } : { ns: x.namespaceURI, ad: x.name, deger: x.value }));
+    for (const x of [...el.attributes]) el.removeAttributeNode(x);
+    for (const x of liste) { el.setAttributeNS(x.ns, x.ad, x.deger); if (x.yeni) sonuc = el.attributes[el.attributes.length - 1]; }
+  });
+  return sonuc;
+}
+// ── UDF biçim konumları ──
+// UDF'de düz metin <template>/<content> CDATA'sındadır; <elements> altındaki öğeler (content, field, image, tablo
+// hücresindeki paragraflar…) bu metnin bir parçasını startOffset / length ile gösterir. Konumlar UTF-16 birimidir
+// (UYAP düzenleyicisi Java; JS dizgesiyle aynı sayım).
+const UDF_NOT = 'UDF: biçim konumları (startOffset / length) metinle birlikte kendiliğinden kaydırılır. ' +
+  'Enter yeni paragraf açar (öncekinin biçimiyle); satır sonunu silmek iki paragrafı birleştirir.';
+function udfMetniMi(el) {
+  const kok = durum.doc && durum.doc.documentElement;
+  return !!durum.zip && !!kok && kok.localName === 'template' && el.parentNode === kok && el.localName === 'content';
+}
+// Eski → yeni metindeki değişiklik bölgesini bulur (ortak baş ve son atılır) ve konumları kaydırır.
+// Bölgeden önceki konum aynı kalır, sonraki fark kadar kayar, bölgenin içindeki bölgenin kenarına yapışır.
+// Yeni metin önceki parçaya katılır (yazı biçimini sürdürür); değişiklik paragraf başındaysa sonraki parçaya.
+// Değişen öğeleri döner.
+function udfKonumDuzelt(eski, yeni) {
+  if (eski === yeni) return [];
+  const enAz = Math.min(eski.length, yeni.length);
+  let bas = 0;
+  while (bas < enAz && eski.charCodeAt(bas) === yeni.charCodeAt(bas)) bas++;
+  let son = 0;
+  while (son < enAz - bas && eski.charCodeAt(eski.length - 1 - son) === yeni.charCodeAt(yeni.length - 1 - son)) son++;
+  const eskiSon = eski.length - son, yeniSon = yeni.length - son, fark = yeni.length - eski.length;
+  const ogeler = [...durum.doc.documentElement.querySelectorAll('[startOffset]')];
+  // Sonraki parça yoksa (ör. metnin sonundaki satır sonundan sonra yazıldıysa) yeni metin öncekine katılır; yoksa kimsesiz kalır.
+  const sonrakine = (bas === 0 || eski[bas - 1] === '\n') && ogeler.some((b) => parseInt(b.getAttribute('startOffset'), 10) >= bas);
+  const esle = (x) => (x < bas ? x : x > eskiSon ? x + fark : sonrakine ? bas : yeniSon);
+  const degisen = [];
+  for (const b of ogeler) {
+    const a = parseInt(b.getAttribute('startOffset'), 10);
+    if (Number.isNaN(a)) continue;
+    const uzunlukVar = b.hasAttribute('length'), u = uzunlukVar ? parseInt(b.getAttribute('length'), 10) || 0 : 0;
+    const ya = esle(a), yu = uzunlukVar ? Math.max(0, esle(a + u) - ya) : 0;
+    if (ya === a && yu === u) continue;
+    if (ya !== a) b.setAttribute('startOffset', String(ya));
+    if (uzunlukVar && yu !== u) b.setAttribute('length', String(yu));
+    degisen.push(b);
+  }
+  return degisen;
+}
+// Paragraf yapısını metindeki satır sonlarına uydurur (udfKonumDuzelt'ten sonra çağrılır). Yapı değiştiyse true.
+//  - Paragrafın içinde (sonu dışında) satır sonu varsa oradan bölünür: yeni paragraf öncekinin niteliklerini alır,
+//    satır sonunu kesen parça (content vb.) ikiye ayrılır ve yazı biçimini korur. Çok satırlı yapıştırma da böyle bölünür.
+//  - Sonu satır sonu olmayan paragrafa hemen ardındaki kardeş paragraf katılır (satır sonu silinmiş demektir).
+//  - Metni kalmayan paragraf silinir (hücrede tek paragraf kalacaksa silinmez); dolu parçası olan paragraftaki
+//    0 uzunluklu content öğeleri atılır.
+const udfParagraflar = () => Array.prototype.filter.call(durum.doc.documentElement.getElementsByTagName('*'), (x) => x.localName === 'paragraph');
+const konumlu = (p) => Array.prototype.filter.call(p.children, (c) => c.hasAttribute('startOffset'));
+const ofs = (c) => parseInt(c.getAttribute('startOffset'), 10) || 0;
+const uzn = (c) => parseInt(c.getAttribute('length'), 10) || 0;
+function paragrafAraligi(p) {
+  const k = konumlu(p);
+  if (!k.length) return null;
+  let s = Infinity, e = -Infinity;
+  for (const c of k) { s = Math.min(s, ofs(c)); e = Math.max(e, ofs(c) + uzn(c)); }
+  return { s, e };
+}
+function paragrafBol(p, k) {
+  const yeni = p.cloneNode(false);
+  for (const c of konumlu(p)) {
+    const a = ofs(c), b = a + uzn(c);
+    if (a >= k) yeni.appendChild(c);
+    else if (b > k) {
+      const ikinci = c.cloneNode(true);
+      c.setAttribute('length', String(k - a));
+      ikinci.setAttribute('startOffset', String(k));
+      ikinci.setAttribute('length', String(b - k));
+      yeni.appendChild(ikinci);
+    }
+  }
+  const ws = girintiSec(p);
+  p.parentNode.insertBefore(yeni, p.nextSibling);
+  if (ws) p.parentNode.insertBefore(durum.doc.createTextNode(ws), yeni);
+  return yeni;
+}
+function paragrafKaldir(p) {
+  if (girintiSec(p) !== null) p.parentNode.removeChild(p.previousSibling);
+  p.parentNode.removeChild(p);
+}
+function udfParagrafDuzenle(metin) {
+  let degisti = false;
+  for (const p of udfParagraflar()) {
+    for (let cur = p; ;) {
+      const r = paragrafAraligi(cur);
+      if (!r || r.e <= r.s) break;
+      const q = metin.indexOf('\n', r.s);
+      if (q < 0 || q >= r.e - 1) break;
+      cur = paragrafBol(cur, q + 1);
+      degisti = true;
+    }
+  }
+  for (const p of udfParagraflar()) {
+    if (!p.isConnected) continue;
+    let r = paragrafAraligi(p);
+    if (!r) continue;
+    if (r.e <= r.s) {
+      if (Array.prototype.filter.call(p.parentNode.children, (x) => x.localName === 'paragraph').length > 1) { paragrafKaldir(p); degisti = true; }
+      continue;
+    }
+    while (r.e < metin.length && metin[r.e - 1] !== '\n') {
+      let q = p.nextElementSibling;
+      const qr = q && q.localName === 'paragraph' ? paragrafAraligi(q) : null;
+      if (!qr || qr.s !== r.e) break;
+      for (const c of konumlu(q)) p.appendChild(c);
+      paragrafKaldir(q);
+      degisti = true;
+      r = paragrafAraligi(p);
+    }
+    const k = konumlu(p);
+    if (k.some((c) => uzn(c) > 0)) {
+      for (const c of k) if (c.localName === 'content' && uzn(c) === 0) { p.removeChild(c); degisti = true; }
+    }
+  }
+  return degisti;
+}
+function yaprakMetniYaz(el, v) {
+  const c = el.childNodes;
+  if (c.length === 1) { c[0].data = v; return; }
+  const cdata = Array.prototype.some.call(c, (x) => x.nodeType === 4);
+  while (el.firstChild) el.removeChild(el.firstChild);
+  if (v !== '') el.appendChild(cdata ? durum.doc.createCDATASection(v) : durum.doc.createTextNode(v));
+}
+function bicimlendir() {
+  if (!durum.doc) return;
+  const doc = durum.doc;
+  const girinti = (el, d) => {
+    const cocuk = [...el.childNodes];
+    if (el.getAttributeNS(XML_NS, 'space') === 'preserve') return;
+    if (cocuk.some((c) => (c.nodeType === 3 && c.data.trim()) || c.nodeType === 4)) return; // metinli / karışık içerik
+    if (!cocuk.some((c) => c.nodeType === 1 || c.nodeType === 7 || c.nodeType === 8)) {
+      for (const c of cocuk) el.removeChild(c); return;
+    }
+    for (const c of cocuk) if (c.nodeType === 3) el.removeChild(c);
+    const ic = '\n' + '  '.repeat(d + 1);
+    for (const c of [...el.childNodes]) { el.insertBefore(doc.createTextNode(ic), c); if (c.nodeType === 1) girinti(c, d + 1); }
+    el.appendChild(doc.createTextNode('\n' + '  '.repeat(d)));
+  };
+  islem(() => girinti(doc.documentElement, 0));
+  agaciCiz(); paneliCiz();
+  bildir('Girintiler düzenlendi.');
+}
+function tumunuDaralt() {
+  if (!durum.doc) return;
+  durum.acik = new Set([durum.doc.documentElement]);
+  agaciCiz();
+  const s = durum.secili && satirlar.get(durum.secili);
+  if (!s || !s.isConnected) sec(durum.doc.documentElement);
+}
+
+// ───────────────────────────── Düzenleme paneli ─────────────────────────────
+function paneliCiz() {
+  const p = $('#panel');
+  p.textContent = '';
+  const n = durum.secili;
+  if (!durum.doc || !n || !n.isConnected) {
+    p.append(e('p', { sinif: 'soluk', metin: durum.doc ? 'Soldaki ağaçtan bir düğüm seçin.' : (durum.hamMetin ? 'XML hatalı; kaynak görünümünde düzeltin.' : 'Bir dosya açın.') }));
+    return;
+  }
+  const tur = { 1: 'Öğe', 3: 'Metin', 4: 'CDATA', 7: 'İşlem talimatı', 8: 'Yorum', 10: 'DOCTYPE' }[n.nodeType];
+  const yolM = yolMetni(n);
+  p.append(e('div', { sinif: 'p-ust' }, e('span', { sinif: 'p-tur', metin: tur }), e('code', { sinif: 'p-yol', metin: yolM, title: yolM })));
+
+  const belgeDuzeyi = n.parentNode === durum.doc;
+  const isl = e('div', { sinif: 'islemler' });
+  if (n.nodeType === 1) isl.append(dugme('Alt öğe ekle', () => altOgeEkle(n), 'Bu öğenin içine yeni öğe ekler'));
+  if (!belgeDuzeyi) {
+    isl.append(
+      dugme('Sonrasına ekle', () => { sonrasinaEkle(n); adaOdaklan(); }, 'Bu düğümün altına aynı düzeyde yeni öğe ekler'),
+      dugme('Çoğalt', () => cogalt(n), 'Kopyasını altına ekler (Ctrl+D)'),
+      dugme('↑', () => tasi(n, -1), 'Yukarı taşı (Alt+↑)', 'kucuk'),
+      dugme('↓', () => tasi(n, 1), 'Aşağı taşı (Alt+↓)', 'kucuk'),
+      dugme('Sil', () => sil(n), 'Sil (Delete) — Ctrl+Z ile geri alınır', 'tehlike'),
+    );
+  }
+  if (isl.childNodes.length) p.append(isl);
+
+  if (n.nodeType === 1) ogePaneli(p, n);
+  else if (n.nodeType === 10) p.append(e('p', { sinif: 'soluk', metin: 'DOCTYPE bildirimi yalnız kaynak görünümünde değiştirilebilir.' }));
+  else veriPaneli(p, n);
+}
+
+function ogePaneli(p, el) {
+  const ad = e('input', { sinif: 'girdi', id: 'pEtiket', value: el.nodeName, spellcheck: 'false', 'aria-label': 'Etiket adı' });
+  const adHata = e('div', { sinif: 'alan-hata' });
+  ad.addEventListener('input', () => { ad.classList.remove('hatali'); adHata.textContent = ''; });
+  ad.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') ad.blur(); });
+  ad.addEventListener('change', () => {
+    const r = yenidenAdlandir(el, ad.value);
+    if (r !== true) { ad.classList.add('hatali'); adHata.textContent = r; }
+    else if (durum.secili !== el) paneliCiz();
+  });
+  p.append(e('label', { sinif: 'alan' }, e('span', { metin: 'Etiket adı' }), ad), adHata);
+
+  const tablo = e('div', { sinif: 'nitelikler' });
+  for (const a of [...el.attributes]) tablo.append(nitelikSatiri(el, a));
+  p.append(e('div', { sinif: 'bolum' }, e('span', { metin: `Nitelikler (${el.attributes.length})` }),
+    dugme('+ Nitelik ekle', () => { const s = nitelikSatiri(el, null); tablo.append(s); s.querySelector('input').focus(); }, null, 'kucuk')), tablo);
+
+  if (yaprakMi(el)) {
+    const cdata = Array.prototype.some.call(el.childNodes, (x) => x.nodeType === 4);
+    const ta = e('textarea', { sinif: 'girdi', spellcheck: 'false', rows: 8, 'aria-label': 'Metin' });
+    ta.value = el.textContent;
+    const udf = udfMetniMi(el);
+    const udfNot = e('p', { sinif: 'not' });
+    ta.addEventListener('input', () => {
+      let kayan = [], yapi = false;
+      canliDegisiklik(() => {
+        const eski = el.textContent;
+        yaprakMetniYaz(el, ta.value);
+        if (udf) { kayan = udfKonumDuzelt(eski, ta.value); yapi = udfParagrafDuzenle(ta.value); }
+      });
+      satiriYenile(el);
+      if (yapi) {
+        const ogeler = Array.prototype.find.call(el.parentNode.children, (x) => x.localName === 'elements');
+        yenidenCiz(ogeler || null);
+      } else for (const b of kayan) satiriYenile(b);
+      if (udf && kayan.length) udfNot.textContent = `${UDF_NOT} Son değişiklikte ${kayan.length.toLocaleString('tr')} biçim öğesi kaydırıldı.`;
+    });
+    p.append(e('label', { sinif: 'alan' }, e('span', { metin: cdata ? 'Metin (CDATA)' : 'Metin' }), ta));
+    if (udf) { udfNot.textContent = UDF_NOT; p.append(udfNot); }
+  } else {
+    p.append(e('p', { sinif: 'not', metin: `${el.childElementCount.toLocaleString('tr')} alt öğe var. Metinleri ağaçtan alt düğümü seçerek düzenleyin.` }));
+  }
+}
+
+function nitelikSatiri(el, a) {
+  let attr = a;
+  const adG = e('input', { sinif: 'girdi', value: a ? a.name : '', placeholder: 'ad', spellcheck: 'false', 'aria-label': 'Nitelik adı' });
+  const dG = e('input', { sinif: 'girdi', value: a ? a.value : '', placeholder: 'değer', spellcheck: 'false', 'aria-label': 'Nitelik değeri' });
+  adG.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') adG.blur(); });
+  adG.addEventListener('input', () => { adG.classList.remove('hatali'); adG.title = ''; });
+  adG.addEventListener('change', () => {
+    const yeniAd = adG.value.trim();
+    if (attr && yeniAd === attr.name) return;
+    if (!yeniAd) {
+      if (attr) { islem(() => el.removeAttributeNode(attr)); attr = null; satiriYenile(el); }
+      return;
+    }
+    const r = nitelikAdiYaz(el, attr, yeniAd, dG.value);
+    if (typeof r === 'string') { adG.classList.add('hatali'); adG.title = r; bildir(r, 'hata'); return; }
+    attr = r;
+    satiriYenile(el);
+  });
+  dG.addEventListener('input', () => {
+    if (!attr) return; // ad yazılınca değerle birlikte eklenir
+    canliDegisiklik(() => { attr.value = dG.value; });
+    satiriYenile(el);
+  });
+  const satir = e('div', { sinif: 'nitelik' }, adG, dG, e('button', {
+    sinif: 'kucuk', metin: '✕', title: 'Niteliği sil',
+    onclick: () => { if (attr) { islem(() => el.removeAttributeNode(attr)); satiriYenile(el); } satir.remove(); },
+  }));
+  return satir;
+}
+
+function veriPaneli(p, n) {
+  const baslik = { 3: 'Metin', 4: 'CDATA içeriği', 7: `Talimat (${n.target})`, 8: 'Yorum' }[n.nodeType];
+  const ta = e('textarea', { sinif: 'girdi', spellcheck: 'false', rows: 10, 'aria-label': baslik });
+  ta.value = n.data;
+  const uyari = e('div', { sinif: 'alan-hata' });
+  const denetle = () => {
+    uyari.textContent = n.nodeType === 8 && ta.value.includes('--') ? 'Yorumda "--" bulunamaz; kayıtta XML bozulur.'
+      : n.nodeType === 4 && ta.value.includes(']]>') ? 'CDATA içinde "]]>" bulunamaz.' : '';
+  };
+  ta.addEventListener('input', () => { canliDegisiklik(() => { n.data = ta.value; }); satiriYenile(n); denetle(); });
+  denetle();
+  p.append(e('label', { sinif: 'alan' }, e('span', { metin: baslik }), ta), uyari);
+}
+function adaOdaklan() {
+  const g = $('#pEtiket');
+  if (g) { g.focus(); g.select(); }
+}
+
+// ───────────────────────────── Arama ─────────────────────────────
+function aramaTemizle() {
+  durum.eslesme = []; durum.eslesmeKume = new Set(); durum.eslesmeSira = -1;
+  $('#ara').value = ''; sayacYaz();
+}
+function aramaYap(sorgu, git = true) {
+  durum.eslesme = []; durum.eslesmeKume = new Set(); durum.eslesmeSira = -1;
+  if (sorgu && durum.doc) {
+    const q = sorgu.toLocaleLowerCase('tr'), kucuk = (s) => s.toLocaleLowerCase('tr').includes(q);
+    const w = durum.doc.createTreeWalker(durum.doc, 1 | 4 | 8 | 128); // öğe | metin | CDATA | yorum
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      let bulundu;
+      if (n.nodeType === 1) bulundu = kucuk(n.nodeName) || Array.prototype.some.call(n.attributes, (a) => kucuk(a.name) || kucuk(a.value));
+      else bulundu = kucuk(n.data);
+      if (bulundu) {
+        const g = gosterimDugumu(n);
+        if (!durum.eslesmeKume.has(g)) { durum.eslesmeKume.add(g); durum.eslesme.push(g); }
+        if (durum.eslesme.length >= 5000) break;
+      }
+    }
+  }
+  agaciCiz();
+  sayacYaz();
+  if (git && durum.eslesme.length) eslesmeyeGit(0);
+}
+function eslesmeyeGit(i) {
+  const l = durum.eslesme;
+  if (!l.length) return;
+  for (let k = 0; k < l.length; k++) {
+    const j = ((i + k) % l.length + l.length) % l.length;
+    if (l[j].isConnected) { i = j; break; }
+  }
+  durum.eslesmeSira = i;
+  const n = l[i];
+  if (gorunurYap(n) || !satirlar.get(n)?.isConnected) agaciCiz();
+  sec(n, { blok: 'center' });
+  sayacYaz();
+}
+function sayacYaz() {
+  const l = durum.eslesme.length, q = $('#ara').value;
+  $('#aramaSayac').textContent = !q ? '' : !l ? 'yok' : `${durum.eslesmeSira + 1 || '–'} / ${l.toLocaleString('tr')}${l >= 5000 ? '+' : ''}`;
+}
+
+// ───────────────────────────── Kaynak görünümü ─────────────────────────────
+function gorunumGoster(g) {
+  durum.gorunum = g;
+  $('#agac').style.display = g === 'agac' ? '' : 'none';
+  $('#kaynakKutu').style.display = g === 'kaynak' ? 'flex' : 'none';
+  $('#gAgac').classList.toggle('secik', g === 'agac');
+  $('#gKaynak').classList.toggle('secik', g === 'kaynak');
+  dugmeleriAyarla();
+}
+function gorunumSec(g) {
+  if (g === durum.gorunum || (!durum.doc && !durum.hamMetin)) return;
+  if (g === 'agac') {
+    if (kaynakKirli && !kaynakUygula()) return;
+  } else {
+    $('#kaynak').value = durum.doc ? metinHali() : durum.hamMetin;
+    kaynakKirli = !durum.doc;
+    hataGoster(null);
+  }
+  gorunumGoster(g);
+  (g === 'agac' ? $('#agac') : $('#kaynak')).focus({ preventScroll: true });
+}
+function kaynakUygula() {
+  const metin = $('#kaynak').value;
+  let yeni;
+  try { yeni = cozumle(metin); } catch (err) { hataGoster(err); return false; }
+  hataGoster(null);
+  if (durum.doc) {
+    const y = durum.secili && durum.secili.isConnected ? yol(durum.secili) : null;
+    const ac = [...durum.acik].filter((n) => n.isConnected).map(yol);
+    grupAcik = false; kaydetGeri();
+    durum.doc = yeni;
+    durum.acik = new Set(ac.map(dugumBul).filter(Boolean));
+    durum.secili = (y && dugumBul(y)) || yeni.documentElement;
+  } else {
+    durum.doc = yeni; durum.hamMetin = null;
+    durum.acik = new Set([yeni.documentElement]); durum.secili = yeni.documentElement;
+  }
+  durum.bildirim = bildirimAl(metin);
+  durum.goster = new WeakMap();
+  kaynakKirli = false;
+  gorunumGoster('agac');
+  if ($('#ara').value) aramaYap($('#ara').value, false); else agaciCiz();
+  sec(durum.secili);
+  degisiklikVar();
+  return true;
+}
+function hataGoster(err) {
+  const k = $('#kaynakHata');
+  k.textContent = '';
+  if (!err) return;
+  k.append(err.message + ' ');
+  if (err.satir) k.append(dugme('Satıra git', () => satiraGit(err.satir, err.sutun), null, 'kucuk'));
+}
+function satiraGit(satir, sutun) {
+  const ta = $('#kaynak'), satirlarM = ta.value.split('\n');
+  let o = 0;
+  for (let i = 0; i < satir - 1 && i < satirlarM.length; i++) o += satirlarM[i].length + 1;
+  o += Math.max(0, (sutun || 1) - 1);
+  ta.focus();
+  ta.setSelectionRange(o, Math.min(o + 1, ta.value.length));
+  ta.scrollTop = Math.max(0, (satir - 6) * (parseFloat(getComputedStyle(ta).lineHeight) || 20));
+}
+
+// ───────────────────────────── Durum çubuğu ve düğmeler ─────────────────────────────
+let sayZaman;
+function tumunuYenile() {
+  const var_ = !!(durum.doc || durum.hamMetin);
+  document.title = (durum.degisti ? '• ' : '') + (var_ ? durum.ad + ' — ' : '') + 'XML Düzenleyici';
+  $('#dAd').textContent = var_ ? durum.ad + (durum.zipXmlAdi ? ' › ' + durum.zipXmlAdi : '') : '';
+  $('#dTur').textContent = !var_ ? '' : durum.zip ? (/\.udf$/i.test(durum.ad) ? 'UDF' : 'ZIP') : 'XML';
+  $('#dKod').textContent = var_ ? durum.kodlama.toUpperCase() + (durum.bom ? ' (BOM)' : '') + (durum.crlf ? ' · CRLF' : '') : '';
+  $('#dDegisti').textContent = durum.degisti ? '● Kaydedilmedi' : '';
+  $('#dNot').textContent = var_ ? 'Delete sil · Ctrl+D çoğalt · Alt+↑↓ taşı · * dalı aç' : '';
+  clearTimeout(sayZaman); // büyük belgede her tuşta saymamak için
+  sayZaman = setTimeout(() => {
+    $('#dSay').textContent = durum.doc ? durum.doc.getElementsByTagName('*').length.toLocaleString('tr') + ' öğe' : '';
+  }, 150);
+  dugmeleriAyarla();
+}
+function dugmeleriAyarla() {
+  const var_ = !!(durum.doc || durum.hamMetin);
+  $('#bKaydet').disabled = $('#bFarkli').disabled = !var_;
+  $('#bGeri').disabled = !durum.geri.length;
+  $('#bIleri').disabled = !durum.ileri.length;
+  $('#bBicim').disabled = $('#bDaralt').disabled = !durum.doc || durum.gorunum !== 'agac';
+}
+
+// ───────────────────────────── Olaylar ─────────────────────────────
+$('#bYeni').onclick = yeniBelge;
+$('#bosYeni').onclick = yeniBelge;
+$('#bAc').onclick = acDiyalog;
+$('#bosAc').onclick = acDiyalog;
+$('#bKaydet').onclick = () => kaydet(false);
+$('#bFarkli').onclick = () => kaydet(true);
+$('#bGeri').onclick = geriAl;
+$('#bIleri').onclick = yinele;
+$('#bBicim').onclick = bicimlendir;
+$('#bDaralt').onclick = tumunuDaralt;
+$('#gAgac').onclick = () => gorunumSec('agac');
+$('#gKaynak').onclick = () => gorunumSec('kaynak');
+$('#kUygula').onclick = kaynakUygula;
+$('#kaynak').addEventListener('input', () => { kaynakKirli = true; });
+$('#dosyaGirdi').addEventListener('change', (ev) => { const f = ev.target.files[0]; ev.target.value = ''; if (f) dosyaAc(f, null); });
+$('#panel').addEventListener('focusout', () => { grupAcik = false; });
+
+let aramaZaman;
+$('#ara').addEventListener('input', (ev) => { clearTimeout(aramaZaman); aramaZaman = setTimeout(() => aramaYap(ev.target.value), 250); });
+$('#ara').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    clearTimeout(aramaZaman);
+    if (!durum.eslesme.length || durum.eslesmeSira < 0) aramaYap(ev.target.value);
+    else eslesmeyeGit(durum.eslesmeSira + (ev.shiftKey ? -1 : 1));
+  } else if (ev.key === 'Escape') { aramaTemizle(); agaciCiz(); $('#agac').focus(); }
+});
+$('#aSonraki').onclick = () => eslesmeyeGit(durum.eslesmeSira + 1);
+$('#aOnceki').onclick = () => eslesmeyeGit(durum.eslesmeSira - 1);
+
+const agac = $('#agac');
+agac.addEventListener('click', (ev) => {
+  const s = ev.target.closest('.satir');
+  if (!s) return;
+  const n = s._n;
+  if (ev.target.classList.contains('ok') && n.nodeType === 1 && !yaprakMi(n)) acKapat(n);
+  sec(n, { kaydir: false });
+  agac.focus({ preventScroll: true });
+});
+agac.addEventListener('dblclick', (ev) => {
+  const s = ev.target.closest('.satir');
+  if (!s || ev.target.classList.contains('ok')) return;
+  if (s._n.nodeType === 1 && !yaprakMi(s._n)) acKapat(s._n);
+  else { const g = $('#panel textarea, #panel input'); if (g) g.focus(); }
+});
+agac.addEventListener('keydown', (ev) => {
+  const n = durum.secili;
+  if (!durum.doc || !n) return;
+  const satirListesi = () => [...agac.querySelectorAll('.satir')];
+  const komsu = (yon) => { const l = satirListesi(), i = l.indexOf(satirlar.get(n)); return l[i + yon] && l[i + yon]._n; };
+  const acilir = n.nodeType === 1 && !yaprakMi(n);
+  let hedef = null;
+  if (ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) { tasi(n, ev.key === 'ArrowUp' ? -1 : 1); agac.focus(); }
+  else if (ev.key === 'ArrowDown') hedef = komsu(1);
+  else if (ev.key === 'ArrowUp') hedef = komsu(-1);
+  else if (ev.key === 'ArrowRight') {
+    if (acilir && !durum.acik.has(n)) acKapat(n);
+    else if (acilir) hedef = gorunenCocuklar(n)[0];
+  } else if (ev.key === 'ArrowLeft') {
+    if (acilir && durum.acik.has(n)) acKapat(n);
+    else if (n.parentNode && n.parentNode.nodeType === 1) hedef = n.parentNode;
+  } else if (ev.key === 'Home') { const l = satirListesi(); hedef = l[0] && l[0]._n; }
+  else if (ev.key === 'End') { const l = satirListesi(); hedef = l.length && l[l.length - 1]._n; }
+  else if (ev.key === 'PageDown' || ev.key === 'PageUp') {
+    const l = satirListesi(), i = l.indexOf(satirlar.get(n)), adim = Math.max(1, Math.floor(agac.clientHeight / 22) - 1);
+    const j = Math.max(0, Math.min(l.length - 1, i + (ev.key === 'PageDown' ? adim : -adim)));
+    hedef = l[j] && l[j]._n;
+  } else if (ev.key === 'Enter') { const g = $('#panel textarea, #panel input'); if (g) g.focus(); }
+  else if (ev.key === 'Delete') sil(n);
+  else if (ev.key === '*' && acilir) altAgaciAc(n);
+  else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'd') cogalt(n);
+  else return;
+  ev.preventDefault();
+  if (hedef) sec(hedef);
+});
+$('#panel').addEventListener('keydown', (ev) => { if (ev.key === 'Escape') agac.focus(); });
+
+document.addEventListener('keydown', (ev) => {
+  const ctrl = ev.ctrlKey || ev.metaKey, k = ev.key.toLowerCase();
+  const yaziAlani = ev.target.matches('input, textarea');
+  if (ctrl && k === 's') { ev.preventDefault(); kaydet(ev.shiftKey); }
+  else if (ctrl && k === 'o') { ev.preventDefault(); acDiyalog(); }
+  else if (ctrl && k === 'f') { ev.preventDefault(); $('#ara').focus(); $('#ara').select(); }
+  else if (!yaziAlani && ctrl && k === 'z' && !ev.shiftKey) { ev.preventDefault(); geriAl(); }
+  else if (!yaziAlani && ctrl && (k === 'y' || (k === 'z' && ev.shiftKey))) { ev.preventDefault(); yinele(); }
+});
+
+// Sürükle-bırak: Chrome'da dosya tutamacı da alınır, böylece "Kaydet" aynı dosyanın üzerine yazar.
+document.addEventListener('dragover', (ev) => { ev.preventDefault(); document.body.classList.add('surukle'); });
+document.addEventListener('dragleave', (ev) => { if (!ev.relatedTarget) document.body.classList.remove('surukle'); });
+document.addEventListener('drop', async (ev) => {
+  ev.preventDefault();
+  document.body.classList.remove('surukle');
+  const oge = ev.dataTransfer.items && ev.dataTransfer.items[0];
+  const f = ev.dataTransfer.files[0];
+  if (!f || vazgec()) return;
+  let h = null;
+  try { if (oge && oge.getAsFileSystemHandle) h = await oge.getAsFileSystemHandle(); } catch { h = null; }
+  dosyaAc(f, h && h.kind === 'file' ? h : null);
+});
+window.addEventListener('beforeunload', (ev) => { if (durum.degisti) { ev.preventDefault(); ev.returnValue = ''; } });
+
+tumunuYenile();
+paneliCiz();
+</script>
+</body>
+</html>

@@ -301,6 +301,14 @@ pub fn banka_esle(ad: &str, liste: &[(i64, String)]) -> Option<i64> {
 /// Takibi itirazlı / durdurulmuş borçlunun sorgusu atlanırken yazılan neden (sorgu sırasında da görünür).
 pub const DURMUS_NEDENI: &str = "takip itirazlı ya da durdurulmuş";
 
+/// Kurum borçluda yapılan SGK alt sorguları.
+pub const KURUM_SGK_ALT: &[&str] = &["isyeri"];
+
+/// Borçluya göre SGK alt sorguları: kurumda yalnız [`KURUM_SGK_ALT`], kişide istenenlerin hepsi.
+pub fn sgk_alt_borcluya(istenen: &[String], kurum: bool) -> Vec<String> {
+    istenen.iter().filter(|k| !kurum || KURUM_SGK_ALT.contains(&k.as_str())).cloned().collect()
+}
+
 /// Sorguya aday borçlu: veritabanındaki kayıt + işlem durumu.
 #[derive(Debug, Clone)]
 pub struct Aday {
@@ -1277,6 +1285,16 @@ pub(crate) async fn sorgu_adimi<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id:
                     continue;
                 }
             }
+            // Kurum (şirket) borçluda SGK'nın kişi alt sorguları (4/A, 4/B, 4/C çalışan ve emekli) anlamsız: yalnız iş yeri
+            // sorgusu yapılır; seçilmemişse SGK kalemi atlanır (kullanıcı 13.12.2026: "gereksiz zaman alıyor, gereksiz
+            // istek atıyor").
+            let sgk_alt: Vec<String> = sgk_alt_borcluya(&istek.sgk_alt, a.kurum);
+            if tur == "sgk" && sgk_alt.is_empty() {
+                rapor(format!("{}: kurum borçluda SGK kişi sorguları yapılmaz; iş yeri sorgusu seçilmedi.", a.borclu.ad));
+                sonuc.atlanan.push((bag, tur.clone(), "kurum borçluda SGK kişi sorguları yapılmaz".into()));
+                t.ilerle();
+                continue;
+            }
             // Tek dosya işinde SGK hep yeniden sorulur (alt sorguları kullanıcı seçer); toplu sırada o da atlanır.
             if (toplu || tur != "sgk") && !istek.tekrar && vt(move |c| bugun_sorgulandi(c, bag, &tur_s)).await? {
                 rapor(format!("{}: {tur} bugün zaten sorgulandı; yeniden sorulmadı (hak korunur).", a.borclu.ad));
@@ -1306,7 +1324,7 @@ pub(crate) async fn sorgu_adimi<U: Uyap>(t: &Tarama, u: &U, dosya: i64, uyap_id:
             let basarisiz = 'kalem: {
                 if tur == "sgk" {
                     // SGK alt sorguları hak düşürmez (canlı 28.11.2026); hak grubun sonunda bir kez okunur.
-                    let (h, b) = sgk_adimi(t, u, dosya, uyap_id, kisi, &a.borclu, &istek.sgk_alt, once, toplu).await?;
+                    let (h, b) = sgk_adimi(t, u, dosya, uyap_id, kisi, &a.borclu, &sgk_alt, once, toplu).await?;
                     hak = h;
                     sonuc.hak = hak.or(sonuc.hak);
                     break 'kalem b;
@@ -2323,6 +2341,14 @@ mod tests {
         assert_eq!(sonuc_coz("banka", &Some(red)).0, "reddedildi");
         assert_eq!(sonuc_coz("banka", &Some(json!({"errorCode": "X", "error": "y"}))).0, "hata");
         assert_eq!(sonuc_coz("banka", &None).0, "hata");
+    }
+
+    #[test]
+    fn kurumda_sgk_kisi_sorgulari_yapilmaz() {
+        let butun: Vec<String> = crate::sorgu_sgk::ALT_SORGULAR.iter().map(|a| a.0.to_string()).collect();
+        assert_eq!(sgk_alt_borcluya(&butun, false), butun, "kişide hepsi");
+        assert_eq!(sgk_alt_borcluya(&butun, true), vec!["isyeri".to_string()], "kurumda yalnız iş yeri");
+        assert!(sgk_alt_borcluya(&["ssk_calisan".into(), "bagkur_emekli".into()], true).is_empty(), "iş yeri seçilmemişse SGK atlanır");
     }
 
     #[test]

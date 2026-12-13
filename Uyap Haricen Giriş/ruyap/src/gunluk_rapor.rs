@@ -13,6 +13,17 @@
 //!   • İşler: İş Listesi'nde tamamlanan (olumlu / olumsuz, sonuç notu = gerekçe), onaya gönderilen ve iptal edilen
 //!     işler (`gorev_olay`, tür `durum`); ertelemeler (`gorev_erteleme`: eski → yeni tarih, gerekçe, karar).
 //!     Özel (gizli) iş yalnız sahibinin kendi raporunda görünür; arşive girmez.
+//!   • 12.12.2026 eklenenler (kullanıcı: "o gün açılan takipler (o kullanıcının oturumu ile açılmış olanlar), yapılan
+//!     telefon görüşmeleri, onaya sunulan hususlar ve yapılan işler eklensin … pdf çıkarken de nelerin görünüp
+//!     görünmeyeceği raporu oluşturan kullanıcı tarafından seçilebilsin"; "dosya tarafları da raporda görüntülensin"):
+//!     – Açılan takipler (`takip_acilis`, şema 0050; harç ödendiği anda `yeni_takip` yazar, ödemeyi yapan oturumun hesabı).
+//!     – Görüşmeler (`iletisim_notu`, bütün şekiller): görüşmeyi yapan büro kullanıcısının, yoksa notu yazanın raporunda.
+//!     – Onaya sunulanlar: onaya gönderilen işler ve belgeler (karar: işin bir sonraki durum olayı) ve onay isteyen
+//!       ertelemeler. Onay istemeyen erteleme "Ertelenen işler"de kalır.
+//!     – Programdaki UYAP işleri (`guncelleme_kaydi.hesap`; kendiliğinden çalışan işler girmez) ve elle yazılan iş
+//!       kayıtları (`gunluk_is_kaydi`).
+//!     – Dosya tarafları (alacaklı, borçlu) her dosya satırında.
+//!     PDF'te bölümler seçilir ([`bolum_secimi`]); bağlantılar [`BAGLANTI_KOKU`]'na gider.
 //!
 //! Kim neyi görür (kullanıcı kararı 09.12.2026): yönetici herkesi ya da seçtiği kişiyi, üye yalnız kendini (uçta
 //! [`crate::icra_api`] uygular). Gönderen bilinmeyen talepler (UYAP'a programın dışından gönderilmiş) "Gönderen
@@ -38,8 +49,8 @@ fn hata(e: impl std::fmt::Display) -> String {
 pub const EN_UZUN_ARALIK: i64 = 31;
 /// Metinlerin rapordaki en çok uzunluğu (karakter).
 const METIN_SINIRI: usize = 3000;
-/// Gönderen bilinmeyen taleplerin başlığı (kişi anahtarı boş).
-pub const BILINMEYEN: &str = "Gönderen bilinmiyor";
+/// Kimin yaptığı bilinmeyen kayıtların başlığı (kişi anahtarı boş): gönderen bilinmeyen talepler, UYAP açılış tarihinden bulunan takipler.
+pub const BILINMEYEN: &str = "Kimin yaptığı bilinmiyor";
 
 /// Raporun kapsamı.
 #[derive(Debug, Clone, PartialEq)]
@@ -154,9 +165,75 @@ impl RaporTalebi {
 /// Bir kişinin raporu.
 #[derive(Debug, Default)]
 struct KisiRaporu {
+    takipler: Vec<Value>,
     talepler: Vec<RaporTalebi>,
+    gorusmeler: Vec<Value>,
+    onaylar: Vec<Value>,
+    /// İş Listesi'nde tamamlanan ve iptal edilen işler.
     isler: Vec<Value>,
+    uyap_isleri: Vec<Value>,
+    elle: Vec<Value>,
     ertelemeler: Vec<Value>,
+}
+
+/// Onaya sunulan işin kararı: işin onaydan sonraki ilk durum olayı. `kendisi`: kararı sunan verdi (geri çekti).
+fn onay_sonucu(sonraki: Option<&str>, kendisi: bool) -> (&'static str, &'static str) {
+    match sonraki {
+        None => ("bekliyor", "Bekliyor"),
+        Some("tamamlandi") => ("onaylandi", "Onaylandı"),
+        Some("iptal") => ("iptal", "İptal edildi"),
+        Some(_) if kendisi => ("geri_cekildi", "Geri çekildi"),
+        Some(_) => ("geri", "Geri gönderildi"),
+    }
+}
+
+/// "GG.AA.YYYY SS:DD" → sıralanabilir anahtar.
+fn zaman_sirasi(z: &str) -> String {
+    match (z.get(6..10), z.get(3..5), z.get(0..2), z.get(10..)) {
+        (Some(y), Some(a), Some(g), Some(s)) => format!("{y}{a}{g}{s}"),
+        _ => z.to_string(),
+    }
+}
+
+/// Daire adının karşılaştırma anahtarı: büyük harf, i / ı / İ / I aynı, yalnız harf ve rakam (UYAP iletisi "Izmir 10.
+/// Icra Dairesi" yazabiliyor, veritabanında "İzmir 10. İcra Dairesi").
+pub fn daire_anahtari(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_uppercase)
+        .map(|c| if c == 'İ' { 'I' } else { c })
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// UYAP işinin rapordaki adı (`icra_guncelle::Mod::kod`; ekranla aynı adlar, `icra.js` GT_TUR).
+fn uyap_is_adi(tur: &str) -> &'static str {
+    match tur {
+        "liste" => "Yeni ve kapanan dosyalar",
+        "taraf" => "Eksik taraflar",
+        "tebligat" => "Tebligatlar",
+        "ptt" => "PTT sorgusu",
+        "dosya" => "Tek dosya: UYAP'tan alma",
+        "takip" => "Eksik takip türleri",
+        "takip_listesi" => "Takip türü listesi",
+        "hepsi" => "Yeni ve kapanan dosyalar, eksik taraflar ve takip türleri",
+        "kesinlesme" => "Kesinleşme durumu",
+        "kesinlestirme_talebi" => "Kesinleştirme talepleri",
+        "mernis" => "Mernis sorgusu",
+        "yeniden_teblig" => "Yeniden tebliğ talepleri",
+        "sorgu" => "Sorgu sırası",
+        "haciz" => "Haciz durumu",
+        "ara" => "UYAP'ta dosya arama",
+        _ => "UYAP işi",
+    }
+}
+
+fn uyap_is_durumu(d: &str) -> &'static str {
+    match d {
+        "bitti" => "Bitti",
+        "iptal" => "Durduruldu",
+        "hata" => "Hata",
+        _ => "Sürüyor",
+    }
 }
 
 /// Rapor (JSON). `bugun`: Taleplerim satırlarının hesap günü. UYAP'a istek atmaz.
@@ -260,7 +337,7 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         kisiler.entry(t.kisi.clone()).or_default().talepler.push(t);
     }
 
-    // ── İş Listesi: tamamlanan / onaya gönderilen / iptal edilen işler ──
+    // ── İş Listesi: tamamlanan ve iptal edilen işler (onaya gönderilenler aşağıda "Onaya sunulanlar"da) ──
     let gizli_kosulu = "(NOT g.gizli OR (k.hesap_adi IS NOT NULL AND k.hesap_adi = $3))";
     let bakan = k.bakan.clone().unwrap_or_default();
     for r in c
@@ -269,7 +346,7 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
                 "SELECT (o.olusturulma AT TIME ZONE 'Europe/Istanbul'), coalesce(k.hesap_adi, ''), o.ayrinti, g.id, g.baslik, g.dosya_id,
                         g.birim_adi, g.dosya_no, g.taraf_adi, g.sonuc, g.sonuc_notu
                    FROM gorev_olay o JOIN gorev g ON g.id = o.gorev_id LEFT JOIN kullanici k ON k.id = o.kullanici_id
-                  WHERE o.tur = 'durum' AND o.ayrinti->>'yeni' IN ('tamamlandi', 'onayda', 'iptal')
+                  WHERE o.tur = 'durum' AND o.ayrinti->>'yeni' IN ('tamamlandi', 'iptal')
                     AND (o.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2 AND {gizli_kosulu}
                   ORDER BY o.olusturulma, o.id"
             ),
@@ -295,18 +372,81 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         }
         let dosya: Option<i64> = r.get(5);
         dosyalar.extend(dosya);
+        // Onay bekleyen işi onaylayan: onun raporunda "Onaylayarak tamamladı".
+        let onaylayarak = yeni == "tamamlandi" && a["eski"].as_str() == Some("onayda");
         kisiler.entry(hesap).or_default().isler.push(json!({
             "gorev": r.get::<_, i64>(3), "baslik": r.get::<_, String>(4), "dosya": dosya, "birim": r.get::<_, String>(6),
             "dosya_no": r.get::<_, String>(7), "taraf": r.get::<_, String>(8), "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(),
-            "durum": yeni, "durum_etiket": durum_etiketi(&yeni), "sonuc": sonuc, "sonuc_etiketi": sonuc_etiketi_is(&sonuc), "not": notu,
+            "durum": yeni, "durum_etiket": if onaylayarak { "Onaylayarak tamamladı" } else { durum_etiketi(&yeni) },
+            "sonuc": sonuc, "sonuc_etiketi": sonuc_etiketi_is(&sonuc), "not": notu,
         }));
     }
-    // ── İş Listesi: ertelemeler ──
+    // ── Onaya sunulanlar: işler ve belgeler (kararı işin bir sonraki durum olayından) ──
+    for r in c
+        .query(
+            &format!(
+                "SELECT (o.olusturulma AT TIME ZONE 'Europe/Istanbul'), coalesce(k.hesap_adi, ''), o.ayrinti, g.id, g.baslik, g.dosya_id,
+                        g.birim_adi, g.dosya_no, g.taraf_adi, g.aciklama,
+                        coalesce((SELECT string_agg(b.ad, ', ' ORDER BY b.ad) FROM gorev_belge gb JOIN belge b ON b.id = gb.belge_id WHERE gb.gorev_id = g.id), ''),
+                        x.ayrinti, (x.olusturulma AT TIME ZONE 'Europe/Istanbul'), coalesce(NULLIF(btrim(kx.ad), ''), kx.hesap_adi, ''), x.kullanici_id = o.kullanici_id,
+                        coalesce((SELECT string_agg(coalesce(NULLIF(btrim(ko.ad), ''), ko.hesap_adi), ', ' ORDER BY ko.ad)
+                                    FROM gorev_kisi gk JOIN kullanici ko ON ko.id = gk.kullanici_id WHERE gk.gorev_id = g.id AND gk.rol = 'onaylayici'), '')
+                   FROM gorev_olay o JOIN gorev g ON g.id = o.gorev_id LEFT JOIN kullanici k ON k.id = o.kullanici_id
+                   LEFT JOIN LATERAL (SELECT o2.ayrinti, o2.olusturulma, o2.kullanici_id FROM gorev_olay o2
+                                       WHERE o2.gorev_id = o.gorev_id AND o2.tur = 'durum' AND o2.id > o.id ORDER BY o2.id LIMIT 1) x ON true
+                   LEFT JOIN kullanici kx ON kx.id = x.kullanici_id
+                  WHERE o.tur = 'durum' AND o.ayrinti->>'yeni' = 'onayda'
+                    AND (o.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2 AND {gizli_kosulu}
+                  ORDER BY o.olusturulma, o.id"
+            ),
+            &[&k.bas, &k.son, &bakan],
+        )
+        .map_err(hata)?
+    {
+        let hesap: String = r.get(1);
+        if !k.kisi(&hesap) {
+            continue;
+        }
+        let zaman: NaiveDateTime = r.get(0);
+        let a: Value = r.get(2);
+        let belgeler: String = r.get(10);
+        let karar: Option<Value> = r.get(11);
+        let karar_zamani: Option<NaiveDateTime> = r.get(12);
+        let kendisi: Option<bool> = r.get(14);
+        let (sonuc, sonuc_etiket) = onay_sonucu(karar.as_ref().and_then(|x| x["yeni"].as_str()), kendisi.unwrap_or(false));
+        let mut notu = a["not"].as_str().unwrap_or("").trim().to_string();
+        if notu.is_empty() {
+            notu = r.get::<_, String>(9).trim().to_string();
+        }
+        let dosya: Option<i64> = r.get(5);
+        dosyalar.extend(dosya);
+        let gorev: i64 = r.get(3);
+        // Soru sorarak onaya sunulan iş (is_soru.rs): sorular ve yanıtlar.
+        let sorular = crate::is_soru::gorev_sorulari(c, gorev)?;
+        let (tur, tur_etiket) = match (sorular.is_empty(), belgeler.is_empty()) {
+            (false, _) => ("soru", "Soru"),
+            (true, true) => ("is", "İş"),
+            (true, false) => ("belge", "Belge"),
+        };
+        kisiler.entry(hesap).or_default().onaylar.push(json!({
+            "tur": tur, "tur_etiket": tur_etiket, "sorular": sorular,
+            "gorev": gorev, "baslik": r.get::<_, String>(4), "belgeler": belgeler, "dosya": dosya, "birim": r.get::<_, String>(6),
+            "dosya_no": r.get::<_, String>(7), "taraf": r.get::<_, String>(8), "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(),
+            "not": sade(&notu), "onaylayici": r.get::<_, String>(15),
+            "sonuc": sonuc, "sonuc_etiket": sonuc_etiket,
+            "karar_veren": if sonuc == "bekliyor" { String::new() } else { r.get::<_, String>(13) },
+            "karar_zamani": karar_zamani.map(|z| z.format("%d.%m.%Y %H:%M").to_string()),
+            "karar_notu": karar.as_ref().and_then(|x| x["not"].as_str()).unwrap_or("").trim(),
+        }));
+    }
+    // ── İş Listesi: ertelemeler (onay isteyenler "Onaya sunulanlar"a) ──
     for r in c
         .query(
             &format!(
                 "SELECT (e.olusturulma AT TIME ZONE 'Europe/Istanbul'), coalesce(k.hesap_adi, ''), e.eski_tarih, e.yeni_tarih, e.gerekce, e.durum,
-                        e.karar_notu, coalesce(kv.ad, ''), g.id, g.baslik, g.dosya_id, g.birim_adi, g.dosya_no, g.taraf_adi
+                        e.karar_notu, coalesce(kv.ad, ''), g.id, g.baslik, g.dosya_id, g.birim_adi, g.dosya_no, g.taraf_adi,
+                        (e.durum = 'bekliyor' OR (e.karar_veren_id IS NOT NULL AND e.karar_veren_id IS DISTINCT FROM e.isteyen_id)),
+                        to_char(e.karar_zamani AT TIME ZONE 'Europe/Istanbul', 'DD.MM.YYYY HH24:MI')
                    FROM gorev_erteleme e JOIN gorev g ON g.id = e.gorev_id LEFT JOIN kullanici k ON k.id = e.isteyen_id
                    LEFT JOIN kullanici kv ON kv.id = e.karar_veren_id
                   WHERE (e.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2 AND {gizli_kosulu}
@@ -324,12 +464,195 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         let durum: String = r.get(5);
         let dosya: Option<i64> = r.get(10);
         dosyalar.extend(dosya);
-        kisiler.entry(hesap).or_default().ertelemeler.push(json!({
+        let onayli: bool = r.get(14);
+        let (eski, yeni): (NaiveDate, NaiveDate) = (r.get(2), r.get(3));
+        let gerekce = r.get::<_, String>(4).trim().to_string();
+        let karar_notu = r.get::<_, String>(6).trim().to_string();
+        let kr = kisiler.entry(hesap).or_default();
+        if onayli {
+            // Onay isteyen erteleme: "Onaya sunulanlar"da (sonuç: onaylandı / reddedildi / bekliyor).
+            let (sonuc, sonuc_etiket) = match durum.as_str() {
+                "kabul" => ("onaylandi", "Onaylandı"),
+                "ret" => ("reddedildi", "Reddedildi"),
+                _ => ("bekliyor", "Bekliyor"),
+            };
+            kr.onaylar.push(json!({
+                "tur": "erteleme", "tur_etiket": "Erteleme", "gorev": r.get::<_, i64>(8), "baslik": r.get::<_, String>(9), "belgeler": "",
+                "dosya": dosya, "birim": r.get::<_, String>(11), "dosya_no": r.get::<_, String>(12), "taraf": r.get::<_, String>(13),
+                "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(),
+                "not": format!("Son gün {} → {}{}", gun_metni(eski), gun_metni(yeni), if gerekce.is_empty() { String::new() } else { format!(". {gerekce}") }),
+                "onaylayici": "", "sonuc": sonuc, "sonuc_etiket": sonuc_etiket,
+                "karar_veren": r.get::<_, String>(7), "karar_zamani": r.get::<_, Option<String>>(15), "karar_notu": karar_notu,
+            }));
+            continue;
+        }
+        kr.ertelemeler.push(json!({
             "gorev": r.get::<_, i64>(8), "baslik": r.get::<_, String>(9), "dosya": dosya, "birim": r.get::<_, String>(11),
             "dosya_no": r.get::<_, String>(12), "taraf": r.get::<_, String>(13), "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(),
-            "eski": gun_metni(r.get(2)), "yeni": gun_metni(r.get(3)), "gerekce": r.get::<_, String>(4).trim(),
+            "eski": gun_metni(eski), "yeni": gun_metni(yeni), "gerekce": gerekce,
             "durum": durum, "durum_etiket": match durum.as_str() { "kabul" => "Ertelendi", "ret" => "Erteleme reddedildi", _ => "Onay bekliyor" },
-            "karar_notu": r.get::<_, String>(6).trim(), "karar_veren": r.get::<_, String>(7),
+            "karar_notu": karar_notu, "karar_veren": r.get::<_, String>(7),
+        }));
+    }
+    // Onaylar zamana göre (işler, belgeler ve ertelemeler karışık gelir).
+    for kr in kisiler.values_mut() {
+        kr.onaylar.sort_by_key(|o| zaman_sirasi(o["zaman"].as_str().unwrap_or("")));
+    }
+
+    // ── Görüşmeler (iletişim notları; görüşmeyi yapan büro kullanıcısıysa onun, değilse notu yazanın raporunda) ──
+    for r in c
+        .query(
+            "SELECT (n.zaman AT TIME ZONE 'Europe/Istanbul'), coalesce(kg.hesap_adi, ky.hesap_adi, ''), n.sekil, n.gorusulen, n.gorusen_ad,
+                    n.metin, n.yazan_ad, n.dosya_id, to_char(n.odeme_tarihi, 'DD.MM.YYYY'), n.odeme_tutari::float8, g.baslik, n.telefon
+               FROM iletisim_notu n
+               LEFT JOIN kullanici kg ON kg.id = n.gorusen_id
+               LEFT JOIN kullanici ky ON ky.id = n.yazan_id
+               LEFT JOIN gorev g ON g.id = n.gorev_id
+              WHERE (n.zaman AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2
+              ORDER BY n.zaman, n.id",
+            &[&k.bas, &k.son],
+        )
+        .map_err(hata)?
+    {
+        let hesap: String = r.get(1);
+        if hesap.is_empty() || !k.kisi(&hesap) {
+            continue;
+        }
+        let zaman: NaiveDateTime = r.get(0);
+        let sekil: String = r.get(2);
+        let dosya: i64 = r.get(7);
+        dosyalar.insert(dosya);
+        let odeme = r.get::<_, Option<String>>(8).map(|t| json!({"tarih": t, "tutar": r.get::<_, Option<f64>>(9)}));
+        kisiler.entry(hesap).or_default().gorusmeler.push(json!({
+            "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(), "sekil": sekil,
+            "sekil_etiket": crate::icra_iletisim::SEKILLER.iter().find(|(k, _)| *k == sekil).map_or("Diğer", |(_, a)| *a),
+            "gorusulen": r.get::<_, String>(3), "gorusen": r.get::<_, String>(4), "metin": sade(&r.get::<_, String>(5)),
+            "yazan": r.get::<_, String>(6), "dosya": dosya, "odeme": odeme, "is": r.get::<_, Option<String>>(10),
+            "telefon": crate::taraf_telefon::numara_metni(&r.get::<_, String>(11)),
+        }));
+    }
+
+    // ── Açılan takipler (harç ödendiği anda, ödemeyi yapan oturumun hesabıyla; şema 0050) ──
+    let takipler: Vec<(NaiveDateTime, String, String, String, String, Option<f64>)> = c
+        .query(
+            "SELECT (zaman AT TIME ZONE 'Europe/Istanbul'), hesap, birim_adi, esas_no, taraflar, harc::float8 FROM takip_acilis
+              WHERE (zaman AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2 ORDER BY zaman, id",
+            &[&k.bas, &k.son],
+        )
+        .map_err(hata)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+        .collect();
+    // Yakalanan takiplerin dosyaları ve (daire, no) anahtarları: aşağıda UYAP açılış tarihinden gelenlerle çift sayılmasın
+    // diye kişi süzgecinden önce, hepsi.
+    let mut yakalanan_dosya: HashSet<i64> = HashSet::new();
+    let yakalanan_no: HashSet<(String, String)> = takipler.iter().map(|t| (daire_anahtari(&t.2), t.3.clone())).collect();
+    let takipler: Vec<_> = takipler.into_iter().filter(|t| k.kisi(&t.1)).collect();
+    if !takipler.is_empty() {
+        // Büroya alınmışsa dosyaya bağlanır: esas no + daire adı (UYAP iletisinde "Izmir" / "Icra" yazılabiliyor).
+        let nolar: Vec<String> = takipler.iter().map(|t| t.3.clone()).collect();
+        let adaylar: Vec<(i64, String, String)> = c
+            .query("SELECT d.id, b.ad, d.dosya_no FROM dosya d JOIN birim b ON b.id = d.birim_id WHERE d.dosya_no = ANY($1)", &[&nolar])
+            .map_err(hata)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
+        for (zaman, hesap, birim, no, taraflar, harc) in takipler {
+            let eslesen: Vec<i64> = adaylar.iter().filter(|(_, b, n)| *n == no && daire_anahtari(b) == daire_anahtari(&birim)).map(|x| x.0).collect();
+            let dosya = match eslesen.as_slice() {
+                [tek] => Some(*tek),
+                // Daire adı bilinmiyorsa yalnız tek eşleşen numara bağlanır.
+                [] if birim.trim().is_empty() => match adaylar.iter().filter(|(_, _, n)| *n == no).collect::<Vec<_>>().as_slice() {
+                    [tek] => Some(tek.0),
+                    _ => None,
+                },
+                _ => None,
+            };
+            dosyalar.extend(dosya);
+            yakalanan_dosya.extend(dosya);
+            kisiler.entry(hesap).or_default().takipler.push(json!({
+                "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(), "birim": birim, "dosya_no": no, "taraflar": taraflar,
+                "harc": harc, "dosya": dosya,
+            }));
+        }
+    }
+    // UYAP açılış tarihi aralıkta olan büro dosyaları da açılan takiptir (kullanıcı kararı 13.12.2026): harcı programın
+    // dışından ya da yakalama başlamadan ödenmişse `takip_acilis`te yoktur. Kimin açtığı ve harcı bilinmez; kişisi boş
+    // ("Kimin yaptığı bilinmiyor"), bu yüzden yalnız herkesin raporunda.
+    if k.kisi("") {
+        for r in c
+            .query(
+                "SELECT d.id, b.ad, d.dosya_no, (d.acilis_tarihi AT TIME ZONE 'Europe/Istanbul') FROM dosya d JOIN birim b ON b.id = d.birim_id
+                  WHERE d.acilis_tarihi IS NOT NULL AND (d.acilis_tarihi AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2
+                  ORDER BY d.acilis_tarihi, d.yil, d.sira_no, d.id",
+                &[&k.bas, &k.son],
+            )
+            .map_err(hata)?
+        {
+            let (id, birim, no, zaman): (i64, String, String, NaiveDateTime) = (r.get(0), r.get(1), r.get(2), r.get(3));
+            if yakalanan_dosya.contains(&id) || yakalanan_no.contains(&(daire_anahtari(&birim), no.clone())) {
+                continue;
+            }
+            dosyalar.insert(id);
+            // UYAP çoğu kez yalnız günü verir: saat 00:00 ise saat yazılmaz.
+            let zaman_metni =
+                if zaman.time() == chrono::NaiveTime::MIN { zaman.format("%d.%m.%Y").to_string() } else { zaman.format("%d.%m.%Y %H:%M").to_string() };
+            kisiler.entry(String::new()).or_default().takipler.push(json!({
+                "zaman": zaman_metni, "birim": birim, "dosya_no": no, "taraflar": "", "harc": null, "dosya": id, "kaynak": "uyap_acilis",
+            }));
+        }
+    }
+
+    // ── Programdaki UYAP işleri (işi başlatan hesapla; kendiliğinden çalışan ve eski kayıtlar girmez) ──
+    for r in c
+        .query(
+            "SELECT (baslangic AT TIME ZONE 'Europe/Istanbul'), hesap, tur, kapsam, dosya_id, dosya_sayisi, durum, mesaj,
+                    (EXTRACT(EPOCH FROM (coalesce(bitis, now()) - baslangic)) / 60)::float8
+               FROM guncelleme_kaydi
+              WHERE hesap <> '' AND (baslangic AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2
+              ORDER BY baslangic, id",
+            &[&k.bas, &k.son],
+        )
+        .map_err(hata)?
+    {
+        let hesap: String = r.get(1);
+        if !k.kisi(&hesap) {
+            continue;
+        }
+        let zaman: NaiveDateTime = r.get(0);
+        let tur: String = r.get(2);
+        let durum: String = r.get(6);
+        let dosya: Option<i64> = r.get(4);
+        dosyalar.extend(dosya);
+        kisiler.entry(hesap).or_default().uyap_isleri.push(json!({
+            "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(), "tur": tur, "ad": uyap_is_adi(&tur), "kapsam": r.get::<_, String>(3),
+            "dosya": dosya, "dosya_sayisi": r.get::<_, Option<i32>>(5), "durum": durum, "durum_etiket": uyap_is_durumu(&durum),
+            "mesaj": sade(&r.get::<_, String>(7)), "sure_dk": (r.get::<_, f64>(8) * 10.0).round() / 10.0,
+        }));
+    }
+
+    // ── Elle yazılan iş kayıtları ──
+    for r in c
+        .query(
+            "SELECT e.id, k.hesap_adi, e.gun, to_char(e.saat, 'HH24:MI'), e.dosya_id, e.metin
+               FROM gunluk_is_kaydi e JOIN kullanici k ON k.id = e.kullanici_id
+              WHERE e.gun BETWEEN $1 AND $2 ORDER BY e.gun, e.saat NULLS LAST, e.id",
+            &[&k.bas, &k.son],
+        )
+        .map_err(hata)?
+    {
+        let hesap: String = r.get(1);
+        if !k.kisi(&hesap) {
+            continue;
+        }
+        let gun: NaiveDate = r.get(2);
+        let saat: Option<String> = r.get(3);
+        let dosya: Option<i64> = r.get(4);
+        dosyalar.extend(dosya);
+        kisiler.entry(hesap).or_default().elle.push(json!({
+            "id": r.get::<_, i64>(0), "gun": gun_metni(gun), "saat": saat,
+            "zaman": match &saat { Some(s) => format!("{} {s}", gun_metni(gun)), None => gun_metni(gun) },
+            "dosya": dosya, "metin": r.get::<_, String>(5),
         }));
     }
 
@@ -343,7 +666,9 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
                 &format!(
                     "SELECT d.id, b.ad, d.dosya_no, b.birim_id, d.tur_kod, d.tur, b.turu3, d.durum, d.durum_kod,
                             coalesce((SELECT string_agg({borclu_ad}, ', ' ORDER BY dt.sira, dt.id) FROM dosya_taraf dt JOIN taraf t ON t.id = dt.taraf_id
-                                       WHERE dt.dosya_id = d.id AND dt.rol = 'borclu' AND dt.uyapta_gorulmedi IS NULL), '')
+                                       WHERE dt.dosya_id = d.id AND dt.rol = 'borclu' AND dt.uyapta_gorulmedi IS NULL), ''),
+                            coalesce((SELECT string_agg({borclu_ad}, ', ' ORDER BY dt.sira, dt.id) FROM dosya_taraf dt JOIN taraf t ON t.id = dt.taraf_id
+                                       WHERE dt.dosya_id = d.id AND dt.rol = 'alacakli' AND dt.uyapta_gorulmedi IS NULL), '')
                        FROM dosya d JOIN birim b ON b.id = d.birim_id WHERE d.id = ANY($1)"
                 ),
                 &[&idler],
@@ -353,7 +678,7 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
             let (birim, no): (String, String) = (r.get(1), r.get(2));
             dosya_bilgi.insert(
                 r.get::<_, i64>(0).to_string(),
-                json!({"birim": birim, "dosya_no": no, "borclu": r.get::<_, String>(9),
+                json!({"birim": birim, "dosya_no": no, "borclu": r.get::<_, String>(9), "alacakli": r.get::<_, String>(10),
                        "uyap": crate::icra_api::uyap_karti(&r.get::<_, String>(3), &birim, &no, r.get(4), &r.get::<_, String>(5), &r.get::<_, String>(6), &r.get::<_, String>(7), r.get(8))}),
             );
         }
@@ -370,8 +695,10 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         genel.ekle(&o);
         liste.push(json!({
             "hesap": h, "ad": ad(&h), "ozet": o.json(),
+            "takipler": kr.takipler,
             "talepler": kr.talepler.iter().map(RaporTalebi::json).collect::<Vec<_>>(),
-            "isler": kr.isler, "ertelemeler": kr.ertelemeler,
+            "gorusmeler": kr.gorusmeler, "onaylar": kr.onaylar, "isler": kr.isler, "uyap_isleri": kr.uyap_isleri, "elle": kr.elle,
+            "ertelemeler": kr.ertelemeler,
         }));
     }
     Ok(json!({
@@ -415,11 +742,46 @@ struct Ozet {
     onaya: usize,
     iptal: usize,
     ertelenen: usize,
+    takip: usize,
+    gorusme: usize,
+    onaylanan: usize,
+    onay_bekleyen: usize,
+    uyap_is: usize,
+    elle_kayit: usize,
 }
 
+/// Özet alanları (JSON adı). `suz` arşivden okunan raporu bunlarla yeniden toplar.
+const OZET_ALANLARI: &[&str] = &[
+    "gonderilen", "sonuclanan", "kabul", "ret", "kismen", "elle", "tamamlanan", "olumlu", "olumsuz", "onaya", "iptal", "ertelenen",
+    "takip", "gorusme", "onaylanan", "onay_bekleyen", "uyap_is", "elle_kayit",
+];
+
 impl Ozet {
+    fn alanlar(&mut self) -> [&mut usize; 18] {
+        [
+            &mut self.gonderilen, &mut self.sonuclanan, &mut self.kabul, &mut self.ret, &mut self.kismen, &mut self.elle,
+            &mut self.tamamlanan, &mut self.olumlu, &mut self.olumsuz, &mut self.onaya, &mut self.iptal, &mut self.ertelenen,
+            &mut self.takip, &mut self.gorusme, &mut self.onaylanan, &mut self.onay_bekleyen, &mut self.uyap_is, &mut self.elle_kayit,
+        ]
+    }
+
+    fn jsondan(v: &Value) -> Ozet {
+        let mut o = Ozet::default();
+        for (a, x) in OZET_ALANLARI.iter().zip(o.alanlar()) {
+            *x = v[*a].as_u64().unwrap_or(0) as usize;
+        }
+        o
+    }
+
     fn say(kr: &KisiRaporu) -> Ozet {
         let mut o = Ozet::default();
+        o.takip = kr.takipler.len();
+        o.gorusme = kr.gorusmeler.len();
+        o.onaya = kr.onaylar.len();
+        o.onaylanan = kr.onaylar.iter().filter(|x| x["sonuc"] == "onaylandi").count();
+        o.onay_bekleyen = kr.onaylar.iter().filter(|x| x["sonuc"] == "bekliyor").count();
+        o.uyap_is = kr.uyap_isleri.len();
+        o.elle_kayit = kr.elle.len();
         for t in &kr.talepler {
             o.gonderilen += usize::from(t.gonderildi);
             if t.sonuclandi {
@@ -443,7 +805,6 @@ impl Ozet {
                         _ => {}
                     }
                 }
-                Some("onayda") => o.onaya += 1,
                 Some("iptal") => o.iptal += 1,
                 _ => {}
             }
@@ -453,25 +814,62 @@ impl Ozet {
     }
 
     fn ekle(&mut self, b: &Ozet) {
-        self.gonderilen += b.gonderilen;
-        self.sonuclanan += b.sonuclanan;
-        self.kabul += b.kabul;
-        self.ret += b.ret;
-        self.kismen += b.kismen;
-        self.elle += b.elle;
-        self.tamamlanan += b.tamamlanan;
-        self.olumlu += b.olumlu;
-        self.olumsuz += b.olumsuz;
-        self.onaya += b.onaya;
-        self.iptal += b.iptal;
-        self.ertelenen += b.ertelenen;
+        let mut b = b.clone();
+        for (x, y) in self.alanlar().into_iter().zip(b.alanlar()) {
+            *x += *y;
+        }
     }
 
     fn json(&self) -> Value {
-        json!({"gonderilen": self.gonderilen, "sonuclanan": self.sonuclanan, "kabul": self.kabul, "ret": self.ret, "kismen": self.kismen,
-               "elle": self.elle, "tamamlanan": self.tamamlanan, "olumlu": self.olumlu, "olumsuz": self.olumsuz, "onaya": self.onaya,
-               "iptal": self.iptal, "ertelenen": self.ertelenen})
+        let mut o = self.clone();
+        Value::Object(OZET_ALANLARI.iter().zip(o.alanlar()).map(|(a, x)| (a.to_string(), json!(*x))).collect())
     }
+}
+
+/// Özeti rapordaki satırlardan yeniden sayar (PDF öncesi düzenleme ekranında satır çıkarılınca; 12.12.2026). Eski
+/// arşivde `onaylar` yoksa onaya gönderilen işler `isler`deki "onayda"lardır.
+pub fn ozet_yeniden(v: &mut Value) {
+    let mut toplam = Ozet::default();
+    if let Some(l) = v["kisiler"].as_array_mut() {
+        for k in l.iter_mut() {
+            let say = |ad: &str| k[ad].as_array().map_or(0, Vec::len);
+            let mut o = Ozet { takip: say("takipler"), gorusme: say("gorusmeler"), uyap_is: say("uyap_isleri"), elle_kayit: say("elle"),
+                               ertelenen: say("ertelemeler"), ..Default::default() };
+            for t in k["talepler"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                o.gonderilen += usize::from(t["gonderildi"] == json!(true));
+                if t["sonuclandi"] == json!(true) {
+                    o.sonuclanan += 1;
+                    match t["sonuc"]["kod"].as_str() {
+                        Some("kabul") => o.kabul += 1,
+                        Some("ret") => o.ret += 1,
+                        Some("kismen") => o.kismen += 1,
+                        Some("elle") => o.elle += 1,
+                        _ => {}
+                    }
+                }
+            }
+            for i in k["isler"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                match i["durum"].as_str() {
+                    Some("tamamlandi") => {
+                        o.tamamlanan += 1;
+                        o.olumlu += usize::from(i["sonuc"] == "olumlu");
+                        o.olumsuz += usize::from(i["sonuc"] == "olumsuz");
+                    }
+                    Some("iptal") => o.iptal += 1,
+                    Some("onayda") if !k["onaylar"].is_array() => o.onaya += 1,
+                    _ => {}
+                }
+            }
+            if let Some(on) = k["onaylar"].as_array() {
+                o.onaya = on.len();
+                o.onaylanan = on.iter().filter(|x| x["sonuc"] == "onaylandi").count();
+                o.onay_bekleyen = on.iter().filter(|x| x["sonuc"] == "bekliyor").count();
+            }
+            toplam.ekle(&o);
+            k["ozet"] = o.json();
+        }
+    }
+    v["ozet"] = toplam.json();
 }
 
 /// Raporu açanın görebileceği hâle getirir: üye yalnız kendi kişi kaydını görür (arşivden açılan rapor için).
@@ -480,12 +878,7 @@ pub fn suz(mut v: Value, personel: Option<&str>) -> Value {
         l.retain(|k| k["hesap"].as_str() == Some(p));
         let mut o = Ozet::default();
         for k in l.iter() {
-            let s = &k["ozet"];
-            let n = |a: &str| s[a].as_u64().unwrap_or(0) as usize;
-            o.ekle(&Ozet {
-                gonderilen: n("gonderilen"), sonuclanan: n("sonuclanan"), kabul: n("kabul"), ret: n("ret"), kismen: n("kismen"), elle: n("elle"),
-                tamamlanan: n("tamamlanan"), olumlu: n("olumlu"), olumsuz: n("olumsuz"), onaya: n("onaya"), iptal: n("iptal"), ertelenen: n("ertelenen"),
-            });
+            o.ekle(&Ozet::jsondan(&k["ozet"]));
         }
         v["ozet"] = o.json();
         v["personel"] = json!(p);
@@ -508,9 +901,85 @@ pub fn dosya_baglantisi(kok: &str, dosya: i64) -> String {
     format!("{}/#cu-dosya={dosya}", kok.trim().trim_end_matches('/'))
 }
 
-/// Rapordan PDF modeli ([`crate::dosya_pdf`] biçimi). `kok`: bağlantı kökü (geçersizse bağlantı konmaz).
-pub fn pdf_modeli(v: &Value, kok: &str) -> Value {
+/// PDF'teki iş bağlantısı (soru sorulan onay işi): sayfa `#cu-is=<id>`'yi saklar, girişten sonra İş Listesi'nde işi açar.
+pub fn is_baglantisi(kok: &str, gorev: i64) -> String {
+    format!("{}/#cu-is={gorev}", kok.trim().trim_end_matches('/'))
+}
+
+/// PDF'teki dosya bağlantılarının kökü (12.12.2026, kullanıcı: "bağlantıya tıklayınca 127.0.0.1:8800 açılıyor.
+/// cokluuyap.com sayfası demiştik"). PDF kimin bilgisayarında açılırsa açılsın aynı adrese gider; sayfa (`webapp/index.html`)
+/// `#cu-dosya=<id>`'yi saklar, girişten sonra ya da açık Çoklu UYAP sekmesinde dosya penceresini açar.
+pub const BAGLANTI_KOKU: &str = "https://www.cokluuyap.com";
+
+/// PDF'te seçilebilen bölümler (anahtar, ad); sıra PDF'teki sıradır. `talep_metin` ayrı bölüm değil: talepler tablosunda
+/// talep ve karar metinleri yazılsın mı.
+pub const BOLUMLER: &[(&str, &str)] = &[
+    ("ozet", "Özet"),
+    ("takip", "Açılan takipler"),
+    ("talep", "Talepler"),
+    ("talep_metin", "Talep ve karar metinleri"),
+    ("gorusme", "Görüşmeler"),
+    ("onay", "Onaya sunulanlar"),
+    ("tamam", "İş Listesi'nde tamamlanan işler"),
+    ("uyap", "Programdaki UYAP işleri"),
+    ("elle", "Elle yazılan iş kayıtları"),
+    ("ertele", "Ertelenen işler"),
+    ("iptal", "İptal edilen işler"),
+];
+
+/// İstekteki bölüm seçimi (`bolumler=ozet,talep,…`). Yoksa ya da tanınan hiçbir ad yoksa bütün bölümler.
+pub fn bolum_secimi(s: Option<&str>) -> HashSet<&'static str> {
+    let secilen: HashSet<&'static str> = s
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|p| BOLUMLER.iter().find(|(k, _)| *k == p.trim()).map(|(k, _)| *k))
+        .collect();
+    if secilen.is_empty() {
+        BOLUMLER.iter().map(|(k, _)| *k).collect()
+    } else {
+        secilen
+    }
+}
+
+fn tl(t: f64) -> String {
+    let kurus = (t * 100.0).round() as i64;
+    let (tam, k) = (kurus / 100, (kurus % 100).abs());
+    let s = tam.abs().to_string();
+    let mut gruplu = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            gruplu.push('.');
+        }
+        gruplu.push(c);
+    }
+    format!("{}{gruplu},{k:02} TL", if tam < 0 { "-" } else { "" })
+}
+
+/// Rapordan PDF modeli ([`crate::dosya_pdf`] biçimi). `kok`: bağlantı kökü (geçersizse bağlantı konmaz). `bolumler`:
+/// yazılacak bölümler ([`bolum_secimi`]).
+/// PDF'te durum renkleri (ekrandaki rapor.js renklerinin basımda okunur koyu tonları; 12.12.2026).
+fn durum_rengi(kod: &str) -> Option<&'static str> {
+    match kod {
+        "kabul" | "onaylandi" | "olumlu" | "bitti" | "tamamlandi" => Some("3D7346"),
+        "ret" | "geri" | "reddedildi" | "olumsuz" | "hata" => Some("A23B3B"),
+        "kismen" | "bekliyor" => Some("8A6A12"),
+        "calisiyor" | "dekont" | "tensip" => Some("2F6A8E"),
+        "iptal" | "geri_cekildi" | "elle" => Some("6F6C64"),
+        _ => None,
+    }
+}
+
+/// Renkli hücre (`dosya_pdf` hücresi `{m, r}`); rengi yoksa düz metin.
+fn renkli(metin: String, kod: &str) -> Value {
+    match durum_rengi(kod) {
+        Some(r) if !metin.is_empty() => json!({"m": metin, "r": r}),
+        _ => json!(metin),
+    }
+}
+
+pub fn pdf_modeli(v: &Value, kok: &str, bolumler: &HashSet<&'static str>) -> Value {
     let kok_ok = kok_gecerli(kok);
+    let var = |b: &str| bolumler.contains(b);
     let dosyalar = &v["dosyalar"];
     let m = |x: &Value| x.as_str().unwrap_or("").to_string();
     let dosya_hucresi = |id: &Value, birim: &str, no: &str| -> Value {
@@ -524,35 +993,89 @@ pub fn pdf_modeli(v: &Value, kok: &str) -> Value {
             None => json!(metin),
         }
     };
-    let borclu = |id: &Value| id.as_i64().map(|i| m(&dosyalar[i.to_string()]["borclu"])).unwrap_or_default();
+    // Dosya tarafları: alacaklı ve borçlu (dosya büroda değilse satırdaki taraf adı).
+    let taraflar = |id: &Value, yedek: &str| -> String {
+        let d = id.as_i64().map(|i| &dosyalar[i.to_string()]);
+        let (a, b) = d.map(|d| (m(&d["alacakli"]), m(&d["borclu"]))).unwrap_or_default();
+        let mut s = Vec::new();
+        if !a.is_empty() {
+            s.push(format!("Alacaklı: {a}"));
+        }
+        if !b.is_empty() {
+            s.push(format!("Borçlu: {b}"));
+        }
+        if s.is_empty() { yedek.to_string() } else { s.join("\n") }
+    };
     let tarih = if v["bas"] == v["son"] { m(&v["bas_metin"]) } else { format!("{} – {}", m(&v["bas_metin"]), m(&v["son_metin"])) };
     let kim = v["personel_ad"].as_str().map(str::to_string).unwrap_or_else(|| "Bütün personel".into());
     let mut bloklar: Vec<Value> = Vec::new();
     let o = &v["ozet"];
     let n = |a: &str| o[a].as_u64().unwrap_or(0);
-    bloklar.push(json!({"t": "kv", "s": [
-        ["Gönderilen talep", n("gonderilen").to_string()],
-        ["Sonuçlanan talep", format!("{} (kabul {}, ret {}, kısmen kabul {}, elle tamamlanan {})", n("sonuclanan"), n("kabul"), n("ret"), n("kismen"), n("elle"))],
-        ["Tamamlanan iş", format!("{} (olumlu {}, olumsuz {})", n("tamamlanan"), n("olumlu"), n("olumsuz"))],
-        ["Onaya gönderilen iş", n("onaya").to_string()],
-        ["Ertelenen iş", n("ertelenen").to_string()],
-        ["İptal edilen iş", n("iptal").to_string()],
-    ]}));
+    // Özet: sayı kartları (ekrandaki gibi sıfır olan kart yazılmaz; talep ve tamamlanan iş her zaman), altında ayrıntı.
+    if var("ozet") {
+        let mut s: Vec<Value> = Vec::new();
+        let mut ekle = |b: &str, ad: &str, sayi: u64, hep: bool| {
+            if var(b) && (sayi > 0 || hep) {
+                s.push(json!([sayi.to_string(), ad]));
+            }
+        };
+        ekle("takip", "Açılan takip", n("takip"), false);
+        ekle("talep", "Gönderilen talep", n("gonderilen"), true);
+        ekle("talep", "Sonuçlanan talep", n("sonuclanan"), true);
+        ekle("gorusme", "Görüşme", n("gorusme"), false);
+        ekle("onay", "Onaya sunulan", n("onaya"), false);
+        ekle("tamam", "Tamamlanan iş", n("tamamlanan"), true);
+        ekle("uyap", "UYAP işi", n("uyap_is"), false);
+        ekle("elle", "İş kaydı", n("elle_kayit"), false);
+        ekle("ertele", "Ertelenen iş", n("ertelenen"), false);
+        ekle("iptal", "İptal edilen iş", n("iptal"), false);
+        if !s.is_empty() {
+            bloklar.push(json!({"t": "kartlar", "s": s}));
+        }
+        let mut ayrinti: Vec<String> = Vec::new();
+        if var("talep") && n("sonuclanan") > 0 {
+            ayrinti.push(format!("Sonuçlanan talepler: kabul {}, ret {}, kısmen kabul {}, elle tamamlanan {}", n("kabul"), n("ret"), n("kismen"), n("elle")));
+        }
+        if var("onay") && n("onaya") > 0 {
+            ayrinti.push(format!("Onaya sunulanlar: onaylanan {}, bekleyen {}", n("onaylanan"), n("onay_bekleyen")));
+        }
+        if var("tamam") && n("tamamlanan") > 0 {
+            ayrinti.push(format!("Tamamlanan işler: olumlu {}, olumsuz {}", n("olumlu"), n("olumsuz")));
+        }
+        if !ayrinti.is_empty() {
+            bloklar.push(json!({"t": "p", "k": true, "m": ayrinti.join("  ·  ")}));
+        }
+    }
     let kisiler = v["kisiler"].as_array().cloned().unwrap_or_default();
     if kisiler.is_empty() {
         bloklar.push(json!({"t": "p", "m": "Bu aralıkta rapora girecek iş yok."}));
     }
+    let dizi = |k: &Value, a: &str| k[a].as_array().cloned().unwrap_or_default();
     for k in &kisiler {
-        let ko = &k["ozet"];
-        let kn = |a: &str| ko[a].as_u64().unwrap_or(0);
-        bloklar.push(json!({"t": "h1", "m": m(&k["ad"])}));
-        bloklar.push(json!({"t": "p", "k": true, "m": format!(
-            "{} talep gönderildi · {} talep sonuçlandı (kabul {}, ret {}) · {} iş tamamlandı (olumlu {}, olumsuz {}) · {} iş ertelendi",
-            kn("gonderilen"), kn("sonuclanan"), kn("kabul"), kn("ret"), kn("tamamlanan"), kn("olumlu"), kn("olumsuz"), kn("ertelenen"))}));
-        let talepler = k["talepler"].as_array().cloned().unwrap_or_default();
-        if !talepler.is_empty() {
-            bloklar.push(json!({"t": "h2", "m": "Talepler"}));
-            let satirlar: Vec<Value> = talepler
+        // Eski arşivlerde onaya gönderilen işler `isler`in içinde (durum "onayda").
+        let isler = dizi(k, "isler");
+        let onaylar: Vec<Value> = match k["onaylar"].as_array() {
+            Some(l) => l.clone(),
+            None => isler.iter().filter(|i| i["durum"] == "onayda").cloned().collect(),
+        };
+        let tamam: Vec<&Value> = isler.iter().filter(|i| i["durum"] == "tamamlandi").collect();
+        let iptal: Vec<&Value> = isler.iter().filter(|i| i["durum"] == "iptal").collect();
+        let (takipler, talepler, gorusmeler, uyap, elle, ert) =
+            (dizi(k, "takipler"), dizi(k, "talepler"), dizi(k, "gorusmeler"), dizi(k, "uyap_isleri"), dizi(k, "elle"), dizi(k, "ertelemeler"));
+        let mut kb: Vec<Value> = Vec::new();
+        if var("takip") && !takipler.is_empty() {
+            kb.push(json!({"t": "h2", "m": "Açılan takipler"}));
+            let s: Vec<Value> = takipler
+                .iter()
+                .map(|t| json!([dosya_hucresi(&t["dosya"], &m(&t["birim"]), &m(&t["dosya_no"])), m(&t["zaman"]),
+                                taraflar(&t["dosya"], &m(&t["taraflar"])), t["harc"].as_f64().map(tl).unwrap_or_else(|| if t["kaynak"] == "uyap_acilis" { "Bilinmiyor".into() } else { String::new() })]))
+                .collect();
+            kb.push(json!({"t": "tablo", "b": ["Dosya", "Zaman", "Taraflar", "Ödenen harç"], "o": [14, 8, 34, 9], "boyut": 7.5, "s": s}));
+        }
+        if var("talep") && !talepler.is_empty() {
+            kb.push(json!({"t": "h2", "m": "Talepler"}));
+            let metinli = var("talep_metin");
+            let s: Vec<Value> = talepler
                 .iter()
                 .map(|t| {
                     let is = match (t["gonderildi"].as_bool(), t["sonuclandi"].as_bool()) {
@@ -561,36 +1084,119 @@ pub fn pdf_modeli(v: &Value, kok: &str) -> Value {
                         _ => "Sonuçlandı",
                     };
                     let sonuc = if t["sonuc"].is_object() {
-                        format!("{}\n{}", m(&t["sonuc"]["etiket"]), m(&t["sonuc"]["gun"]))
+                        renkli(format!("{}\n{}", m(&t["sonuc"]["etiket"]), m(&t["sonuc"]["gun"])), t["sonuc"]["kod"].as_str().unwrap_or(""))
                     } else {
-                        "Bekleniyor".to_string()
+                        renkli("Bekleniyor".to_string(), "bekliyor")
                     };
-                    json!([dosya_hucresi(&t["dosya"], "", ""), borclu(&t["dosya"]), format!("{}\n{}", m(&t["tur"]), is), m(&t["gun"]),
-                           m(&t["metin"]), sonuc, m(&t["sonuc"]["metin"])])
+                    let mut satir = vec![dosya_hucresi(&t["dosya"], "", ""), json!(taraflar(&t["dosya"], "")), json!(format!("{}\n{is}", m(&t["tur"]))),
+                                         json!(m(&t["gun"])), json!(sonuc)];
+                    if metinli {
+                        satir.insert(4, json!(m(&t["metin"])));
+                        satir.push(json!(m(&t["sonuc"]["metin"])));
+                    }
+                    json!(satir)
                 })
                 .collect();
-            bloklar.push(json!({"t": "tablo", "b": ["Dosya", "Borçlu", "Talep", "Talep günü", "Talebin içeriği", "Sonuç", "Sonuç metni"],
-                                "o": [11, 10, 10, 6, 26, 7, 26], "boyut": 7.0, "s": satirlar}));
+            if metinli {
+                kb.push(json!({"t": "tablo", "b": ["Dosya", "Taraflar", "Talep", "Talep günü", "Talebin içeriği", "Sonuç", "Sonuç metni"],
+                               "o": [11, 12, 10, 6, 24, 7, 24], "boyut": 7.0, "s": s}));
+            } else {
+                kb.push(json!({"t": "tablo", "b": ["Dosya", "Taraflar", "Talep", "Talep günü", "Sonuç"], "o": [14, 26, 16, 8, 10], "boyut": 7.5, "s": s}));
+            }
         }
-        let isler = k["isler"].as_array().cloned().unwrap_or_default();
-        if !isler.is_empty() {
-            bloklar.push(json!({"t": "h2", "m": "İş Listesi: tamamlanan, onaya gönderilen ve iptal edilen işler"}));
-            let satirlar: Vec<Value> = isler
+        if var("gorusme") && !gorusmeler.is_empty() {
+            kb.push(json!({"t": "h2", "m": "Görüşmeler"}));
+            let s: Vec<Value> = gorusmeler
                 .iter()
-                .map(|i| {
-                    let durum = match m(&i["sonuc_etiketi"]) {
-                        s if s.is_empty() => m(&i["durum_etiket"]),
-                        s => format!("{}\n{s}", m(&i["durum_etiket"])),
-                    };
-                    json!([dosya_hucresi(&i["dosya"], &m(&i["birim"]), &m(&i["dosya_no"])), m(&i["baslik"]), m(&i["zaman"]), durum, m(&i["not"])])
+                .map(|g| {
+                    let mut not = m(&g["metin"]);
+                    if g["odeme"].is_object() {
+                        let tutar = g["odeme"]["tutar"].as_f64().map(|t| format!(" {}", tl(t))).unwrap_or_default();
+                        not.push_str(&format!("\nÖdeme sözü: {}{tutar}", m(&g["odeme"]["tarih"])));
+                    }
+                    if let Some(i) = g["is"].as_str() {
+                        not.push_str(&format!("\nAçılan iş: {i}"));
+                    }
+                    let kim: Vec<String> =
+                        [m(&g["sekil_etiket"]), m(&g["gorusulen"]), m(&g["telefon"])].into_iter().filter(|x| !x.is_empty()).collect();
+                    json!([dosya_hucresi(&g["dosya"], "", ""), m(&g["zaman"]), kim.join("\n"), taraflar(&g["dosya"], ""), not])
                 })
                 .collect();
-            bloklar.push(json!({"t": "tablo", "b": ["Dosya", "İş", "Zaman", "Durum / sonuç", "Gerekçe / not"], "o": [12, 22, 8, 9, 30], "boyut": 7.5, "s": satirlar}));
+            kb.push(json!({"t": "tablo", "b": ["Dosya", "Zaman", "Şekil / görüşülen", "Taraflar", "Görüşme notu"], "o": [12, 8, 11, 16, 30], "boyut": 7.5, "s": s}));
         }
-        let ert = k["ertelemeler"].as_array().cloned().unwrap_or_default();
-        if !ert.is_empty() {
-            bloklar.push(json!({"t": "h2", "m": "İş Listesi: ertelenen işler"}));
-            let satirlar: Vec<Value> = ert
+        if var("onay") && !onaylar.is_empty() {
+            kb.push(json!({"t": "h2", "m": "Onaya sunulanlar"}));
+            let s: Vec<Value> = onaylar
+                .iter()
+                .map(|x| {
+                    let ne = match (m(&x["tur_etiket"]), m(&x["belgeler"])) {
+                        (t, b) if b.is_empty() => format!("{}{}", if t.is_empty() { String::new() } else { format!("{t}: ") }, m(&x["baslik"])),
+                        (t, b) => format!("{t}: {b}"),
+                    };
+                    let sonuc = m(&x["sonuc_etiket"]);
+                    let sonuc = if sonuc.is_empty() { "Onaya gönderildi".to_string() } else { sonuc };
+                    let karar = [m(&x["karar_veren"]), m(&x["karar_zamani"]), m(&x["karar_notu"])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+                    let mut notu = m(&x["not"]);
+                    let sorular = x["sorular"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    for (i, q) in sorular.iter().enumerate() {
+                        let yanit = match m(&q["cevap"]) {
+                            c if c.is_empty() => "Yanıt: (bekliyor)".to_string(),
+                            c => format!("Yanıt: {c} ({})", [m(&q["cevaplayan"]), m(&q["zaman"])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")),
+                        };
+                        notu.push_str(&format!("{}{}. {}\n{yanit}", if notu.is_empty() { "" } else { "\n\n" }, i + 1, m(&q["soru"])));
+                    }
+                    // Soru sorulan iş: tıklayınca cokluuyap.com'da iş açılır (yanıt orada yazılır).
+                    let ne = match x["gorev"].as_i64().filter(|_| kok_ok && !sorular.is_empty()) {
+                        Some(g) => json!({"m": format!("{ne}\nYanıtla / incele"), "l": is_baglantisi(kok, g)}),
+                        None => json!(ne),
+                    };
+                    let kod = x["sonuc"].as_str().filter(|k| !k.is_empty()).unwrap_or("bekliyor");
+                    json!([dosya_hucresi(&x["dosya"], &m(&x["birim"]), &m(&x["dosya_no"])), ne, m(&x["zaman"]), notu,
+                           renkli(if karar.is_empty() { sonuc } else { format!("{sonuc}\n{karar}") }, kod)])
+                })
+                .collect();
+            kb.push(json!({"t": "tablo", "b": ["Dosya", "Onaya sunulan", "Zaman", "Not", "Sonuç"], "o": [12, 18, 8, 22, 15], "boyut": 7.5, "s": s}));
+        }
+        let is_satiri = |i: &&Value| -> Value {
+            let durum = match m(&i["sonuc_etiketi"]) {
+                s if s.is_empty() => m(&i["durum_etiket"]),
+                s => format!("{}\n{s}", m(&i["durum_etiket"])),
+            };
+            let kod = i["sonuc"].as_str().filter(|k| !k.is_empty()).or(i["durum"].as_str()).unwrap_or("");
+            json!([dosya_hucresi(&i["dosya"], &m(&i["birim"]), &m(&i["dosya_no"])), m(&i["baslik"]), m(&i["zaman"]), renkli(durum, kod), m(&i["not"]),
+                   taraflar(&i["dosya"], &m(&i["taraf"]))])
+        };
+        if var("tamam") && !tamam.is_empty() {
+            kb.push(json!({"t": "h2", "m": "İş Listesi'nde tamamlanan işler"}));
+            kb.push(json!({"t": "tablo", "b": ["Dosya", "İş", "Zaman", "Sonuç", "Gerekçe / not", "Taraflar"], "o": [12, 17, 8, 9, 22, 14], "boyut": 7.5,
+                           "s": tamam.iter().map(is_satiri).collect::<Vec<_>>()}));
+        }
+        if var("uyap") && !uyap.is_empty() {
+            kb.push(json!({"t": "h2", "m": "Programdaki UYAP işleri"}));
+            let s: Vec<Value> = uyap
+                .iter()
+                .map(|u| {
+                    let kapsam = match (m(&u["kapsam"]), u["dosya_sayisi"].as_i64()) {
+                        (k, Some(n)) if n > 1 && !k.contains(&n.to_string()) => format!("{k}{}{n} dosya", if k.is_empty() { "" } else { " · " }),
+                        (k, _) => k,
+                    };
+                    let kapsam_hucre = if u["dosya"].is_i64() { dosya_hucresi(&u["dosya"], "", "") } else { json!(kapsam) };
+                    json!([m(&u["zaman"]), m(&u["ad"]), kapsam_hucre, renkli(m(&u["durum_etiket"]), u["durum"].as_str().unwrap_or("")), m(&u["mesaj"])])
+                })
+                .collect();
+            kb.push(json!({"t": "tablo", "b": ["Zaman", "İş", "Kapsam", "Durum", "Sonuç"], "o": [8, 16, 16, 7, 30], "boyut": 7.5, "s": s}));
+        }
+        if var("elle") && !elle.is_empty() {
+            kb.push(json!({"t": "h2", "m": "Elle yazılan iş kayıtları"}));
+            let s: Vec<Value> = elle
+                .iter()
+                .map(|e| json!([m(&e["zaman"]), if e["dosya"].is_i64() { dosya_hucresi(&e["dosya"], "", "") } else { json!("") }, m(&e["metin"])]))
+                .collect();
+            kb.push(json!({"t": "tablo", "b": ["Zaman", "Dosya", "Yapılan iş"], "o": [9, 14, 50], "boyut": 7.5, "s": s}));
+        }
+        if var("ertele") && !ert.is_empty() {
+            kb.push(json!({"t": "h2", "m": "Ertelenen işler"}));
+            let s: Vec<Value> = ert
                 .iter()
                 .map(|e| {
                     let karar = match (m(&e["karar_veren"]), m(&e["karar_notu"])) {
@@ -599,21 +1205,64 @@ pub fn pdf_modeli(v: &Value, kok: &str) -> Value {
                         (v, n) => format!("{} ({v}): {n}", m(&e["durum_etiket"])),
                     };
                     json!([dosya_hucresi(&e["dosya"], &m(&e["birim"]), &m(&e["dosya_no"])), m(&e["baslik"]), m(&e["zaman"]),
-                           format!("{} → {}", m(&e["eski"]), m(&e["yeni"])), m(&e["gerekce"]), karar])
+                           format!("{} → {}", m(&e["eski"]), m(&e["yeni"])), m(&e["gerekce"]), renkli(karar, e["durum"].as_str().unwrap_or(""))])
                 })
                 .collect();
-            bloklar.push(json!({"t": "tablo", "b": ["Dosya", "İş", "Zaman", "Son gün", "Gerekçe", "Karar"], "o": [12, 18, 8, 10, 24, 12], "boyut": 7.5, "s": satirlar}));
+            kb.push(json!({"t": "tablo", "b": ["Dosya", "İş", "Zaman", "Son gün", "Gerekçe", "Karar"], "o": [12, 18, 8, 10, 24, 12], "boyut": 7.5, "s": s}));
         }
+        if var("iptal") && !iptal.is_empty() {
+            kb.push(json!({"t": "h2", "m": "İptal edilen işler"}));
+            kb.push(json!({"t": "tablo", "b": ["Dosya", "İş", "Zaman", "Durum", "Not", "Taraflar"], "o": [12, 17, 8, 9, 22, 14], "boyut": 7.5,
+                           "s": iptal.iter().map(is_satiri).collect::<Vec<_>>()}));
+        }
+        if kb.is_empty() {
+            continue;
+        }
+        let ko = &k["ozet"];
+        let kn = |a: &str| ko[a].as_u64().unwrap_or(0);
+        let mut parca: Vec<String> = Vec::new();
+        let mut say = |b: &str, metin: String, sayi: u64| {
+            if var(b) && sayi > 0 {
+                parca.push(metin);
+            }
+        };
+        say("takip", format!("{} takip açıldı", kn("takip")), kn("takip"));
+        say("talep", format!("{} talep gönderildi", kn("gonderilen")), kn("gonderilen"));
+        say("talep", format!("{} talep sonuçlandı (kabul {}, ret {})", kn("sonuclanan"), kn("kabul"), kn("ret")), kn("sonuclanan"));
+        say("gorusme", format!("{} görüşme", kn("gorusme")), kn("gorusme"));
+        say("onay", format!("{} onaya sunuldu", kn("onaya")), kn("onaya"));
+        say("tamam", format!("{} iş tamamlandı (olumlu {}, olumsuz {})", kn("tamamlanan"), kn("olumlu"), kn("olumsuz")), kn("tamamlanan"));
+        say("uyap", format!("{} UYAP işi", kn("uyap_is")), kn("uyap_is"));
+        say("elle", format!("{} iş kaydı", kn("elle_kayit")), kn("elle_kayit"));
+        say("ertele", format!("{} iş ertelendi", kn("ertelenen")), kn("ertelenen"));
+        bloklar.push(json!({"t": "h1", "m": m(&k["ad"])}));
+        if !parca.is_empty() {
+            bloklar.push(json!({"t": "p", "k": true, "m": parca.join(" · ")}));
+        }
+        bloklar.extend(kb);
     }
     let eksik = v["eksik"].as_array().map_or(0, Vec::len);
-    if eksik > 0 {
+    if eksik > 0 && var("talep") && var("talep_metin") {
         bloklar.push(json!({"t": "p", "k": true, "m": format!(
             "{eksik} talebin ya da kararın metni UYAP'tan alınmadığı için yazılamadı (raporda talep adı ve sonuç görünür).")}));
     }
+    // PDF öncesi düzenleme ekranında satır çıkarıldıysa ya da metin değiştirildiyse (kullanıcı kararı 12.12.2026: iz kalsın).
+    let (cikan, degisen) = (v["duzenleme"]["cikan"].as_u64().unwrap_or(0), v["duzenleme"]["degisen"].as_u64().unwrap_or(0));
+    if cikan + degisen > 0 {
+        let parca: Vec<String> = [(cikan, "satır çıkarıldı"), (degisen, "metin değiştirildi")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, s)| format!("{n} {s}"))
+            .collect();
+        bloklar.push(json!({"t": "p", "k": true, "m": format!("Bu rapor hazırlayan tarafından düzenlendi: {}.", parca.join(", "))}));
+    }
     if kok_ok {
-        bloklar.push(json!({"t": "p", "k": true, "m": "Dosya numaraları bağlantıdır: program (ya da cokluuyap.com bağlantısı) bu tarayıcıda açıkken dosyanın penceresini açar."}));
+        bloklar.push(json!({"t": "p", "k": true, "m": format!(
+            "Dosya numaraları bağlantıdır: {} adresinde dosyanın penceresini açar; soru sorulan onay işlerindeki \"Yanıtla / incele\" işi açar (Çoklu UYAP'a giriş yapılmış olmalı).",
+            kok.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/'))}));
     }
     json!({
+        "ust": "Çoklu UYAP · Günlük İş Raporu",
         "baslik": format!("Günlük İş Raporu · {tarih}"),
         "alt": format!("{kim} · Hazırlanma: {}{}", m(&v["olusturma"]), if v["arsiv"] == json!(true) { " (gün sonu arşivi)" } else { "" }),
         "dosya_adi": format!("Gunluk_Is_Raporu_{}", m(&v["bas"])),
@@ -623,8 +1272,60 @@ pub fn pdf_modeli(v: &Value, kok: &str) -> Value {
 }
 
 /// Raporun PDF'i.
-pub fn pdf(v: &Value, kok: &str) -> Result<Vec<u8>, String> {
-    crate::dosya_pdf::uret(&pdf_modeli(v, kok))
+pub fn pdf(v: &Value, kok: &str, bolumler: &HashSet<&'static str>) -> Result<Vec<u8>, String> {
+    crate::dosya_pdf::uret(&pdf_modeli(v, kok, bolumler))
+}
+
+// ── Elle yazılan iş kaydı ───────────────────────────────────────────────────────────────────────
+
+/// Elle iş kaydı en çok bu kadar gün geriye yazılabilir.
+pub const ELLE_GERI_GUN: i64 = 7;
+
+/// Elle iş kaydı ekler (`{gun: "YYYY-MM-DD", saat?: "SS:DD", dosya?: id, metin}`); kişi oturumdan. Döner: `{id}`.
+pub fn elle_ekle<C: GenericClient>(c: &mut C, hesap: &str, g: &Value, bugun: NaiveDate) -> Result<Value, String> {
+    let kisi = crate::is_api::kisi_getir(c, hesap)?;
+    let gun = g["gun"].as_str().filter(|s| !s.trim().is_empty()).map(|s| crate::icra_veri::tarih::gun_coz(s).ok_or("Gün anlaşılamadı.")).transpose()?.unwrap_or(bugun);
+    if gun > bugun {
+        return Err("İleri bir güne iş kaydı yazılamaz.".into());
+    }
+    if (bugun - gun).num_days() > ELLE_GERI_GUN {
+        return Err(format!("İş kaydı en çok {ELLE_GERI_GUN} gün geriye yazılabilir."));
+    }
+    let saat = match g["saat"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(chrono::NaiveTime::parse_from_str(s, "%H:%M").map_err(|_| "Saat SS:DD biçiminde olmalı.".to_string())?),
+        None => None,
+    };
+    let metin = g["metin"].as_str().unwrap_or("").trim().to_string();
+    if metin.is_empty() {
+        return Err("Yapılan işi yazın.".into());
+    }
+    if metin.chars().count() > 4000 {
+        return Err("İş kaydı en çok 4000 karakter olabilir.".into());
+    }
+    let dosya = g["dosya"].as_i64().filter(|d| *d > 0);
+    if let Some(d) = dosya {
+        if c.query_opt("SELECT 1 FROM dosya WHERE id = $1", &[&d]).map_err(hata)?.is_none() {
+            return Err("Dosya bulunamadı.".into());
+        }
+    }
+    let id: i64 = c
+        .query_one(
+            "INSERT INTO gunluk_is_kaydi (kullanici_id, gun, saat, dosya_id, metin) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            &[&kisi.id, &gun, &saat, &dosya, &metin],
+        )
+        .map_err(hata)?
+        .get(0);
+    Ok(json!({"id": id}))
+}
+
+/// Elle iş kaydını siler: yalnız kendi kaydı.
+pub fn elle_sil<C: GenericClient>(c: &mut C, hesap: &str, id: i64) -> Result<Value, String> {
+    let kisi = crate::is_api::kisi_getir(c, hesap)?;
+    let n = c.execute("DELETE FROM gunluk_is_kaydi WHERE id = $1 AND kullanici_id = $2", &[&id, &kisi.id]).map_err(hata)?;
+    if n == 0 {
+        return Err("Kayıt bulunamadı ya da size ait değil.".into());
+    }
+    Ok(json!({"silindi": id}))
 }
 
 // ── Gün sonu arşivi ─────────────────────────────────────────────────────────────────────────────
@@ -799,27 +1500,111 @@ mod tests {
         let v = json!({
             "bas": "2026-12-09", "son": "2026-12-09", "bas_metin": "09.12.2026", "son_metin": "09.12.2026", "personel_ad": null,
             "olusturma": "09.12.2026 18:30", "ozet": {"gonderilen": 1, "ret": 1, "sonuclanan": 1},
-            "dosyalar": {"7": {"birim": "Ankara 1. İcra Dairesi", "dosya_no": "2026/5", "borclu": "ÖRNEK BORÇLU"}},
-            "kisiler": [{"hesap": "a@b", "ad": "Ayşe Personel", "ozet": {"gonderilen": 1},
+            "dosyalar": {"7": {"birim": "Ankara 1. İcra Dairesi", "dosya_no": "2026/5", "borclu": "ÖRNEK BORÇLU", "alacakli": "ÖRNEK BANKA A.Ş."}},
+            "kisiler": [{"hesap": "a@b", "ad": "Ayşe Personel", "ozet": {"gonderilen": 1, "takip": 1, "gorusme": 1},
+                "takipler": [{"zaman": "09.12.2026 09:10", "birim": "İzmir 10. İcra Dairesi", "dosya_no": "2026/10552", "taraflar": "YENİ ALACAKLI - YENİ BORÇLU", "harc": 1407.75, "dosya": null}],
                 "talepler": [{"dosya": 7, "tur": "Genel Talebi", "gun": "09.12.2026", "gonderildi": true, "sonuclandi": true, "metin": "Haczin kaldırılmasını talep ederim.",
                               "sonuc": {"kod": "ret", "etiket": "Ret", "gun": "09.12.2026", "metin": "Talebin reddine karar verildi."}}],
-                "isler": [{"dosya": 7, "baslik": "Banka cevabı", "zaman": "09.12.2026 10:00", "durum_etiket": "Tamamlandı", "sonuc_etiketi": "Olumsuz", "not": "Hesapta para yok"}],
+                "gorusmeler": [{"dosya": 7, "zaman": "09.12.2026 11:00", "sekil_etiket": "Telefon", "gorusulen": "Borçlu", "telefon": "0532 123 45 67", "metin": "Ay sonunda ödeyecek.",
+                                "odeme": {"tarih": "31.12.2026", "tutar": 5000.0}, "is": null}],
+                "onaylar": [{"tur": "belge", "tur_etiket": "Belge", "baslik": "Belge onayı: Haciz ihbarnamesi", "belgeler": "Haciz ihbarnamesi", "dosya": 7,
+                             "zaman": "09.12.2026 12:00", "not": "Kontrol eder misiniz?", "sonuc": "onaylandi", "sonuc_etiket": "Onaylandı", "karar_veren": "Patron"},
+                            {"tur": "soru", "tur_etiket": "Soru", "baslik": "Haciz için onay", "gorev": 55, "dosya": 7, "zaman": "09.12.2026 14:00", "not": "Araç haczi.",
+                             "sorular": [{"soru": "Haciz konsun mu?", "cevap": "Evet", "cevaplayan": "Patron", "zaman": "09.12.2026 15:00"}, {"soru": "Masrafı kim öder?", "cevap": ""}],
+                             "sonuc": "bekliyor", "sonuc_etiket": "Bekliyor"}],
+                "isler": [{"dosya": 7, "baslik": "Banka cevabı", "zaman": "09.12.2026 10:00", "durum": "tamamlandi", "durum_etiket": "Tamamlandı", "sonuc_etiketi": "Olumsuz", "not": "Hesapta para yok"}],
+                "uyap_isleri": [{"zaman": "09.12.2026 13:00", "ad": "Tebligatlar", "kapsam": "İzmir 1. İcra Dairesi", "dosya_sayisi": 40, "durum_etiket": "Bitti", "mesaj": "Tamamlandı."}],
+                "elle": [{"zaman": "09.12.2026 16:00", "dosya": null, "metin": "Adliyede dosya incelendi."}],
                 "ertelemeler": []}],
             "eksik": [{"dosya": 7, "evrak": 3, "ne": "tensip"}],
         });
-        let model = pdf_modeli(&v, "https://cokluuyap.com");
+        let hepsi = bolum_secimi(None);
+        let model = pdf_modeli(&v, BAGLANTI_KOKU, &hepsi);
+        // Elle bakmak için: `CU_RAPOR_PDF=cikti.pdf cargo test --lib rapordan_pdf` örnek raporu yazar.
+        if let Ok(yol) = std::env::var("CU_RAPOR_PDF") {
+            std::fs::write(yol, crate::dosya_pdf::uret(&model).unwrap()).unwrap();
+        }
         let metin = model.to_string();
         assert!(metin.contains("Günlük İş Raporu · 09.12.2026") && metin.contains("Ayşe Personel") && metin.contains("Hesapta para yok"), "{metin}");
-        assert!(metin.contains("https://cokluuyap.com/#cu-dosya=7") && metin.contains("ÖRNEK BORÇLU") && metin.contains("1 talebin ya da kararın metni"));
+        assert!(metin.contains("https://www.cokluuyap.com/#cu-dosya=7") && metin.contains("Borçlu: ÖRNEK BORÇLU") && metin.contains("Alacaklı: ÖRNEK BANKA A.Ş."));
+        assert!(metin.contains("1 talebin ya da kararın metni"));
+        for parca in ["Açılan takipler", "2026/10552", "1.407,75 TL", "Görüşmeler", "Ödeme sözü: 31.12.2026 5.000,00 TL", "Onaya sunulanlar",
+                      "Belge: Haciz ihbarnamesi", "Onaylandı\\nPatron", "Programdaki UYAP işleri", "İzmir 1. İcra Dairesi · 40 dosya",
+                      "Elle yazılan iş kayıtları", "Adliyede dosya incelendi.", "Talebin reddine karar verildi.",
+                      "Soru: Haciz için onay\\nYanıtla / incele", "https://www.cokluuyap.com/#cu-is=55", "1. Haciz konsun mu?\\nYanıt: Evet (Patron, 09.12.2026 15:00)",
+                      "2. Masrafı kim öder?\\nYanıt: (bekliyor)"] {
+            assert!(metin.contains(parca), "{parca} yok: {metin}");
+        }
+        assert!(!metin.contains("düzenlendi"), "düzenlenmemiş raporda not yok");
+        // Satır çıkarılınca özet yeniden sayılır.
+        let mut y = v.clone();
+        y["kisiler"][0]["onaylar"].as_array_mut().unwrap().pop();
+        ozet_yeniden(&mut y);
+        assert_eq!((&y["ozet"]["onaya"], &y["ozet"]["onaylanan"], &y["ozet"]["onay_bekleyen"]), (&json!(1), &json!(1), &json!(0)));
+        assert_eq!((&y["ozet"]["sonuclanan"], &y["ozet"]["ret"], &y["ozet"]["tamamlanan"], &y["ozet"]["olumsuz"]), (&json!(1), &json!(1), &json!(1), &json!(0)));
+        assert_eq!((&y["ozet"]["takip"], &y["ozet"]["gorusme"], &y["ozet"]["uyap_is"], &y["ozet"]["elle_kayit"]), (&json!(1), &json!(1), &json!(1), &json!(1)));
+        assert_eq!(y["kisiler"][0]["ozet"]["onaya"], 1);
+        let mut d = v.clone();
+        d["duzenleme"] = json!({"cikan": 2, "degisen": 1});
+        assert!(pdf_modeli(&d, BAGLANTI_KOKU, &hepsi).to_string().contains("Bu rapor hazırlayan tarafından düzenlendi: 2 satır çıkarıldı, 1 metin değiştirildi."));
         let (xml, _) = crate::dosya_pdf::udf_icerigi(&model).unwrap();
-        assert!(xml.contains("link=\"https://cokluuyap.com/#cu-dosya=7\""), "UDF'de bağlantı niteliği");
-        let p = pdf(&v, "https://cokluuyap.com").unwrap();
+        assert!(xml.contains("link=\"https://www.cokluuyap.com/#cu-dosya=7\""), "UDF'de bağlantı niteliği");
+        let p = pdf(&v, BAGLANTI_KOKU, &hepsi).unwrap();
         if let Ok(yol) = std::env::var("CU_RAPOR_PDF") {
             std::fs::write(yol, &p).unwrap();
         }
         let s = String::from_utf8_lossy(&p);
-        assert!(s.starts_with("%PDF") && s.contains("/Subtype /Link") && s.contains("/URI (https://cokluuyap.com/#cu-dosya=7)"), "PDF'te tıklanır bağlantı");
-        assert!(!pdf_modeli(&v, "javascript:x").to_string().contains("cu-dosya"), "geçersiz kökle bağlantı yok");
+        assert!(s.starts_with("%PDF") && s.contains("/Subtype /Link") && s.contains("/URI (https://www.cokluuyap.com/#cu-dosya=7)"), "PDF'te tıklanır bağlantı");
+        assert!(!pdf_modeli(&v, "javascript:x", &hepsi).to_string().contains("cu-dosya"), "geçersiz kökle bağlantı yok");
+        // Bölüm seçimi: yalnız talepler, metinsiz; özet, görüşme ve öteki bölümler yazılmaz.
+        let az = pdf_modeli(&v, BAGLANTI_KOKU, &bolum_secimi(Some("talep, bilinmeyen"))).to_string();
+        assert!(az.contains("Talepler") && az.contains("Ret"), "{az}");
+        for yok in ["Talebin reddine karar verildi.", "Görüşmeler", "Açılan takipler", "Hesapta para yok", "kartlar", "metni UYAP'tan alınmadığı"] {
+            assert!(!az.contains(yok), "{yok} yazılmamalı: {az}");
+        }
+        assert_eq!(bolum_secimi(Some("")).len(), BOLUMLER.len(), "seçim yoksa hepsi");
+        assert_eq!(bolum_secimi(Some("xyz")).len(), BOLUMLER.len(), "tanınmayan seçim hepsi sayılır");
+    }
+
+    #[test]
+    fn kucuk_yardimcilar() {
+        assert_eq!(daire_anahtari("Izmir 10. Icra Dairesi"), daire_anahtari("İzmir 10. İcra Dairesi"));
+        assert_ne!(daire_anahtari("İzmir 10. İcra Dairesi"), daire_anahtari("İzmir 11. İcra Dairesi"));
+        assert_eq!(tl(1407.75), "1.407,75 TL");
+        assert_eq!(tl(1_234_567.5), "1.234.567,50 TL");
+        assert_eq!(tl(12.0), "12,00 TL");
+        assert_eq!(zaman_sirasi("09.12.2026 10:05"), "20261209 10:05");
+        assert_eq!(onay_sonucu(None, false).0, "bekliyor");
+        assert_eq!(onay_sonucu(Some("tamamlandi"), false).0, "onaylandi");
+        assert_eq!(onay_sonucu(Some("acik"), false).0, "geri");
+        assert_eq!(onay_sonucu(Some("devam"), true).0, "geri_cekildi");
+        let mut o = Ozet { takip: 2, gonderilen: 1, ..Default::default() };
+        o.ekle(&Ozet::jsondan(&json!({"takip": 3, "elle_kayit": 4})));
+        assert_eq!((o.takip, o.gonderilen, o.elle_kayit), (5, 1, 4));
+        assert_eq!(Ozet::jsondan(&o.json()), o, "JSON'a gidip gelir");
+    }
+
+    /// Elle: kaydedilmiş rapor JSON'undan (uç yanıtı ya da `veri`) PDF; bütün bölümler.
+    /// `CU_RAPOR_JSON=rapor.json CU_RAPOR_PDF=cikti.pdf cargo test --lib ornek_rapor_jsondan_pdf -- --ignored`
+    #[test]
+    #[ignore]
+    fn ornek_rapor_jsondan_pdf() {
+        let (Ok(g), Ok(c)) = (std::env::var("CU_RAPOR_JSON"), std::env::var("CU_RAPOR_PDF")) else { return };
+        let j: Value = serde_json::from_str(&std::fs::read_to_string(g).unwrap()).unwrap();
+        let v = if j["veri"].is_object() { j["veri"].clone() } else { j };
+        std::fs::write(c, pdf(&v, BAGLANTI_KOKU, &bolum_secimi(None)).unwrap()).unwrap();
+    }
+
+    /// Eski arşivlerde onaya gönderilen işler `isler`in içindeydi: PDF onları "Onaya sunulanlar"da gösterir.
+    #[test]
+    fn eski_arsiv_pdf() {
+        let v = json!({"bas": "2026-12-09", "son": "2026-12-09", "bas_metin": "09.12.2026", "ozet": {}, "dosyalar": {},
+            "kisiler": [{"hesap": "a@b", "ad": "A", "ozet": {},
+                "isler": [{"baslik": "Dilekçe", "durum": "onayda", "durum_etiket": "Onaya gönderildi", "zaman": "09.12.2026 10:00"},
+                          {"baslik": "Eski iptal", "durum": "iptal", "durum_etiket": "İptal edildi", "zaman": "09.12.2026 11:00"}],
+                "talepler": [], "ertelemeler": []}]});
+        let m = pdf_modeli(&v, "", &bolum_secimi(None)).to_string();
+        assert!(m.contains("Onaya sunulanlar") && m.contains("Dilekçe") && m.contains("İptal edilen işler") && m.contains("Eski iptal"), "{m}");
     }
 
     #[test]
@@ -883,7 +1668,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     crate::evrak_belge::kaydet(c, dosya, 9502, &udf).unwrap();
     // İş: olumsuz tamamlandı (gerekçeli), biri ertelendi, özel iş tamamlandı.
     let gun0 = gun(0);
-    let mut gorev = |baslik: &str, gizli: bool| -> i64 {
+    let gorev = |c: &mut postgres::Client, baslik: &str, gizli: bool| -> i64 {
         c.query_one(
             "INSERT INTO gorev (baslik, son_tarih, sorumlu_id, olusturan_id, dosya_id, birim_adi, dosya_no, gizli) VALUES ($1, $5::text::date, $2, $2, $3, 'DENEME İCRA', '2026/951', $4) RETURNING id",
             &[&baslik, &uye, &dosya, &gizli, &gun0],
@@ -891,9 +1676,9 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
         .unwrap()
         .get(0)
     };
-    let g1 = gorev("Banka cevabını kontrol et", false);
-    let g2 = gorev("Tebligat takibi", false);
-    let g3 = gorev("Kişisel not", true);
+    let g1 = gorev(c, "Banka cevabını kontrol et", false);
+    let g2 = gorev(c, "Tebligat takibi", false);
+    let g3 = gorev(c, "Kişisel not", true);
     let zaman = format!("{} 10:00:00+03", gun(0));
     for (g, a) in [(g1, json!({"eski": "acik", "yeni": "tamamlandi", "sonuc": "olumsuz", "not": "Borçlunun hesabında para yok"})),
                    (g3, json!({"eski": "acik", "yeni": "tamamlandi", "sonuc": "olumlu", "not": ""}))] {
@@ -908,11 +1693,100 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     c.execute("INSERT INTO gorev_olay (gorev_id, kullanici_id, tur, ayrinti, olusturulma) VALUES ($1, $2, 'durum', $3, $4::text::timestamptz)",
               &[&g2, &uye, &json!({"yeni": "tamamlandi", "sonuc": "olumlu"}), &format!("{} 10:00:00+03", gun(8))]).unwrap();
 
+    // ── Yeni bölümler (12.12.2026) ──
+    let yon: i64 = c.query_one("SELECT id FROM kullanici WHERE hesap_adi = 'rapor-yon@buro'", &[]).unwrap().get(0);
+    let saat = |s: &str| format!("{} {s}:00+03", gun(0));
+    // Onaya sunulan iş: yönetici onayladı; ikinci iş onay bekliyor; onay isteyen erteleme bekliyor.
+    let g4 = gorev(c, "Dilekçe taslağı", false);
+    let g5 = gorev(c, "Haciz müzekkeresi", false);
+    for (g, kim, a, z) in [
+        (g4, uye, json!({"eski": "acik", "yeni": "onayda", "not": "Kontrol eder misiniz?"}), saat("11:00")),
+        (g4, yon, json!({"eski": "onayda", "yeni": "tamamlandi", "sonuc": "olumlu", "not": "Uygun"}), saat("11:30")),
+        (g5, uye, json!({"eski": "acik", "yeni": "onayda", "not": ""}), saat("12:00")),
+    ] {
+        c.execute("INSERT INTO gorev_olay (gorev_id, kullanici_id, tur, ayrinti, olusturulma) VALUES ($1, $2, 'durum', $3, $4::text::timestamptz)", &[&g, &kim, &a, &z]).unwrap();
+    }
+    let g6 = gorev(c, "Bilirkişi raporu", false);
+    c.execute(
+        "INSERT INTO gorev_erteleme (gorev_id, isteyen_id, eski_tarih, yeni_tarih, gerekce, durum, olusturulma) VALUES ($1, $2, $4::text::date, $4::text::date + 5, 'Rapor gelmedi', 'bekliyor', $3::text::timestamptz)",
+        &[&g6, &uye, &saat("13:00"), &gun0],
+    )
+    .unwrap();
+    // Görüşme: görüşmeyi yönetici yaptı, notu üye yazdı → yöneticinin raporunda. İkincisi büro dışı → yazanın (üyenin).
+    for (gorusen, metin) in [(Some(yon), "Müvekkil arandı"), (None, "Borçlu vekili aradı")] {
+        c.execute(
+            "INSERT INTO iletisim_notu (dosya_id, zaman, sekil, gorusulen, gorusen_id, gorusen_ad, metin, yazan_id, yazan_ad, telefon)
+             VALUES ($1, $2::text::timestamptz, 'telefon', 'Müvekkil', $3, '', $4, $5, 'Ayşe Personel', '05321234567')",
+            &[&dosya, &saat("14:00"), &gorusen, &metin, &uye],
+        )
+        .unwrap();
+    }
+    // Açılan takip (daire adı UYAP iletisindeki gibi "Icra" yazımıyla) ve büroda olmayan ikinci takip.
+    assert!(crate::yeni_takip::takip_acilis_yaz(c, "rapor-uye@buro", "Rapor Denemesi Icra Dairesi", "2026/951", "RAPOR BANKASI / RAPOR BORÇLUSU", Some(1407.75)).unwrap());
+    assert!(!crate::yeni_takip::takip_acilis_yaz(c, "rapor-uye@buro", "Rapor Denemesi Icra Dairesi", "2026/951", "", None).unwrap(), "aynı takip ikinci kez yazılmaz");
+    crate::yeni_takip::takip_acilis_yaz(c, "rapor-uye@buro", "Başka İcra Dairesi", "2026/77", "X / Y", None).unwrap();
+    // UYAP açılış tarihi bugün olan iki büro dosyası: yakalanan takibinki çift sayılmaz, öteki "Kimin yaptığı bilinmiyor"a.
+    c.execute("UPDATE dosya SET acilis_tarihi = now() WHERE id = $1", &[&dosya]).unwrap();
+    let kunye2 = json!({"dosyaId": "gr-2026/952", "dosyaNo": "2026/952", "dosyaDurumKod": 0, "dosyaDurum": "Açık", "dosyaTurKod": 35,
+                        "dosyaTur": "İcra Dosyası", "birimAdi": "Rapor Denemesi İcra Dairesi", "birimId": 98751, "dosyaAcilisTarihi": gun_metni(bugun)});
+    let (dosya2, _) = crate::icra_veri::dosya_kunyesi_kaydet(c, &kunye2, Some(crate::icra_veri::YargiTuru::Icra.kod())).unwrap();
+    // UYAP işleri: üyenin tek dosya işi ve toplu işi; kendiliğinden çalışan iş (hesapsız) girmez.
+    let u1 = crate::icra_degisiklik::kayit_ac_kim(c, "dosya", "Tek dosya", "rapor-uye@buro", Some(dosya)).unwrap();
+    crate::icra_degisiklik::kayit_dosya_sayisi(c, u1, 1).unwrap();
+    crate::icra_degisiklik::kayit_kapat(c, u1, "bitti", "Tamamlandı.", &[]).unwrap();
+    let u2 = crate::icra_degisiklik::kayit_ac_kim(c, "tebligat", "Seçilen 12 dosya", "rapor-uye@buro", None).unwrap();
+    crate::icra_degisiklik::kayit_dosya_sayisi(c, u2, 12).unwrap();
+    crate::icra_degisiklik::kayit_ac(c, "liste", "Bütün açık dosyalar").unwrap();
+    // Elle iş kaydı: üye ekler; başkası silemez, kendisi siler; ileri gün ve boş metin olmaz.
+    let e1 = elle_ekle(c, "rapor-uye@buro", &json!({"gun": gun(0), "saat": "16:30", "dosya": dosya, "metin": "Adliyede dosya incelendi"}), bugun).unwrap()["id"].as_i64().unwrap();
+    let e2 = elle_ekle(c, "rapor-uye@buro", &json!({"metin": "Silinecek kayıt"}), bugun).unwrap()["id"].as_i64().unwrap();
+    assert!(elle_ekle(c, "rapor-uye@buro", &json!({"gun": (bugun + chrono::Duration::days(1)).to_string(), "metin": "x"}), bugun).is_err());
+    assert!(elle_ekle(c, "rapor-uye@buro", &json!({"metin": "  "}), bugun).is_err());
+    assert!(elle_ekle(c, "rapor-uye@buro", &json!({"gun": gun(30), "metin": "x"}), bugun).is_err(), "7 günden eski");
+    assert!(elle_sil(c, "rapor-yon@buro", e2).is_err(), "başkasının kaydı silinmez");
+    elle_sil(c, "rapor-uye@buro", e2).unwrap();
+
     let k = |personel: Option<&str>, bakan: Option<&str>| Kapsam { bas: bugun, son: bugun, personel: personel.map(str::to_string), bakan: bakan.map(str::to_string) };
     // Üyenin kendi raporu: özel işi de görür.
     let v = rapor(c, &k(Some("rapor-uye@buro"), Some("rapor-uye@buro")), bugun).unwrap();
     let ki = &v["kisiler"][0];
     assert_eq!((ki["ad"].as_str(), ki["isler"].as_array().unwrap().len(), ki["ertelemeler"].as_array().unwrap().len()), (Some("Ayşe Personel"), 2, 1), "{v}");
+    // Onaylar: iki iş (biri onaylandı, biri bekliyor) ve onay bekleyen erteleme; erteleme "Ertelenen işler"e girmez.
+    let onay = ki["onaylar"].as_array().unwrap();
+    assert_eq!(onay.len(), 3, "{}", ki["onaylar"]);
+    let o4 = onay.iter().find(|o| o["gorev"] == g4).unwrap();
+    assert_eq!((&o4["sonuc"], &o4["karar_veren"], &o4["karar_notu"], &o4["not"]), (&json!("onaylandi"), &json!("Patron"), &json!("Uygun"), &json!("Kontrol eder misiniz?")));
+    assert_eq!(onay.iter().find(|o| o["gorev"] == g5).unwrap()["sonuc"], "bekliyor");
+    let oe = onay.iter().find(|o| o["gorev"] == g6).unwrap();
+    assert_eq!((&oe["tur"], &oe["sonuc"]), (&json!("erteleme"), &json!("bekliyor")));
+    assert_eq!((&v["ozet"]["onaya"], &v["ozet"]["onaylanan"], &v["ozet"]["onay_bekleyen"]), (&json!(3), &json!(1), &json!(2)));
+    // Görüşme: büro dışı görüşme yazanın raporunda; yöneticinin yaptığı onun raporunda.
+    let gor = ki["gorusmeler"].as_array().unwrap();
+    assert_eq!((gor.len(), &gor[0]["metin"], &gor[0]["sekil_etiket"]), (1, &json!("Borçlu vekili aradı"), &json!("Telefon")), "{}", ki["gorusmeler"]);
+    assert_eq!(gor[0]["telefon"], "0532 123 45 67");
+    // Açılan takipler: büroda olan dosyaya bağlanır ("Icra" / "İcra" farkına rağmen); öteki bağsız.
+    let tk = ki["takipler"].as_array().unwrap();
+    assert_eq!(tk.len(), 2, "{}", ki["takipler"]);
+    assert_eq!((&tk[0]["dosya"], &tk[0]["harc"]), (&json!(dosya), &json!(1407.75)));
+    assert!(tk[1]["dosya"].is_null());
+    // UYAP işleri: hesapsız iş girmez.
+    let ui = ki["uyap_isleri"].as_array().unwrap();
+    assert_eq!(ui.len(), 2, "{}", ki["uyap_isleri"]);
+    assert_eq!((&ui[0]["ad"], &ui[0]["dosya"], &ui[1]["dosya_sayisi"], &ui[1]["durum_etiket"]), (&json!("Tek dosya: UYAP'tan alma"), &json!(dosya), &json!(12), &json!("Sürüyor")));
+    // Elle kayıt: silinen girmez.
+    let el = ki["elle"].as_array().unwrap();
+    assert_eq!((el.len(), el[0]["id"].as_i64(), &el[0]["zaman"]), (1, Some(e1), &json!(format!("{} 16:30", gun_metni(bugun)))));
+    // Taraflar: dosyanın alacaklısı ve borçlusu.
+    assert_eq!(v["dosyalar"][dosya.to_string()]["alacakli"], "RAPOR BANKASI A.Ş.");
+    // Yöneticinin raporunda kendi görüşmesi ve onayladığı iş ("Onaylayarak tamamladı").
+    let yv = rapor(c, &k(Some("rapor-yon@buro"), Some("rapor-yon@buro")), bugun).unwrap();
+    let yk = &yv["kisiler"][0];
+    assert_eq!(yk["gorusmeler"][0]["metin"], "Müvekkil arandı", "{yv}");
+    assert_eq!(yk["isler"].as_array().unwrap().iter().find(|i| i["gorev"] == g4).unwrap()["durum_etiket"], "Onaylayarak tamamladı");
+    assert!(yk["takipler"].as_array().unwrap().is_empty() && yk["elle"].as_array().unwrap().is_empty());
+    // PDF (gerçek rapordan, bütün bölümler) üretilir.
+    let p = pdf(&v, BAGLANTI_KOKU, &bolum_secimi(None)).unwrap();
+    assert!(p.starts_with(b"%PDF"));
     let is1 = ki["isler"].as_array().unwrap().iter().find(|i| i["gorev"] == g1).unwrap();
     assert_eq!((&is1["sonuc_etiketi"], &is1["not"], &is1["durum_etiket"]), (&json!("Olumsuz"), &json!("Borçlunun hesabında para yok"), &json!("Tamamlandı")));
     assert_eq!((&ki["ertelemeler"][0]["gerekce"], &ki["ertelemeler"][0]["yeni"], &ki["ertelemeler"][0]["durum_etiket"]),
@@ -932,6 +1806,10 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     let bilinmeyen = h["kisiler"].as_array().unwrap().iter().find(|x| x["hesap"] == "").expect("gönderen bilinmiyor başlığı");
     assert_eq!(bilinmeyen["ad"], BILINMEYEN);
     assert!(bilinmeyen["talepler"].as_array().unwrap().iter().any(|x| x["konu"].as_str().unwrap_or("").starts_with("Dosyadaki Avans")));
+    let bt = bilinmeyen["takipler"].as_array().unwrap();
+    assert!(bt.iter().any(|x| x["dosya"] == json!(dosya2) && x["dosya_no"] == "2026/952" && x["harc"].is_null() && x["kaynak"] == "uyap_acilis"), "{}", bilinmeyen["takipler"]);
+    assert!(!bt.iter().any(|x| x["dosya"] == json!(dosya)), "yakalanan takip çift sayılmaz");
+    assert!(v["kisiler"].as_array().unwrap().iter().all(|x| x["hesap"] != ""), "kişi raporunda bilinmeyen başlık yok");
     assert!(h["eksik"].as_array().unwrap().iter().any(|x| x["evrak"] == 9503 && x["ne"] == "talep"), "{}", h["eksik"]);
     assert!(!h["eksik"].as_array().unwrap().iter().any(|x| x["evrak"] == 9502), "tensip belgesi kayıtlı");
     // Yönetici başkasının raporuna bakarken özel iş görünmez.

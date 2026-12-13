@@ -83,6 +83,10 @@ pub static SEMALAR: &[(i32, &str, &str)] = &[
     (47, "talep_tamam_yazan", include_str!("sema/0047_talep_tamam_yazan.sql")),
     (48, "talep_evrak_metni", include_str!("sema/0048_talep_evrak_metni.sql")),
     (49, "gunluk_rapor_arsiv", include_str!("sema/0049_gunluk_rapor_arsiv.sql")),
+    (50, "gunluk_rapor_bolumleri", include_str!("sema/0050_gunluk_rapor_bolumleri.sql")),
+    (51, "taraf_telefon", include_str!("sema/0051_taraf_telefon.sql")),
+    (52, "gorev_soru", include_str!("sema/0052_gorev_soru.sql")),
+    (53, "dava", include_str!("sema/0053_dava.sql")),
 ];
 
 pub type Gunluk = Arc<dyn Fn(&str) + Send + Sync>;
@@ -815,6 +819,7 @@ mod tests {
             crate::icra_listeler::veritabani_senaryosu(&mut b);
             crate::is_veri::ek_senaryosu(&mut b);
             crate::belge_veri::veritabani_senaryosu(&mut b);
+            crate::is_soru::veritabani_senaryosu(&mut b);
             crate::is_aktar::veritabani_senaryosu(&mut b);
             crate::is_api::veritabani_senaryosu(&mut b);
             crate::is_isaret::veritabani_senaryosu(&mut b);
@@ -832,6 +837,9 @@ mod tests {
             crate::icra_haciz_varlik::veritabani_senaryosu(&mut b);
             crate::evrak_belge::veritabani_senaryosu(&mut b);
             crate::gunluk_rapor::veritabani_senaryosu(&mut b);
+            crate::dava_veri::veritabani_senaryosu(&mut b);
+            crate::dava_api::veritabani_senaryosu(&mut b);
+            crate::dava_liste::veritabani_senaryosu(&mut b);
         }
         // Parola dosyada açık metin olarak durmaz
         let ayar = fs::read_to_string(ayar_yolu()).unwrap();

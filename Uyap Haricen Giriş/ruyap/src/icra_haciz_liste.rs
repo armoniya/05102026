@@ -427,7 +427,22 @@ struct Ayr {
     cevaplar: Vec<Option<NaiveDate>>,
 }
 
-fn ayrinti_coz(v: &Value) -> Ayr {
+/// Maaşta işveren cevabı ("Maaş Bilgisi Evrakı") tebligata barkodla bağlanmaz: zincirde cevap varsa cevabı olmayan her
+/// tebligat, kendisinden sonraki (yoksa en son) cevapla cevaplı sayılır. Zincirin durumu da böyle hesaplanır
+/// (`icra_haciz_zincir`, "hepsi_cevapli"); önceden işveren satırı "cevap bekleniyor" kalıyordu (kullanıcı, 13.12.2026).
+fn ayrinti_coz(v: &Value, kalem: &str) -> Ayr {
+    let mut a = ayrinti_ham(v);
+    if kalem == "maas" && !a.cevaplar.is_empty() {
+        let gunler: Vec<NaiveDate> = a.cevaplar.iter().flatten().copied().collect();
+        for t in a.tebligatlar.iter_mut().filter(|t| !t.cevapli) {
+            t.cevapli = true;
+            t.cevap_gunu = gunler.iter().filter(|c| t.gun.is_none_or(|g| **c >= g)).min().or_else(|| gunler.iter().max()).copied();
+        }
+    }
+    a
+}
+
+fn ayrinti_ham(v: &Value) -> Ayr {
     let dizi = |a: &str| v[a].as_array().cloned().unwrap_or_default();
     Ayr {
         konular: dizi("konular").iter().map(metin_al).filter(|s| !s.is_empty()).collect(),
@@ -484,7 +499,7 @@ fn banka_sonucu(h: &Ham, a: &Ayr) -> Hucre {
 
 /// Zincirden iki görünümün satırlarını kurar: ("Tümü" satırı, varsa "Bekleyen süreler" satırı). Saf işlev.
 pub fn satir_kur(h: &Ham, d: &DosyaBilgi, bugun: NaiveDate) -> (Satir, Option<Satir>) {
-    let a = ayrinti_coz(&h.ayrinti);
+    let a = ayrinti_coz(&h.ayrinti, &h.kalem);
     let kalem = h.kalem.as_str();
     let durum = h.durum.as_str();
     let gundur = |g: Option<NaiveDate>| match g {
@@ -783,7 +798,7 @@ pub fn satir_kur(h: &Ham, d: &DosyaBilgi, bugun: NaiveDate) -> (Satir, Option<Sa
 /// Zincirin araç / taşınmaza bağlanması için bilgisi ([`crate::icra_haciz_gecmis`]). Haciz günü belge okunmadıysa
 /// yaklaşıktır (son cevap ya da yazı günü; "Haczin son günü" hücresiyle aynı kural).
 pub(crate) fn zincir_bilgisi(h: &Ham) -> crate::icra_haciz_gecmis::ZincirBilgi {
-    let a = ayrinti_coz(&h.ayrinti);
+    let a = ayrinti_coz(&h.ayrinti, &h.kalem);
     let son_cevap = a.cevaplar.iter().flatten().copied().chain(a.tebligatlar.iter().filter_map(|t| t.cevap_gunu)).max();
     crate::icra_haciz_gecmis::ZincirBilgi {
         id: h.id,
@@ -843,7 +858,7 @@ pub struct ZincirOzeti {
 
 /// Zincirin özeti; `t` zincirin "Tümü" satırıdır ([`satir_kur`]).
 pub fn zincir_ozeti(h: &Ham, t: &Satir) -> ZincirOzeti {
-    let a = ayrinti_coz(&h.ayrinti);
+    let a = ayrinti_coz(&h.ayrinti, &h.kalem);
     ZincirOzeti {
         id: h.id,
         kalem: h.kalem.clone(),
@@ -940,7 +955,7 @@ pub fn dosya_ayrintisi<C: GenericClient>(c: &mut C, dosya: i64, bugun: NaiveDate
                 etiket: grup_etiketi(&GRUPLAR, s.grup),
                 ozet: (2..5).filter_map(|i| s.alan.get(i)).map(|x| x.metin.clone()).filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · "),
             });
-            let a = ayrinti_coz(&h.ayrinti);
+            let a = ayrinti_coz(&h.ayrinti, &h.kalem);
             let ton = GRUPLAR.iter().find(|g| g.0 == s.grup).map(|g| g.2).unwrap_or("notr");
             // "Bekleyen süreler" satırının hücreleri: 2 beklenen, 3 başlangıç, 4 son gün, 5 kalan.
             let bekleme = b.map(|b| {
@@ -1775,6 +1790,21 @@ mod tests {
 
     fn g(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%d.%m.%Y").unwrap()
+    }
+
+    #[test]
+    fn maas_cevabi_isveren_tebligatina_baglanir() {
+        // İşverene tebliğ edildi, "Maaş Bilgisi Evrakı" barkodsuz geldi: işveren satırı cevaplı sayılır.
+        let v = json!({"tebligatlar": [{"muhatap": "X İNŞAAT A.Ş.", "gun": "2026-11-10", "sonuc": "edildi", "sonuc_gunu": "2026-11-12", "cevap_no": null}],
+                       "cevaplar": [{"evrak_no": 40, "tarih": "2026-11-16T10:00:00"}]});
+        let a = ayrinti_coz(&v, "maas");
+        assert!(a.tebligatlar[0].cevapli);
+        assert_eq!(a.tebligatlar[0].cevap_gunu, Some(g("16.11.2026")));
+        // Bankada barkodsuz cevap tebligata bağlanmaz (bankalar ayrı ayrı cevap verir).
+        assert!(!ayrinti_coz(&v, "banka").tebligatlar[0].cevapli);
+        // Cevap yoksa maaşta da bekleniyor.
+        let bos = json!({"tebligatlar": v["tebligatlar"].clone(), "cevaplar": []});
+        assert!(!ayrinti_coz(&bos, "maas").tebligatlar[0].cevapli);
     }
 
     fn ham(kaynak: &str, kalem: &str, durum: &str) -> Ham {

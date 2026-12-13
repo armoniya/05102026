@@ -283,6 +283,25 @@ pub struct Istek {
     pub alt: Option<(&'static str, HashMap<String, String>)>,
     /// Kesinleşmesi belirsiz borçlular da sıraya alınsın (iş kesinleşmeyi UYAP'ta denetler). Varsayılan AÇIK.
     pub kesinlesme_denetle: bool,
+    /// Toplu SGK sorgusunun alt sorguları (kullanıcı 13.12.2026: "alt sorgu kalemleri de seçilsin"). None: kayıtlı seçim.
+    pub sgk_alt: Option<Vec<String>>,
+}
+
+/// `buro_ayar` anahtarı: toplu sorguda SGK'nın hangi alt sorguları yapılır (`["ssk_calisan", …]`). Sıraya alırken
+/// yazılır; sıra çalışırken okunur (sıra kalemi alt sorgu tutmaz: son seçim bütün bekleyen SGK kalemlerine uygulanır).
+pub const SGK_ALT_AYAR: &str = "toplu_sorgu_sgk_alt";
+
+/// Geçerli alt sorgu kodları (ALT_SORGULAR sırasıyla, tekrarsız).
+pub fn sgk_alt_coz(v: &Value) -> Option<Vec<String>> {
+    let a = v.as_array()?;
+    Some(crate::sorgu_sgk::ALT_SORGULAR.iter().map(|x| x.0).filter(|k| a.iter().any(|y| y.as_str() == Some(*k))).map(String::from).collect())
+}
+
+/// Kayıtlı toplu SGK alt sorgu seçimi; kayıt yoksa (ya da boşsa) hepsi.
+pub fn toplu_sgk_alt<C: GenericClient>(c: &mut C) -> Result<Vec<String>, String> {
+    let v = c.query_opt("SELECT deger FROM buro_ayar WHERE anahtar = $1", &[&SGK_ALT_AYAR]).map_err(hata)?.map(|r| r.get::<_, Value>(0));
+    Ok(v.as_ref().and_then(sgk_alt_coz).filter(|a| !a.is_empty())
+        .unwrap_or_else(|| crate::sorgu_sgk::ALT_SORGULAR.iter().map(|a| a.0.to_string()).collect()))
 }
 
 impl Istek {
@@ -303,6 +322,7 @@ impl Istek {
             yalniz_eksik: q.get("eksik").is_none_or(|e| e != "0"),
             alt: None,
             kesinlesme_denetle: q.get("kesinlesme_denetle").is_none_or(|e| e != "0"),
+            sgk_alt: None,
         })
     }
 
@@ -324,15 +344,25 @@ impl Istek {
         };
         let yalniz_eksik = g["eksik"].as_bool().unwrap_or(true);
         let kesinlesme_denetle = g["kesinlesme_denetle"].as_bool().unwrap_or(true);
+        let sgk_alt = sgk_alt_coz(&g["sgk_alt"]);
         if let Some(alt) = g["alt"].as_str().filter(|a| !a.is_empty()) {
             let tur = tur_bul(alt).ok_or_else(|| format!("Sorgu türü geçersiz: {alt}"))?;
             // Ana listede yalnız dosya listesi süzgeci geçerlidir; ötekiler alt sekmenin kendi süzgeçleridir.
             let ana: HashMap<String, String> = q.iter().filter(|(k, _)| k.as_str() == "liste").map(|(k, v)| (k.clone(), v.clone())).collect();
-            return Ok(Istek { filtre: Filtre::oku(&ana), secim, turler: vec![tur], yalniz_eksik, alt: Some((tur, q)), kesinlesme_denetle });
+            return Ok(Istek { filtre: Filtre::oku(&ana), secim, turler: vec![tur], yalniz_eksik, alt: Some((tur, q)), kesinlesme_denetle, sgk_alt: Self::sgk_denetle(tur == "sgk", sgk_alt)? });
         }
         let turler = g["turler"].as_array().ok_or("Sorgu türü seçilmedi.")?;
         let adlar: Vec<&str> = turler.iter().map(|x| x.as_str().ok_or("Sorgu türü geçersiz.")).collect::<Result<_, _>>()?;
-        Ok(Istek { filtre: Filtre::oku(&q), secim, turler: turleri_coz(adlar.into_iter())?, yalniz_eksik, alt: None, kesinlesme_denetle })
+        let turler = turleri_coz(adlar.into_iter())?;
+        let sgk_alt = Self::sgk_denetle(turler.contains(&"sgk"), sgk_alt)?;
+        Ok(Istek { filtre: Filtre::oku(&q), secim, turler, yalniz_eksik, alt: None, kesinlesme_denetle, sgk_alt })
+    }
+
+    fn sgk_denetle(sgk: bool, a: Option<Vec<String>>) -> Result<Option<Vec<String>>, String> {
+        if sgk && a.as_ref().is_some_and(|a| a.is_empty()) {
+            return Err("SGK için en az bir alt sorgu seçin.".into());
+        }
+        Ok(a.filter(|a| !a.is_empty()))
     }
 }
 
@@ -359,23 +389,22 @@ fn hazir_borclular<'a, C: GenericClient>(c: &mut C, kalemler: impl Iterator<Item
     Ok(c.query(&format!("SELECT x.id FROM dosya_taraf x WHERE x.id = ANY($1) AND {kosul}"), &[&baglar]).map_err(hata)?.iter().map(|r| r.get(0)).collect())
 }
 
-fn sgk_alt_sayisi() -> usize {
-    crate::sorgu_sgk::ALT_SORGULAR.len()
-}
 
 fn acik_dosya_sayisi<C: GenericClient>(c: &mut C) -> Result<usize, String> {
     let n: i64 = c.query_one("SELECT count(*) FROM dosya WHERE yargi_turu = 2 AND durum_kod = 0", &[]).map_err(hata)?.get(0);
     Ok(n.max(0) as usize)
 }
 
-fn plan_ozeti<C: GenericClient>(c: &mut C, p: &Plan, turler: &[&'static str], tazelik: i64) -> Result<Value, String> {
+fn plan_ozeti<C: GenericClient>(c: &mut C, p: &Plan, i: &Istek, tazelik: i64) -> Result<Value, String> {
+    let turler = &i.turler;
+    let sgk_alt = match &i.sgk_alt { Some(a) => a.clone(), None => toplu_sgk_alt(c)? };
     let acik = acik_dosya_sayisi(c)?;
     // "Başlat" yalnız kapsamın dosyalarını çalıştırır (o dosyaların sırada zaten bekleyen kalemleri dahil): UYAP yükü
     // onlarla hesaplanır.
     let sirada: Vec<&Kalem> = p.mevcut.iter().filter(|k| p.kapsam_dosyalar.contains(&k.dosya)).collect();
     let calisacak = || sirada.iter().copied().chain(p.kalemler.iter());
     let hazir = hazir_borclular(c, calisacak())?;
-    let (istek, sure_sn, dosya_bugun) = istek_tahmini(calisacak(), sgk_alt_sayisi(), acik, &hazir);
+    let (istek, sure_sn, dosya_bugun) = istek_tahmini(calisacak(), sgk_alt.len(), acik, &hazir);
     let mut baslat: Vec<i64> = Vec::new();
     for k in calisacak().filter(|k| k.bugun) {
         if !baslat.contains(&k.dosya) {
@@ -396,7 +425,9 @@ fn plan_ozeti<C: GenericClient>(c: &mut C, p: &Plan, turler: &[&'static str], ta
         "sira_sonra": sirada.iter().filter(|k| !k.bugun).count(), "baslat_dosyalar": baslat,
         "istek": istek, "sure_sn": sure_sn, "dosya_bugun": dosya_bugun, "tazelik_gun": tazelik,
         "turler": turler.iter().map(|t| json!({"kod": t, "adet": adet(t), "hak": hak_maliyeti(t)})).collect::<Vec<_>>(),
-        "sgk_alt": sgk_alt_sayisi(), "ucretsiz_hak": UCRETSIZ_HAK, "istek_arasi_sn": ISTEK_ARASI_SN,
+        "sgk_alt": sgk_alt.len(), "sgk_alt_secili": sgk_alt,
+        "sgk_altlari": crate::sorgu_sgk::ALT_SORGULAR.iter().map(|a| json!({"kod": a.0, "ad": a.2})).collect::<Vec<_>>(),
+        "ucretsiz_hak": UCRETSIZ_HAK, "istek_arasi_sn": ISTEK_ARASI_SN,
     }))
 }
 
@@ -404,14 +435,14 @@ fn plan_ozeti<C: GenericClient>(c: &mut C, p: &Plan, turler: &[&'static str], ta
 pub fn plan_json<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bugun: NaiveDate) -> Result<Value, String> {
     let i = Istek::sorgudan(q)?;
     let (p, tazelik) = plan_olustur(c, &i, bugun)?;
-    plan_ozeti(c, &p, &i.turler, tazelik)
+    plan_ozeti(c, &p, &i, tazelik)
 }
 
 /// POST `sorgu_plani`: `sorgu_sirala` ile aynı gövde (seçim uzun olabildiği için arayüz bunu kullanır).
 pub fn plan_govdeden<C: GenericClient>(c: &mut C, g: &Value, bugun: NaiveDate) -> Result<Value, String> {
     let i = Istek::govdeden(g)?;
     let (p, tazelik) = plan_olustur(c, &i, bugun)?;
-    plan_ozeti(c, &p, &i.turler, tazelik)
+    plan_ozeti(c, &p, &i, tazelik)
 }
 
 /// Planı sıraya yazar; döner: plan özeti + `eklenen`.
@@ -431,7 +462,15 @@ pub fn siraya_al(c: &mut postgres::Client, g: &Value, bugun: NaiveDate) -> Resul
             .map_err(hata)?;
     }
     tx.commit().map_err(hata)?;
-    let mut v = plan_ozeti(c, &p, &i.turler, tazelik)?;
+    if let Some(a) = &i.sgk_alt {
+        c.execute(
+            "INSERT INTO buro_ayar (anahtar, deger) VALUES ($1, $2)
+             ON CONFLICT (anahtar) DO UPDATE SET deger = EXCLUDED.deger, guncellendi = now()",
+            &[&SGK_ALT_AYAR, &json!(a)],
+        )
+        .map_err(hata)?;
+    }
+    let mut v = plan_ozeti(c, &p, &i, tazelik)?;
     v["eklenen"] = json!(eklenen);
     Ok(v)
 }
@@ -492,7 +531,8 @@ pub fn sira_ozeti<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Value
     let k = sira_plani(c, bugun)?;
     let acik = acik_dosya_sayisi(c)?;
     let hazir = hazir_borclular(c, k.iter())?;
-    let (istek, sure_sn, dosya_bugun) = istek_tahmini(k.iter(), sgk_alt_sayisi(), acik, &hazir);
+    let sgk_alt = toplu_sgk_alt(c)?.len();
+    let (istek, sure_sn, dosya_bugun) = istek_tahmini(k.iter(), sgk_alt, acik, &hazir);
     let bugun_n = k.iter().filter(|x| x.bugun).count();
     let dosyalar: HashSet<i64> = k.iter().map(|x| x.dosya).collect();
     let r = c
@@ -749,7 +789,7 @@ async fn dongu<U: Uyap>(t: &Tarama, u: &U, dosyalar: &[YazilanDosya], genel: &mu
     // İlerleme sorgu kalemi sayısıyladır (dosya değil).
     t.asama("sorgu", dosyalar.iter().map(|x| adetler.get(&x.0).copied().unwrap_or(0)).sum());
     let bugun = chrono::Local::now().date_naive();
-    let sgk_alt: Vec<String> = crate::sorgu_sgk::ALT_SORGULAR.iter().map(|a| a.0.to_string()).collect();
+    let sgk_alt: Vec<String> = vt(|c| toplu_sgk_alt(c)).await?;
     let n = dosyalar.len();
     let (mut islenen, mut ardisik, mut ret) = (0usize, 0usize, 0usize);
     for (sira, (dosya, uyap_id, etiket)) in dosyalar.into_iter().enumerate() {

@@ -28,9 +28,25 @@ const EN_COK_SATIR: i64 = 5000;
 
 /// İşin güncelleme kaydını açar. Döner: kayıt kimliği.
 pub fn kayit_ac<C: GenericClient>(c: &mut C, tur: &str, kapsam: &str) -> Result<i64, String> {
-    Ok(c.query_one("INSERT INTO guncelleme_kaydi (tur, kapsam) VALUES ($1, $2) RETURNING id", &[&tur, &kapsam])
-        .map_err(hata)?
-        .get(0))
+    kayit_ac_kim(c, tur, kapsam, "", None)
+}
+
+/// İşin güncelleme kaydını işi başlatan hesapla açar (Günlük İş Raporu "Programdaki UYAP işleri", şema 0050).
+/// `hesap` boş: kendiliğinden çalışan iş (kişi raporuna girmez). `dosya`: tek dosya işinin dosyası.
+pub fn kayit_ac_kim<C: GenericClient>(c: &mut C, tur: &str, kapsam: &str, hesap: &str, dosya: Option<i64>) -> Result<i64, String> {
+    let hesap: String = hesap.trim().chars().take(200).collect();
+    Ok(c.query_one(
+        "INSERT INTO guncelleme_kaydi (tur, kapsam, hesap, dosya_id) VALUES ($1, $2, $3, (SELECT id FROM dosya WHERE id = $4)) RETURNING id",
+        &[&tur, &kapsam, &hesap, &dosya],
+    )
+    .map_err(hata)?
+    .get(0))
+}
+
+/// İşin kapsadığı dosya sayısı (iş bitince).
+pub fn kayit_dosya_sayisi<C: GenericClient>(c: &mut C, id: i64, sayi: i32) -> Result<(), String> {
+    c.execute("UPDATE guncelleme_kaydi SET dosya_sayisi = $2 WHERE id = $1", &[&id, &sayi]).map_err(hata)?;
+    Ok(())
 }
 
 /// İş bitince: durum (bitti | iptal | hata), bitiş mesajı ve rapor satırları. Döner: değişiklik özeti.

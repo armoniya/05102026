@@ -129,6 +129,9 @@ pub fn dosya_maas<C: GenericClient>(c: &mut C, dosya: i64, bugun: NaiveDate) -> 
         .iter()
         .map(|s| {
             let a: Value = s.get(4);
+            // İşveren cevabı ("Maaş Bilgisi Evrakı") tebligata barkodla bağlanmaz: zincirde cevap varsa tebligatlar cevaplı
+            // (icra_haciz_zincir "hepsi_cevapli" ve icra_haciz_liste ile aynı kural; 13.12.2026).
+            let cevap_var = a["cevaplar"].as_array().is_some_and(|c| !c.is_empty());
             MaasZinciri {
                 talep: s.get(0),
                 karar: s.get(1),
@@ -141,7 +144,7 @@ pub fn dosya_maas<C: GenericClient>(c: &mut C, dosya: i64, bugun: NaiveDate) -> 
                         x.iter()
                             .map(|t| {
                                 (t["muhatap"].as_str().unwrap_or("").to_string(), iso_gun(&t["gun"]), t["sonuc"].as_str().unwrap_or("").to_string(),
-                                 iso_gun(&t["sonuc_gunu"]), !t["cevap_no"].is_null(), t["no"].as_i64().unwrap_or(0))
+                                 iso_gun(&t["sonuc_gunu"]), cevap_var || !t["cevap_no"].is_null(), t["no"].as_i64().unwrap_or(0))
                             })
                             .collect()
                     })

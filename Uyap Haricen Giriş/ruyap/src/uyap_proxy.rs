@@ -6350,6 +6350,7 @@ const _EK_BETIK_DOSYALARI: &[&str] = &[
     "kartlar.js",
     "anasayfa.js",
     "icra.js",
+    "dava.js",
     "isler.js",
     "rapor.js",
     "belgeler.js",
@@ -8305,6 +8306,8 @@ async fn proxy_handler(
     {
         let istek_turu = req_headers_axum.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
         crate::portal_talep::yakala(&full_path, method.as_str(), status, istek_turu, &body, &resp_bytes, hesap.clone());
+        // Harcı ödenen yeni takip: "UYAP'tan alayım mı?" sorusu (12.12.2026, bkz. yeni_takip).
+        crate::yeni_takip::yakala(&full_path, method.as_str(), status, istek_turu, &body, &resp_bytes, hesap.clone());
     }
     // KEP kabuğu: cevabı taşıyan ek ayrıca istenir (kullanıcının eke elle tıklamasıyla aynı tek istek).
     let ek = match _kabuk_eki_sorgusu(&full_path, &query, status, &orig_ctype, &resp_bytes) {

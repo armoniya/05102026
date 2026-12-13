@@ -26,6 +26,9 @@
 //!   POST hatirlatici          {gorev_id, zaman: "YYYY-AA-GGTSS:DD", notu} → {id}  (kişi kendine kurar)
 //!   POST hatirlatici_sil · hatirlatici_tamam {id} · hatirlatici_ertele {id, dakika}
 //!   POST onay_hatirlat        {gorev, notu} → {kime: [ad]}  (onayda işin onaylayıcısına anında hatırlatma)
+//!   POST onaya_sun            {baslik, aciklama, onaylayici, sorular: [..], son_tarih?, dosya_id?} → {id}  (is_soru.rs)
+//!   POST soru_yanitla         {gorev, yanitlar: [{id, cevap}]} → {degisen}
+//!   GET  sorular              ?yon=sorduklarim|bana  — "Sorular ve yanıtlar" sekmesi
 //!
 //!
 //! Belgeler (belge_veri.rs, 24.11.2026 — Armonia Yazı'nın büro deposu):
@@ -126,6 +129,16 @@ fn dagit<C: GenericClient>(
     let k = kisi_getir(c, hesap)?;
     let qs = |a: &str| q.get(a).map(|s| s.trim().to_string()).unwrap_or_default();
     let qi = |a: &str| q.get(a).and_then(|s| s.trim().parse::<i64>().ok());
+    // Dava Takip Süreçleri (dava_api.rs, 13.12.2026)
+    if let Some(dava) = uc.strip_prefix("dava_") {
+        return crate::dava_api::dagit(c, &k, yontem, dava, q, g, bugun);
+    }
+    // Özete bekleyen dava önerilerinin sayısı (İş Listesi "Önerilen işler" sekmesinin sayacı).
+    let ozet = |c: &mut C| -> Result<Value, String> {
+        let mut o = iv::ozet(c, &k, bugun)?;
+        o["oneri"] = json!(crate::dava_api::oneri_sayisi(c, &k)?);
+        Ok(o)
+    };
     Ok(Some(match (yontem, uc) {
         ("GET", "ben") => {
             // Rutinlerin bugünkü örnekleri burada üretilir (sayfa açılışı); her kural en çok bir açık örnek.
@@ -137,14 +150,14 @@ fn dagit<C: GenericClient>(
                 "ben": {"id": r.get::<_, i64>(0), "hesap": r.get::<_, String>(1), "ad": r.get::<_, String>(2),
                         "yonetici": r.get::<_, String>(3) == "yonetici"},
                 "bugun": bugun.to_string(),
-                "ozet": iv::ozet(c, &k, bugun)?,
+                "ozet": ozet(c)?,
                 "kisiler": iv::kullanicilar(c)?,
                 "etiketler": iv::etiketler(c, &k)?,
                 "sablonlar": iv::sablonlar(c)?,
                 "sabitler": sabitler(),
             })
         }
-        ("GET", "ozet") => iv::ozet(c, &k, bugun)?,
+        ("GET", "ozet") => ozet(c)?,
         ("GET", "liste") => {
             let durumlar: Vec<String> =
                 qs("durum").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -187,6 +200,13 @@ fn dagit<C: GenericClient>(
             let simdi = chrono::Local::now().naive_local();
             json!({"id": iv::hatirlatici_kur(c, &k, sayi(&g["gorev_id"]), zaman_coz(&metin(g, "zaman"))?, &metin(g, "notu"), simdi)?})
         }
+        // Soru sorarak onaya sunma (is_soru.rs).
+        ("POST", "onaya_sun") => json!({"id": crate::is_soru::onaya_sun(c, &k, g, bugun)?}),
+        ("POST", "soru_yanitla") => {
+            let yanitlar = g["yanitlar"].as_array().cloned().unwrap_or_default();
+            crate::is_soru::yanitla(c, &k, tam(g, "gorev")?, &yanitlar)?
+        }
+        ("GET", "sorular") => json!(crate::is_soru::liste(c, &k, &qs("yon"))?),
         ("POST", "onay_hatirlat") => json!({"kime": iv::onay_hatirlat(c, &k, tam(g, "gorev")?, &metin(g, "notu"))?}),
         ("POST", "hatirlatici_sil") => {
             iv::hatirlatici_sil(c, &k, tam(g, "id")?)?;

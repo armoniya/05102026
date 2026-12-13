@@ -25,7 +25,7 @@ def satir(i, birim, acik=True):
 
 SORGULAR, POSTLAR, TAHMINLER, KSORGULAR = [], [], [], []
 KS_GRUPLAR = [("kesinlestirilebilir", "Kesinleştirilebilir"), ("talep_sonucsuz", "Talep gönderildi, kesinleşme görülmedi"),
-              ("talep_gonderildi", "Talep gönderildi"), ("sure_isliyor", "Süre işliyor"), ("bekleniyor", "Tebliğ / mazbata bekleniyor"),
+              ("talep_gonderildi", "Talep gönderildi"), ("sure_isliyor", "Kesinleşme bekleniyor"), ("bekleniyor", "Tebliğ / mazbata bekleniyor"),
               ("uyap_kesinlesti", "UYAP'ta kesinleşti"), ("durdu", "İtiraz / durduruldu")]
 
 def ks_satir(i):
@@ -626,7 +626,7 @@ with sync_playwright() as p:
     assert gruplar[0] == "2 Kesinleştirilebilir" and len(gruplar) == 7, gruplar
     # 1.12.2026: sayısı 0 olan kart gizli (seçili değilse); kart adı kesilmez.
     gorunen = s.eval_on_selector_all("#cu-icra .i-asamalar .i-asama:not([hidden])", "x => x.map(t => t.innerText.replace(/\\s+/g, ' ').trim())")
-    assert gorunen == ["2 Kesinleştirilebilir", "1 Süre işliyor", "1 Tebliğ / mazbata bekleniyor", "1 UYAP'ta kesinleşti"], gorunen
+    assert gorunen == ["2 Kesinleştirilebilir", "1 Kesinleşme bekleniyor", "1 Tebliğ / mazbata bekleniyor", "1 UYAP'ta kesinleşti"], gorunen
     metin = s.inner_text("#cu-icra")
     assert "5 borçlu listeleniyor" in metin and "812" in metin and "Tarafımız bilinmeyen 37 borçlu" in metin, metin[:600]
     # Açıklama "(?) Bu ekran hakkında" düğmesinin arkasında; uyarı her zaman görünür.

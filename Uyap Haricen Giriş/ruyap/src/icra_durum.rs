@@ -589,6 +589,9 @@ pub fn durumlari_guncelle<C: GenericClient>(c: &mut C, dosya: Option<i64>, bugun
                               OR d.durum LIKE '%Durdurulmuş%'
                               OR dt.kesinlesme_durumu = 'itiraz' OR dt.kesinlesme_durumu LIKE 'durd\\_%'
                               OR dt.kesinlesme_elle_tarihi IS NOT NULL OR dt.uyap_kesinlesti
+                              -- Günü olmayan kesinleşme kaydı (eski aktarım): barkodu olmasa da yeniden hesaplanır
+                              -- (12.12.2026; hesap kesinleşmeyi her zaman günüyle yazar).
+                              OR (dt.kesinlesme_durumu IN ('kesinlesti', 'kesinlesme_bekliyor') AND dt.kesinlesme_tarihi IS NULL)
                               OR (d.yargi_turu = 2 AND dt.takip_asamasi = ''))))
               ORDER BY dt.id",
             &[&dosya],
@@ -1063,6 +1066,17 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     crate::icra_kesinlestirme::kesinlesme_isaretle(c, cem, false, bugun).unwrap();
     assert_eq!(kes(c, cem).0, "kesinlesme_bekliyor");
     c.batch_execute("DELETE FROM vekil").unwrap();
+
+    // ── 12.12.2026: günü olmayan eski "kesinleşti" kaydı (aktarım), dosyada tebligat barkodu yok ──
+    // Bütün dosyalar kipinde de yeniden hesaplanır: ödeme emri yoksa kesinleşme boşalır (Kesinleştirme sekmesinde
+    // "Kesinleştirilebilir" görünmez).
+    let (de, _) = dosya_kunyesi_kaydet(c, &kunye("2026/99", 1001, "İzmir 1. İcra Dairesi"), Some(YargiTuru::Icra.kod())).unwrap();
+    kayit::dosya_taraf_kaydet(c, de, &[json!({"adi": "ESKİ KAYIT", "rol": "Borçlu", "kisiKurum": "Kişi"})], &sessiz).unwrap();
+    let eb: i64 = c.query_one("SELECT id FROM dosya_taraf WHERE dosya_id = $1 AND rol = 'borclu'", &[&de]).unwrap().get(0);
+    durumlari_guncelle(c, None, bugun, &sessiz).unwrap();
+    c.execute("UPDATE dosya_taraf SET kesinlesme_durumu = 'kesinlesti', kesinlesme_tarihi = NULL WHERE id = $1", &[&eb]).unwrap();
+    durumlari_guncelle(c, None, bugun, &sessiz).unwrap();
+    assert_eq!(kes(c, eb), (String::new(), None), "günü olmayan eski kesinleşme kaydı yeniden hesaplanır");
 
     c.batch_execute("DELETE FROM dosya; DELETE FROM taraf; DELETE FROM birim; DELETE FROM kesinlesme_kurali").unwrap();
 }

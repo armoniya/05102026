@@ -6,8 +6,8 @@
 //! hesapla bulunur (`icra_dosyalar::benim_rolum`).
 //!
 //! Durum (grup) önceliği: UYAP'ta kesinleşti → itiraz / durduruldu → talep gönderildi (gönderildiği gün; ertesi gün hâlâ
-//! kesinleşmemişse "kesinleşme görülmedi" uyarısı) → kesinleştirilebilir (programın hesabı: süre doldu) → süre işliyor
-//! (kesinleşme günü belli) → tebliğ / mazbata bekleniyor.
+//! kesinleşmemişse "kesinleşme görülmedi" uyarısı) → kesinleştirilebilir (programın hesabı: kesinleşme günü belli ve
+//! geldi) → kesinleşme bekleniyor (`sure_isliyor`: günü belli, gelmedi) → tebliğ / mazbata bekleniyor (gün bilinmiyor).
 //!
 //! UYAP (canlıda 21.11.2026 doğrulandı, salt okuma):
 //!   • `getTakibiKesinlesenBorcluListesi_brd.ajx {dosyaId}`: dosyada takibi kesinleşmiş borçlular (dosya başına 1 istek).
@@ -207,6 +207,23 @@ fn kesinlesme_yaz<C: GenericClient>(c: &mut C, bag: i64, kesinlesti: bool, bugun
         return Ok(0);
     }
     isleri_kapat(c, bag)
+}
+
+/// Kullanıcı borçluyu "UYAP'ta kesinleşmiş" diye işaretler (13.12.2026; ör. mazbatayı UYAP'ta elle bağlayıp
+/// kesinleştirdi). Denetim işareti de konur: sonraki UYAP okuması kesinleşen listesinde görmese de kesinleşmiş kalır.
+/// Döner: işaretlenen borçlu sayısı.
+pub fn elle_kesinlesti<C: GenericClient>(c: &mut C, borclular: &[i64], bugun: NaiveDate) -> Result<usize, String> {
+    let mut n = 0;
+    for &bag in borclular {
+        let var = c
+            .execute("UPDATE dosya_taraf SET uyap_kesinlesme_denetim = true WHERE id = $1 AND rol = 'borclu'", &[&bag])
+            .map_err(hata)?;
+        if var == 1 {
+            kesinlesme_isaretle(c, bag, true, bugun)?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// Borçlunun açık kesinleştirme işlerini (İş Listesi) tamamlar: UYAP'ta takip kesinleşmiş görüldü.
@@ -779,13 +796,16 @@ pub(crate) fn bitis_mesaji(g: &TaramaInner) -> String {
 // ── Liste ───────────────────────────────────────────────────────────────────────────────────────
 
 /// Durum grupları (sırası üstteki düğmelerin sırası).
-pub const GRUPLAR: [(&str, &str); 7] = [
+pub const GRUPLAR: [(&str, &str); 8] = [
     ("kesinlestirilebilir", "Kesinleştirilebilir"),
     ("talep_sonucsuz", "Talep gönderildi, kesinleşme görülmedi"),
     ("talep_gonderildi", "Talep gönderildi"),
-    ("sure_isliyor", "Süre işliyor"),
+    ("sure_isliyor", "Kesinleşme bekleniyor"),
     ("bekleniyor", "Tebliğ / mazbata bekleniyor"),
     ("uyap_kesinlesti", "UYAP'ta kesinleşti"),
+    // 13.12.2026 (kullanıcı: "uyapta kesinleşmiş … halde hala orada bekleyen dosyalar"): UYAP okuması kesinleşti demese
+    // de borçluya kesinleşme isteyen bir sorgu yapılmış ya da (tek borçlulu dosyada) haciz kabul / yazı / cevap görülmüş.
+    ("fiilen_kesinlesti", "Kesinleşmiş (sorgu / haciz yapılmış)"),
     ("durdu", "İtiraz / durduruldu"),
 ];
 
@@ -890,6 +910,9 @@ pub struct Satir {
     pub yt: Option<Talep>,
     /// "Yeniden Tebliğ" sütununun kodu (bkz. [`yeniden_kodu`]).
     pub yeniden: &'static str,
+    /// Kesinleşmenin dolaylı kanıtı: "sorgu" (borçluya kesinleşme isteyen UYAP sorgusu yapılmış), "haciz" (tek borçlulu
+    /// dosyada haciz kabul / yazı / cevap) ya da "".
+    pub fiili: &'static str,
 }
 
 /// "Yeniden Tebliğ" sütunu: son talep varsa onun sonucu, yoksa Mernis kıyası, yoksa ödeme emri iade ise "sorgulanmadı".
@@ -933,16 +956,41 @@ pub fn grup_bul(s: &Satir, bugun: NaiveDate) -> &'static str {
     if k == KesinlesmeDurumu::Itiraz.kod() || k.starts_with("durd_") || matches!(k, "konkordato" | "vefat" | "vasi" | "tehiri_icra") {
         return "durdu";
     }
+    if !s.fiili.is_empty() {
+        return "fiilen_kesinlesti";
+    }
     if let Some(t) = s.talep.as_ref().filter(|t| t.sonuc == "gonderildi") {
         return if t.gun.is_some_and(|g| g < bugun) { "talep_sonucsuz" } else { "talep_gonderildi" };
     }
-    if k == KesinlesmeDurumu::Kesinlesti.kod() {
-        return "kesinlestirilebilir";
+    // Kesinleştirilebilir yalnız kesinleşme GÜNÜ belli ve gelmişse (kullanıcı bulgusu 12.12.2026: günü yazmayan ve
+    // süresi dolmamış takipler bu grupta görünüyordu). Günü ileride olan "kesinleşme bekleniyor"da, günü bilinmeyen
+    // "tebliğ / mazbata bekleniyor"da kalır; o borçlunun kesinleşmesini iş UYAP'ta denetler.
+    let gun = s.kesinlesme_tarihi;
+    if k == KesinlesmeDurumu::Kesinlesti.kod() || k == KesinlesmeDurumu::KesinlesmeBekliyor.kod() {
+        if gun.is_some_and(|t| t > bugun) {
+            return "sure_isliyor";
+        }
+        if k == KesinlesmeDurumu::Kesinlesti.kod() && gun.is_some() {
+            return "kesinlestirilebilir";
+        }
     }
-    if k == KesinlesmeDurumu::KesinlesmeBekliyor.kod() && s.kesinlesme_tarihi.is_some_and(|t| t > bugun) {
+    // 13.12.2026 (kullanıcı: "dün 15 takip açtım … kesinleşme süresi bekleyenler oluyordu eskiden"): yeni takip, ödeme
+    // emri iade dönmemişse kesinleşme günü henüz bilinmese de "kesinleşme bekleniyor"dadır (kalan gün yazmaz; tebliğ
+    // bekleniyor notu çıkar). Eski ve tebligat bilgisi olmayan dosyalar "tebliğ / mazbata bekleniyor"da kalır.
+    if yeni_takip(s, bugun) {
         return "sure_isliyor";
     }
     "bekleniyor"
+}
+
+/// Açılışı son [`YENI_TAKIP_GUN`] gün içinde, ödeme emri iade dönmemiş, kesinleşme günü bilinmeyen takip.
+pub const YENI_TAKIP_GUN: i64 = 120;
+fn yeni_takip(s: &Satir, bugun: NaiveDate) -> bool {
+    let k = s.kesinlesme.as_str();
+    s.kesinlesme_tarihi.is_none()
+        && s.teblig != "iade"
+        && (k.is_empty() || k == KesinlesmeDurumu::KesinlesmeBekliyor.kod())
+        && s.acilis.is_some_and(|a| (bugun - a).num_days() <= YENI_TAKIP_GUN)
 }
 
 impl Satir {
@@ -989,7 +1037,8 @@ impl Satir {
             "talep": self.talep.as_ref().map(|t| json!({"sonuc": t.sonuc, "etiket": talep_etiketi(&t.sonuc), "zaman": t.zaman, "mesaj": t.mesaj})),
             "mazbata": self.mazbata, "mazbata_etiket": mazbata_etiketi(self.mazbata), "barkod": self.barkod,
             "grup": self.grup, "grup_etiket": grup_etiketi(self.grup), "kalan_gun": self.kalan_gun,
-            "yeniden": self.yeniden, "yeniden_etiket": yeniden_etiketi(self.yeniden),
+            "teblig_bekleniyor": self.grup == "sure_isliyor" && self.kesinlesme_tarihi.is_none(),
+            "yeniden": self.yeniden, "yeniden_etiket": yeniden_etiketi(self.yeniden), "fiili": self.fiili,
             "mernis": (!self.mernis_kategori.is_empty()).then(|| json!({
                 "kategori": self.mernis_kategori, "etiket": crate::icra_mernis::kategori_etiketi(&self.mernis_kategori),
                 "adres": self.mernis_adresi, "teblig_adresi": self.teblig_adresi, "aciklama": self.mernis_aciklama, "zaman": self.mernis_zamani})),
@@ -1061,7 +1110,11 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
                 k.sonuc, to_char(k.zaman, 'YYYY-MM-DD\"T\"HH24:MI'), k.zaman::date, k.mesaj,
                 oe.elektronik_tebligat, oe.tebligat_mazbatasi_var, oe.barkod,
                 m.kategori, m.adres, m.teblig_adresi, m.aciklama, to_char(m.zaman, 'YYYY-MM-DD\"T\"HH24:MI'),
-                y.sonuc, to_char(y.zaman, 'YYYY-MM-DD\"T\"HH24:MI'), y.zaman::date, y.mesaj
+                y.sonuc, to_char(y.zaman, 'YYYY-MM-DD\"T\"HH24:MI'), y.zaman::date, y.mesaj,
+                EXISTS (SELECT 1 FROM borclu_sorgu bs WHERE bs.borclu_id = x.id AND bs.durum IN ('var', 'yok') AND bs.sorgu_turu <> ALL($1)),
+                (SELECT count(*) FROM dosya_taraf z WHERE z.dosya_id = d.id AND z.rol = 'borclu' AND z.uyapta_gorulmedi IS NULL) = 1
+                AND EXISTS (SELECT 1 FROM haciz_zincir hz WHERE hz.dosya_id = d.id AND hz.kalem NOT IN ('genel', 'diger')
+                             AND (hz.karar IN ('kabul', 'kismen', 'resen') OR (hz.yazi_evrak_no IS NOT NULL AND NOT hz.yazi_aday) OR hz.cevap_sayisi > 0))
            FROM dosya_taraf x JOIN dosya d ON d.id = x.dosya_id JOIN birim b ON b.id = d.birim_id JOIN taraf t ON t.id = x.taraf_id
            LEFT JOIN icra_takip_detay i ON i.dosya_id = d.id
            LEFT JOIN LATERAL (SELECT kt.sonuc, kt.zaman, kt.mesaj FROM kesinlestirme_talebi kt
@@ -1075,7 +1128,8 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
           WHERE {uygun} AND x.rol = 'borclu' AND x.uyapta_gorulmedi IS NULL"
     );
     let mut out = Kapsam { satirlar: Vec::new(), rol_bilinmiyor: 0, avukat_bilinmiyor: avukatlar.is_empty() };
-    for s in c.query(&sql, &[]).map_err(hata)? {
+    let gerekmez: Vec<String> = crate::borclu_sorgu::KESINLESME_GEREKMEZ.iter().map(|x| x.to_string()).collect();
+    for s in c.query(&sql, &[&gerekmez]).map_err(hata)? {
         let dosya: i64 = s.get(1);
         match rol.get(&dosya).copied().unwrap_or("") {
             "alacakli" => {}
@@ -1137,6 +1191,7 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
                 mesaj: s.get::<_, Option<String>>(36).unwrap_or_default(),
             }),
             yeniden: "",
+            fiili: if s.get::<_, bool>(37) { "sorgu" } else if s.get::<_, bool>(38) { "haciz" } else { "" },
         };
         satir.grup = grup_bul(&satir, bugun);
         satir.yeniden = yeniden_kodu(&satir);
@@ -1344,17 +1399,17 @@ pub fn kesinlestirme_listesi<C: GenericClient>(c: &mut C, f: &Filtre, bugun: Nai
 fn ise_uygun(s: &Satir, is_: &str) -> bool {
     match is_ {
         "talep" => matches!(s.grup, "kesinlestirilebilir" | "talep_sonucsuz"),
-        "kesinlesme" => !matches!(s.grup, "uyap_kesinlesti" | "durdu"),
+        "kesinlesme" => !matches!(s.grup, "uyap_kesinlesti" | "fiilen_kesinlesti" | "durdu"),
         // Ödeme emri iade dönmüş, takip durmamış, yeniden tebliğ talebi gönderilmemiş borçlular.
         "mernis" => {
             s.teblig == "iade"
-                && !matches!(s.grup, "uyap_kesinlesti" | "durdu")
+                && !matches!(s.grup, "uyap_kesinlesti" | "fiilen_kesinlesti" | "durdu")
                 && !matches!(s.yeniden, "gonderildi" | "zaten")
                 && !matches!(s.mernis_kategori.as_str(), "uygun" | "farkli")
         }
         "teblig" => {
             s.teblig == "iade"
-                && !matches!(s.grup, "uyap_kesinlesti" | "durdu")
+                && !matches!(s.grup, "uyap_kesinlesti" | "fiilen_kesinlesti" | "durdu")
                 && crate::icra_mernis::talep_turu(&s.mernis_kategori).is_some()
                 && !matches!(s.yeniden, "gonderildi" | "zaten")
         }
@@ -1438,7 +1493,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     const BIRIM: &str = "Kesin 1. İcra Dairesi";
     let birim = BIRIM;
     let kunye = json!({"dosyaId": "eski-k", "dosyaNo": "2026/7001", "dosyaDurumKod": 0, "dosyaDurum": "Açık", "dosyaTurKod": 35,
-                       "dosyaTur": "İcra Dosyası", "birimAdi": birim, "birimId": 7007, "dosyaAcilisTarihi": "01.09.2026"});
+                       "dosyaTur": "İcra Dosyası", "birimAdi": birim, "birimId": 7007, "dosyaAcilisTarihi": "01.09.2020"});
     let (d, _) = dosya_kunyesi_kaydet(c, &kunye, Some(YargiTuru::Icra.kod())).unwrap();
     crate::icra_dosyalar::avukat_ekle(c, "UTKU AVUKAT").unwrap();
     crate::icra_kayit::dosya_taraf_kaydet(c, d, &[
@@ -1711,7 +1766,7 @@ mod tests {
             asama_tarihi: None, teblig: String::new(), teblig_tarihi: None, kesinlesme: kes.into(), kesinlesme_tarihi: tarih,
             elle_tarih: None, uyap: None, uyap_zamani: None, uyap_gunu: None, talep: None, mazbata: "", barkod: String::new(),
             grup: "", kalan_gun: None, mernis_kategori: String::new(), mernis_adresi: String::new(), teblig_adresi: String::new(),
-            mernis_aciklama: String::new(), mernis_zamani: None, yt: None, yeniden: "",
+            mernis_aciklama: String::new(), mernis_zamani: None, yt: None, yeniden: "", fiili: "",
         }
     }
 
@@ -1721,6 +1776,26 @@ mod tests {
         let dun = bugun.pred_opt().unwrap();
         let yarin = bugun.succ_opt().unwrap();
         assert_eq!(grup_bul(&satir("kesinlesti", Some(dun)), bugun), "kesinlestirilebilir");
+        assert_eq!(grup_bul(&satir("kesinlesti", Some(bugun)), bugun), "kesinlestirilebilir", "kesinleşme günü bugün");
+        // Günü bilinmeyen ya da gelmemiş "kesinleşti" kaydı kesinleştirilebilir sayılmaz (12.12.2026).
+        assert_eq!(grup_bul(&satir("kesinlesti", None), bugun), "bekleniyor", "eski kayıt: kesinleşti ama gün yok");
+        assert_eq!(grup_bul(&satir("kesinlesti", Some(yarin)), bugun), "sure_isliyor", "günü gelmemiş");
+        // Yeni takip (13.12.2026): günü bilinmese de kesinleşme bekleniyor; iade dönmüşse ya da eskiyse değil.
+        let mut y = satir("", None);
+        y.acilis = Some(dun);
+        assert_eq!(grup_bul(&y, bugun), "sure_isliyor", "dün açılan takip");
+        y.teblig = "iade".into();
+        assert_eq!(grup_bul(&y, bugun), "bekleniyor", "ödeme emri iade");
+        y.teblig = String::new();
+        y.acilis = Some(bugun - chrono::Duration::days(YENI_TAKIP_GUN + 1));
+        assert_eq!(grup_bul(&y, bugun), "bekleniyor", "eski dosya, tebligat bilgisi yok");
+        // Sorgu / haciz yapılmış borçlu, UYAP okuması kesinleşmedi dese de kesinleştirilebilir listesinde beklemez (13.12.2026).
+        let mut f = satir("kesinlesti", Some(dun));
+        f.uyap = Some(false);
+        f.fiili = "haciz";
+        f.grup = grup_bul(&f, bugun);
+        assert_eq!(f.grup, "fiilen_kesinlesti");
+        assert!(!ise_uygun(&f, "talep") && !ise_uygun(&f, "kesinlesme"));
         assert_eq!(grup_bul(&satir("kesinlesme_bekliyor", Some(yarin)), bugun), "sure_isliyor");
         assert_eq!(grup_bul(&satir("kesinlesme_bekliyor", None), bugun), "bekleniyor", "mazbata dönmedi / tebliğ günü yok");
         assert_eq!(grup_bul(&satir("", None), bugun), "bekleniyor");

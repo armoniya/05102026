@@ -41,7 +41,7 @@ fn ayristir(q: &str) -> (Option<(i32, i32)>, Vec<String>) {
     (no, kelimeler)
 }
 
-fn rol_etiketi(kod: &str) -> String {
+pub fn rol_etiketi(kod: &str) -> String {
     if let Some(r) = crate::icra_veri::Rol::coz(kod) {
         return r.etiket().to_string();
     }

@@ -623,6 +623,13 @@ enum DrawKind {
         w: f64,
         h: f64,
     },
+    Fill {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        color: (f64, f64, f64),
+    },
     Line {
         x1: f64,
         y1: f64,
@@ -660,6 +667,10 @@ impl SayfaTuval {
         self.cmds.push(DrawKind::Rect { x, y, w, h });
     }
 
+    fn fill_rect(&mut self, x: f64, y: f64, w: f64, h: f64, color: Rgb) {
+        self.cmds.push(DrawKind::Fill { x, y, w, h, color });
+    }
+
     fn draw_line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, color: (f64, f64, f64), width: f64) {
         self.cmds.push(DrawKind::Line {
             x1,
@@ -694,7 +705,79 @@ enum Blok {
         hucreler: Vec<(f64, f64, Blok)>,
         min_yuk: f64,
         kenarlik: Option<&'static str>,
+        /// Çoklu UYAP belgelerinin isteğe bağlı görünümü (`cu…` öznitelikleri); UYAP evrakında hep `None`.
+        sus: Option<Arc<SatirSus>>,
     },
+}
+
+type Rgb = (f64, f64, f64);
+
+/// Tablo satırının isteğe bağlı görünümü (12.12.2026; `dosya_pdf.rs` belgeleri: dosya penceresi PDF'i, günlük rapor).
+/// Yalnız `cu` ile başlayan özniteliklerden dolar; gerçek UDF'lerde bu öznitelikler yoktur, çizim değişmez.
+#[derive(Clone, Default)]
+struct SatirSus {
+    /// Hücre iç boşluğu (yatay, dikey); yoksa `_HUCRE_PAD_X/Y`.
+    pad: Option<(f64, f64)>,
+    /// Satır zemini (`<row cuZemin>`).
+    zemin: Option<Rgb>,
+    /// Hücre zeminleri (`<cell cuZemin>`), sütun sırasıyla.
+    hucre_zemin: Vec<Option<Rgb>>,
+    /// Satırın altına çizgi (renk, kalınlık): `<row cuAlt>` ya da tablonun `cuCizgi`'si.
+    alt: Option<(Rgb, f64)>,
+    /// Bu satır yinelenen başlık satırı (sayfa sonunda tek başına kalmaz).
+    baslik_mi: bool,
+    /// Tablo başlığı: satır yeni sayfanın başına düşerse üstüne yinelenir (`<table cuBaslikTekrar="true">`).
+    baslik: Option<Arc<Blok>>,
+}
+
+/// `RRGGBB` → (0..1, 0..1, 0..1).
+fn _cu_renk(s: &str) -> Option<Rgb> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|x| x as f64 / 255.0);
+    Some((p(0)?, p(2)?, p(4)?))
+}
+
+/// `RRGGBB:kalınlık` → çizgi.
+fn _cu_cizgi(s: &str) -> Option<(Rgb, f64)> {
+    let (r, k) = s.split_once(':').unwrap_or((s, "0.5"));
+    Some((_cu_renk(r)?, k.trim().parse::<f64>().ok()?.clamp(0.1, 4.0)))
+}
+
+impl Blok {
+    /// Tablo satırının iç boşluğu.
+    fn pad(sus: &Option<Arc<SatirSus>>) -> (f64, f64) {
+        sus.as_ref().and_then(|s| s.pad).unwrap_or((_HUCRE_PAD_X, _HUCRE_PAD_Y))
+    }
+
+    fn baslik_satiri_mi(&self) -> bool {
+        matches!(self, Blok::TabloSatiri { sus: Some(s), .. } if s.baslik_mi)
+    }
+
+    /// Yeni sayfa bir tablonun ortasından başlıyorsa tablo başlığını üste koyar.
+    fn basligi_yinele(self) -> Blok {
+        match self {
+            Blok::Dikey { mut cocuklar } => {
+                if cocuklar.is_empty() {
+                    return Blok::Dikey { cocuklar };
+                }
+                let ilk = cocuklar.remove(0);
+                let baslik = match &ilk {
+                    Blok::TabloSatiri { sus: Some(s), .. } if !s.baslik_mi => s.baslik.clone(),
+                    _ => None,
+                };
+                let ilk = if matches!(ilk, Blok::Dikey { .. }) { ilk.basligi_yinele() } else { ilk };
+                cocuklar.insert(0, ilk);
+                if let Some(b) = baslik {
+                    cocuklar.insert(0, (*b).clone());
+                }
+                Blok::Dikey { cocuklar }
+            }
+            b => b,
+        }
+    }
 }
 
 impl Blok {
@@ -704,13 +787,13 @@ impl Blok {
             Blok::Satir { yuk, .. } => *yuk,
             Blok::Dikey { cocuklar } => cocuklar.iter().map(|c| c.yuk()).sum(),
             Blok::TabloSatiri {
-                hucreler, min_yuk, ..
+                hucreler, min_yuk, sus, ..
             } => {
                 let ic = hucreler
                     .iter()
                     .map(|(_, _, d)| d.yuk())
                     .fold(0.0f64, f64::max);
-                min_yuk.max(ic + 2.0 * _HUCRE_PAD_Y)
+                min_yuk.max(ic + 2.0 * Blok::pad(sus).1)
             }
         }
     }
@@ -750,6 +833,12 @@ impl Blok {
                         kuyruk.push(tb);
                     }
                     kuyruk.extend_from_slice(&cocuklar[i + 1..]);
+                    // Tablo başlığı sayfanın son satırı olmasın: alttaki satırla birlikte yeni sayfaya geçer.
+                    if bas.len() > 1 && bas.last().is_some_and(Blok::baslik_satiri_mi) && !kuyruk.is_empty() {
+                        if let Some(b) = bas.pop() {
+                            kuyruk.insert(0, b);
+                        }
+                    }
                     if bas.is_empty() {
                         return (None, Some(self.clone()));
                     }
@@ -766,12 +855,13 @@ impl Blok {
                 x,
                 hucreler,
                 kenarlik,
+                sus,
                 ..
             } => {
                 if self.yuk() <= kalan + 0.01 {
                     return (Some(self.clone()), None);
                 }
-                let ic = kalan - 2.0 * _HUCRE_PAD_Y;
+                let ic = kalan - 2.0 * Blok::pad(sus).1;
                 let mut baslar = Vec::with_capacity(hucreler.len());
                 let mut kuyruklar = Vec::with_capacity(hucreler.len());
                 let mut ilerledi = false;
@@ -808,12 +898,14 @@ impl Blok {
                         hucreler: baslar,
                         min_yuk: 0.0,
                         kenarlik: *kenarlik,
+                        sus: sus.clone(),
                     }),
                     Some(Blok::TabloSatiri {
                         x: *x,
                         hucreler: kuyruklar,
                         min_yuk: 0.0,
                         kenarlik: *kenarlik,
+                        sus: sus.clone(),
                     }),
                 )
             }
@@ -890,14 +982,30 @@ impl Blok {
                 x,
                 hucreler,
                 kenarlik,
+                sus,
                 ..
             } => {
                 let h = self.yuk();
+                let (px, py) = Blok::pad(sus);
+                let sag = hucreler.iter().map(|(dx, w, _)| dx + w).fold(0.0f64, f64::max);
+                if let Some(s) = sus {
+                    if let Some(r) = s.zemin {
+                        c.fill_rect(x0 + x, y0, sag, h, r);
+                    }
+                    for ((dx, w, _), z) in hucreler.iter().zip(s.hucre_zemin.iter()) {
+                        if let Some(r) = z {
+                            c.fill_rect(x0 + x + dx, y0, *w, h, *r);
+                        }
+                    }
+                }
                 for (dx, w, d) in hucreler {
                     if *kenarlik == Some("hucre") {
                         c.draw_rect(x0 + x + dx, y0, *w, h);
                     }
-                    d.ciz(c, x0 + x + dx + _HUCRE_PAD_X, y0 + _HUCRE_PAD_Y);
+                    d.ciz(c, x0 + x + dx + px, y0 + py);
+                }
+                if let Some((r, k)) = sus.as_ref().and_then(|s| s.alt) {
+                    c.draw_line(x0 + x, y0 + h, x0 + x + sag, y0 + h, r, k);
                 }
                 if *kenarlik == Some("tablo") && !hucreler.is_empty() {
                     let sag = hucreler
@@ -1340,6 +1448,15 @@ fn _tablo(tbl: Node, genislik: f64, ctx: &mut Baglam) -> Vec<Blok> {
         "borderTable" => Some("tablo"),
         _ => None,
     };
+    // Çoklu UYAP görünümü (cu… öznitelikleri; bkz. SatirSus). Hiçbiri yoksa satırlar eskisi gibi çizilir.
+    let cu_pad = tbl.attribute("cuPad").and_then(|p| {
+        let (a, b) = p.split_once(',')?;
+        Some((a.trim().parse::<f64>().ok()?.clamp(0.0, 20.0), b.trim().parse::<f64>().ok()?.clamp(0.0, 20.0)))
+    });
+    let cu_cizgi = tbl.attribute("cuCizgi").and_then(_cu_cizgi);
+    let cu_tekrar = tbl.attribute("cuBaslikTekrar") == Some("true");
+    let mut baslik: Option<Arc<Blok>> = None;
+    let (pad_x, _) = cu_pad.unwrap_or((_HUCRE_PAD_X, _HUCRE_PAD_Y));
     let mut bloklar = vec![Blok::Bosluk {
         yuk: _f(tbl.attribute("SpaceAbove"), 0.0).max(0.0),
     }];
@@ -1362,19 +1479,32 @@ fn _tablo(tbl: Node, genislik: f64, ctx: &mut Baglam) -> Vec<Blok> {
         let top: f64 = oran.iter().sum();
         let mut dx = 0.0;
         let mut liste = Vec::with_capacity(hucreler.len());
+        let mut hucre_zemin = Vec::with_capacity(hucreler.len());
         for (cell, o) in hucreler.into_iter().zip(oran.into_iter()) {
             let w = tg * o / top;
             let cocuk_elemanlar: Vec<Node> = cell.children().filter(|n| n.is_element()).collect();
-            let ic = _kap(&cocuk_elemanlar, (w - 2.0 * _HUCRE_PAD_X).max(5.0), ctx);
+            let ic = _kap(&cocuk_elemanlar, (w - 2.0 * pad_x).max(5.0), ctx);
             liste.push((dx, w, Blok::Dikey { cocuklar: ic }));
+            hucre_zemin.push(cell.attribute("cuZemin").and_then(_cu_renk));
             dx += w;
         }
-        bloklar.push(Blok::TabloSatiri {
+        let zemin = row.attribute("cuZemin").and_then(_cu_renk);
+        let alt = row.attribute("cuAlt").and_then(_cu_cizgi).or(cu_cizgi);
+        let baslik_mi = cu_tekrar && baslik.is_none() && row.attribute("cuBaslik") == Some("true");
+        let sus = (cu_pad.is_some() || zemin.is_some() || alt.is_some() || hucre_zemin.iter().any(Option::is_some) || cu_tekrar).then(|| {
+            Arc::new(SatirSus { pad: cu_pad, zemin, hucre_zemin, alt, baslik_mi, baslik: if baslik_mi { None } else { baslik.clone() } })
+        });
+        let satir = Blok::TabloSatiri {
             x: sol,
             hucreler: liste,
             min_yuk: _f(row.attribute("height"), 0.0),
             kenarlik: kenar,
-        });
+            sus,
+        };
+        if baslik_mi {
+            baslik = Some(Arc::new(satir.clone()));
+        }
+        bloklar.push(satir);
     }
     bloklar.push(Blok::Bosluk {
         yuk: _f(tbl.attribute("SpaceBelow"), 0.0).max(0.0),
@@ -1761,6 +1891,13 @@ fn build_pdf_bytes(sayfalar: &[SayfaTuval]) -> Vec<u8> {
                         x, py, w, h
                     ));
                 }
+                DrawKind::Fill { x, y, w, h, color } => {
+                    let py = s.h - (y + h);
+                    stream.push_str(&format!(
+                        "q {:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re f Q\n",
+                        color.0, color.1, color.2, x, py, w, h
+                    ));
+                }
                 DrawKind::Line {
                     x1,
                     y1,
@@ -2032,6 +2169,7 @@ pub fn udf_pdf_uret(ham_bayt: &[u8]) -> Result<Vec<u8>, String> {
                 bas = b;
                 kalan = t;
             }
+            kalan = kalan.map(Blok::basligi_yinele);
         }
         let mut tuval = SayfaTuval {
             w: sw,
@@ -2101,6 +2239,45 @@ pub fn udf_pdf_uret(ham_bayt: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Çoklu UYAP görünümü (12.12.2026): `cu…` öznitelikleri yoksa satır eskisi gibi; varsa zemin, çizgi ve boşluk.
+    fn satir(yuk: f64, sus: Option<SatirSus>) -> Blok {
+        let ic = Blok::Dikey { cocuklar: vec![Blok::Satir { ogeler: vec![], ust: 0.0, yuk }] };
+        Blok::TabloSatiri { x: 0.0, hucreler: vec![(0.0, 100.0, ic)], min_yuk: 0.0, kenarlik: None, sus: sus.map(Arc::new) }
+    }
+
+    #[test]
+    fn cu_renk_ve_cizgi() {
+        assert_eq!(_cu_renk("FFFFFF"), Some((1.0, 1.0, 1.0)));
+        assert_eq!(_cu_renk("#000000"), Some((0.0, 0.0, 0.0)));
+        assert_eq!(_cu_renk("12345"), None);
+        assert_eq!(_cu_renk("GGGGGG"), None);
+        assert_eq!(_cu_cizgi("7D9A7D:9"), Some((_cu_renk("7D9A7D").unwrap(), 4.0)), "kalınlık sınırlanır");
+        assert_eq!(_cu_cizgi("7D9A7D").map(|c| c.1), Some(0.5));
+    }
+
+    #[test]
+    fn baslik_yinelenir_ve_tek_kalmaz() {
+        let baslik = satir(10.0, Some(SatirSus { baslik_mi: true, ..Default::default() }));
+        let veri = || satir(30.0, Some(SatirSus { baslik: Some(Arc::new(baslik.clone())), ..Default::default() }));
+        // Yeni sayfa tablonun ortasından başlıyor: başlık üste gelir.
+        let Blok::Dikey { cocuklar } = (Blok::Dikey { cocuklar: vec![veri(), veri()] }).basligi_yinele() else { panic!() };
+        assert_eq!(cocuklar.len(), 3);
+        assert!(cocuklar[0].baslik_satiri_mi() && !cocuklar[1].baslik_satiri_mi());
+        // Sayfa başlıkla başlıyorsa ikinci kez eklenmez.
+        let Blok::Dikey { cocuklar } = (Blok::Dikey { cocuklar: vec![baslik.clone(), veri()] }).basligi_yinele() else { panic!() };
+        assert_eq!(cocuklar.len(), 2);
+        // Başlık sayfanın son satırı olmaz: alttaki satırla birlikte sonraki sayfaya geçer.
+        let govde = Blok::Dikey { cocuklar: vec![satir(50.0, None), baslik.clone(), veri()] };
+        let (bas, kuyruk) = govde.bol(70.0, false);
+        let Some(Blok::Dikey { cocuklar: b }) = bas else { panic!() };
+        let Some(Blok::Dikey { cocuklar: k }) = kuyruk else { panic!() };
+        assert_eq!((b.len(), k.len()), (1, 2));
+        assert!(k[0].baslik_satiri_mi());
+        // Görünümsüz (UYAP evrakı) satırda boşluk eskisi gibi.
+        assert_eq!(satir(0.0, None).yuk(), 2.0 * _HUCRE_PAD_Y);
+        assert_eq!(satir(0.0, Some(SatirSus { pad: Some((4.0, 3.0)), ..Default::default() })).yuk(), 6.0);
+    }
 
     /// 1×1 RGBA PNG.
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";

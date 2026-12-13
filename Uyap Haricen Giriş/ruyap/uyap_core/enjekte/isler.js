@@ -164,6 +164,18 @@
             '#cu-isler .form{display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px 10px;align-items:center}',
             '#cu-isler .form label.b{color:var(--i-soluk);font-size:12.5px}',
             '#cu-isler .form .tam{grid-column:1/-1}',
+            // Soru sorarak onaya sunma (is_soru.rs, 12.12.2026).
+            '#cu-isler .i-soru{padding:8px 0;border-top:1px solid var(--i-kenar)}',
+            '#cu-isler .i-soru:first-of-type{border-top:0}',
+            '#cu-isler .i-soru-s{font-weight:600;white-space:pre-wrap;word-break:break-word;margin-bottom:5px}',
+            '#cu-isler .i-soru-y{white-space:pre-wrap;word-break:break-word;background:var(--i-vurgu-zemin);border-radius:8px;padding:6px 9px}',
+            '#cu-isler .i-soru textarea{min-height:48px}',
+            '#cu-isler .i-sorular-form{display:flex;flex-direction:column;gap:6px}',
+            '#cu-isler .i-sorular-form .sat{display:flex;gap:6px;align-items:flex-start}',
+            '#cu-isler .i-sorular-form .sat textarea{flex:1;min-height:40px}',
+            '#cu-isler .i-yon{display:inline-flex;gap:2px;border:1px solid var(--i-kenar);border-radius:9px;padding:2px}',
+            '#cu-isler .i-yon button{background:none;border:0;border-radius:7px;padding:5px 11px;cursor:pointer;color:var(--i-soluk)}',
+            '#cu-isler .i-yon button.on{background:var(--i-vurgu-zemin);color:var(--i-vurgu-koyu);font-weight:600}',
             '#cu-isler .olay{border-left:2px solid var(--i-kenar);padding:0 0 10px 12px;margin-left:4px;position:relative;font-size:13px}',
             '#cu-isler .olay:before{content:"";position:absolute;left:-5px;top:5px;width:8px;height:8px;border-radius:50%;background:var(--i-vurgu)}',
             '#cu-isler .not{background:var(--i-serit);border-radius:10px;padding:8px 11px;margin-bottom:6px;white-space:pre-wrap;word-break:break-word}',
@@ -408,6 +420,7 @@
         bos(kok);
         kok.appendChild(e('div', { sinif: 'i-bas' }, [
             e('h1', { metin: 'İş Listesi' }), e('div', { sinif: 'i-durum', id: 'cu-isler-durum' }), e('div', { sinif: 'i-bosluk' }),
+            e('button', { sinif: 'i-d', metin: 'Onaya sun…', title: 'Yöneticiye soru sorarak onaya sun; yanıtlar "Sorular ve yanıtlar" sekmesinde görünür', onclick: function() { onayaSun({}); } }),
             e('button', { sinif: 'i-d ana', metin: '+ Yeni iş', onclick: function() { yeniIs({}); } }),
             e('button', { sinif: 'i-d', metin: '–', title: 'Görev çubuğuna küçült (kaldığınız yer korunur)', 'aria-label': 'Küçült',
                           stil: 'min-width:38px;font-weight:700', onclick: kucult }),
@@ -420,8 +433,8 @@
     }
     function sekmeCiz() {
         const o = d.ozet || {};
-        const sekmeler = [['bugun', 'Bugün', o.bugun, o.geciken ? 'kirmizi' : ''], ['takvim', 'Takvim'], ['tum', 'Tüm işler'],
-            ['onay', 'Onay bekleyenler', (o.onay || 0) + (o.erteleme || 0)], ['rutin', 'Rutinler'], ['sablon', 'Şablonlar']];
+        const sekmeler = [['bugun', 'Bugün', o.bugun, o.geciken ? 'kirmizi' : ''], ['oneri', 'Önerilen işler', o.oneri || 0], ['takvim', 'Takvim'], ['tum', 'Tüm işler'],
+            ['onay', 'Onay bekleyenler', (o.onay || 0) + (o.erteleme || 0)], ['soru', 'Sorular ve yanıtlar', o.yanit || 0], ['rutin', 'Rutinler'], ['sablon', 'Şablonlar']];
         return e('div', { sinif: 'i-sekmeler', role: 'tablist' }, sekmeler.map(function(s) {
             return e('button', { sinif: d.sekme === s[0] ? 'on' : '', role: 'tab',
                                  onclick: function() { d.sekme = s[0]; d.panel = null; d.secili = null; ust(); yukle(); } },
@@ -544,6 +557,15 @@
                     [['Tüm işler', function() { sekmeyeGit('tum'); }, true]]);
             }
         }
+        // Yeni yanıt (is_soru.rs): sorduğunuz sorular yanıtlandı; her (iş, yanıt) bir kez uyarılır.
+        const yanitlar = (o.yeni_yanitlar || []).filter(function(y) { return uyarilan.indexOf('s' + y.id + ':' + y.olay) < 0; });
+        if (yanitlar.length) {
+            yanitlar.forEach(function(y) { uyarilan.push('s' + y.id + ':' + y.olay); });
+            depoYaz(UYARILAN, uyarilan.slice(-300));
+            const y = yanitlar[0];
+            uyariGoster('s' + y.id, 'Sorularınız yanıtlandı', (y.cevaplayan || 'Yönetici') + ' yanıt yazdı: ' + y.baslik + (yanitlar.length > 1 ? ' (ve ' + (yanitlar.length - 1) + ' iş daha)' : ''),
+                [['Aç', function() { window.__cuIsGoster(y.id); }, true], yanitlar.length > 1 ? ['Hepsi', function() { sekmeyeGit('soru'); }] : null]);
+        }
         // Onay: sayı arttıysa (ilk yoklamada yalnız taban alınır).
         const onay = (o.onay || 0) + (o.erteleme || 0);
         const taban = depoAl(ONAY_TABAN, null);
@@ -572,6 +594,8 @@
         try {
             if (d.sekme === 'bugun') listeCiz(await istek('liste?gorunum=bugun'), 'bugun');
             else if (d.sekme === 'onay') listeCiz(await istek('liste?gorunum=onay'), 'onay');
+            else if (d.sekme === 'soru') soruListesiCiz(await istek('sorular?yon=' + (d.soruYon || 'sorduklarim')));
+            else if (d.sekme === 'oneri') oneriListesiCiz(await istek('dava_oneriler' + (d.oneriHepsi ? '?hepsi=1' : '')));
             else if (d.sekme === 'tum') {
                 const f = d.filtre;
                 const durum = f.durum === 'acik' ? 'acik,devam,onayda' : f.durum === 'kapali' ? 'tamamlandi,iptal' : '';
@@ -1123,6 +1147,214 @@
         ara.focus();
     }
 
+    // ── Soru sorarak onaya sunma (12.12.2026; is_soru.rs) ──
+    // Kullanıcı: "patronuma … bazı sorular sormak istiyorum … menüden onaya sun seçeneği olsun … Bu sorulara onay veren
+    // kişi yanıt yazabilsin … sorularım/cevaplarım kısmı olsun." Yalnız yöneticilere sorulur (kullanıcı kararı).
+    // on: { dosya_id, birim_adi, dosya_no } (dosya penceresinden açılınca).
+    function onayaSun(on) {
+        on = on || {};
+        const yoneticiler = d.kisiler.filter(function(k) { return k.rol === 'yonetici' && (!d.ben || k.id !== d.ben.id); });
+        const konu = e('input', { type: 'text', maxlength: 300, placeholder: 'Ör. Araç haczi için onay', value: on.baslik || '' });
+        const kime = e('select', {}, yoneticiler.length > 1 ? [secenek('', '— Yönetici seçin —', '')].concat(yoneticiler.map(function(k) { return secenek(k.id, k.ad, ''); }))
+            : yoneticiler.map(function(k) { return secenek(k.id, k.ad, k.id); }));
+        const aciklama = e('textarea', { maxlength: 20000, placeholder: 'Onaya sunduğunuz konu (isteğe bağlı)' }, [on.aciklama || '']);
+        const tarih = e('input', { type: 'date', value: d.bugun || '' });
+        const sorular = e('div', { sinif: 'i-sorular-form' });
+        const soruEkle = function(metin) {
+            if (sorular.children.length >= 20) { bildir('En çok 20 soru sorulabilir.'); return null; }
+            const ta = e('textarea', { maxlength: 2000, rows: 2, placeholder: (sorular.children.length + 1) + '. soru', 'aria-label': 'Soru' });
+            ta.value = metin || '';
+            const sat = e('div', { sinif: 'sat' }, [ta, e('button', { type: 'button', sinif: 'i-d kucuk', metin: '✕', title: 'Soruyu kaldır', 'aria-label': 'Soruyu kaldır',
+                onclick: function() { sat.remove(); if (!sorular.children.length) soruEkle(''); } })]);
+            sorular.appendChild(sat);
+            return ta;
+        };
+        soruEkle('');
+        // Dosya: dosya penceresinden gelince bağlı; yoksa isteğe bağlı arama (büro veritabanı, UYAP'a gitmez).
+        let dosya = on.dosya_id ? { id: on.dosya_id, birim_adi: on.birim_adi || '', dosya_no: on.dosya_no || '' } : null;
+        const dosyaYeri = e('div', {});
+        const dosyaCiz = function() {
+            bos(dosyaYeri);
+            if (dosya) {
+                dosyaYeri.appendChild(e('div', { stil: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [e('b', { metin: [dosya.birim_adi, dosya.dosya_no].filter(Boolean).join(' ') }),
+                    on.dosya_id ? null : e('button', { type: 'button', sinif: 'i-d kucuk', metin: 'Kaldır', onclick: function() { dosya = null; dosyaCiz(); } })]));
+                return;
+            }
+            const ara = e('input', { type: 'text', placeholder: 'Dosya no, birim ya da taraf (isteğe bağlı)', stil: 'width:100%' });
+            const liste = e('div', {});
+            let zaman = 0, sira = 0;
+            ara.addEventListener('input', function() {
+                clearTimeout(zaman);
+                zaman = setTimeout(async function() {
+                    const n = ++sira;
+                    let l = [];
+                    try { l = ara.value.trim().length >= 2 ? await istek('dosya_ara?ara=' + encodeURIComponent(ara.value.trim())) : []; } catch (x) { l = []; }
+                    if (n !== sira) return;
+                    bos(liste);
+                    l.slice(0, 8).forEach(function(x) {
+                        liste.appendChild(e('button', { type: 'button', sinif: 'i-d kucuk', stil: 'display:block;margin-top:4px;text-align:left;max-width:100%',
+                            metin: x.birim_adi + ' ' + x.dosya_no + (x.borclu ? ' · ' + x.borclu : ''), onclick: function() { dosya = x; dosyaCiz(); } }));
+                    });
+                }, 300);
+            });
+            dosyaYeri.appendChild(ara);
+            dosyaYeri.appendChild(liste);
+        };
+        dosyaCiz();
+        const gonder = e('button', { sinif: 'i-d ana', metin: 'Onaya sun', onclick: async function() {
+            const sl = Array.prototype.map.call(sorular.querySelectorAll('textarea'), function(t) { return t.value.trim(); }).filter(Boolean);
+            if (!konu.value.trim()) { bildir('Konuyu yazın.'); konu.focus(); return; }
+            if (!kime.value) { bildir('Onaylayacak yöneticiyi seçin.'); kime.focus(); return; }
+            gonder.disabled = true;
+            try {
+                const v = await istek('onaya_sun', { baslik: konu.value, aciklama: aciklama.value, onaylayici: Number(kime.value), sorular: sl,
+                    son_tarih: tarih.value, dosya_id: dosya ? dosya.id : null });
+                bildir('Onaya sunuldu' + (sl.length ? '; ' + sl.length + ' soru soruldu' : '') + '.', 'tamam');
+                ozetTazele();
+                d.sekme = 'soru'; d.soruYon = 'sorduklarim'; ust(); await yukle(); isAc(v.id);
+            } catch (x) { gonder.disabled = false; bildir(x.message, 'hata'); }
+        } });
+        panelAc('Onaya sun', [e('div', { sinif: 'form' }, [
+            e('label', { sinif: 'b', metin: 'Konu' }), konu,
+            e('label', { sinif: 'b', metin: 'Onaylayacak' }), yoneticiler.length ? kime : e('div', { sinif: 'alt', metin: 'Büroda başka yönetici yok.' }),
+            e('label', { sinif: 'b', metin: 'Açıklama' }), aciklama,
+            e('label', { sinif: 'b', metin: 'Sorular' }), e('div', {}, [sorular,
+                e('button', { type: 'button', sinif: 'i-d kucuk', stil: 'margin-top:6px', metin: '+ Soru ekle', onclick: function() { const t = soruEkle(''); if (t) t.focus(); } })]),
+            e('label', { sinif: 'b', metin: 'Son gün' }), tarih,
+            e('label', { sinif: 'b', metin: 'Dosya' }), dosyaYeri,
+            e('div', { sinif: 'tam alt', metin: 'Yönetici her soruya yanıt yazar, sonra onaylar ya da geri çevirir. Yanıtlar "Sorular ve yanıtlar" sekmesinde ve günlük raporda görünür.' }),
+            e('div', { sinif: 'tam eylem' }, [gonder])
+        ])]);
+        konu.focus();
+    }
+    // İş ayrıntısındaki sorular. Onaylayan (soran değil) yanıt yazar; .kaydet() değişen yanıtları gönderir.
+    function soruKutusu(g, y) {
+        const l = g.sorular || [];
+        if (!l.length) return null;
+        const benId = d.ben && d.ben.id;
+        const yanitlar = !!y.onaylayabilir && g.olusturan_id !== benId && g.durum !== 'iptal';
+        const yanitli = l.filter(function(s) { return s.cevap; }).length;
+        const kutu = e('div', { sinif: 'kutu' + (yanitlar && g.durum === 'onayda' ? ' vurgu' : '') },
+            [e('div', { sinif: 'bolum', stil: 'margin-top:0', metin: 'Sorular (' + yanitli + '/' + l.length + ' yanıtlandı)' })]);
+        const alanlar = [];
+        l.forEach(function(s, i) {
+            const sat = e('div', { sinif: 'i-soru' }, [e('div', { sinif: 'i-soru-s', metin: (i + 1) + '. ' + s.soru })]);
+            const kim = s.cevap ? e('div', { sinif: 'alt', metin: [s.cevaplayan, s.zaman].filter(Boolean).join(' · ') }) : null;
+            if (yanitlar) {
+                const ta = e('textarea', { rows: 2, maxlength: 10000, placeholder: 'Yanıtınız', 'aria-label': (i + 1) + '. soru için yanıt' });
+                ta.value = s.cevap || '';
+                alanlar.push({ id: s.id, ta: ta, eski: s.cevap || '' });
+                sat.appendChild(ta);
+                if (kim) sat.appendChild(kim);
+            } else if (s.cevap) {
+                sat.appendChild(e('div', { sinif: 'i-soru-y', metin: s.cevap }));
+                sat.appendChild(kim);
+            } else sat.appendChild(e('div', { sinif: 'alt', metin: 'Yanıt bekleniyor' }));
+            kutu.appendChild(sat);
+        });
+        kutu.yanitlar = yanitlar;
+        kutu.yanitsiz = function() { return alanlar.filter(function(a) { return !a.ta.value.trim(); }).length; };
+        kutu.kaydet = async function() {
+            const dg = alanlar.filter(function(a) { return a.ta.value.trim() !== a.eski.trim(); });
+            if (!dg.length) return 0;
+            await istek('soru_yanitla', { gorev: g.id, yanitlar: dg.map(function(a) { return { id: a.id, cevap: a.ta.value }; }) });
+            dg.forEach(function(a) { a.eski = a.ta.value; });
+            return dg.length;
+        };
+        if (yanitlar) kutu.appendChild(e('div', { sinif: 'eylem' }, [e('button', { sinif: 'i-d kucuk ana', metin: 'Yanıtları kaydet', onclick: async function(ev) {
+            const b = ev.currentTarget;
+            b.disabled = true;
+            try { const n = await kutu.kaydet(); bildir(n ? 'Yanıtlar kaydedildi.' : 'Değişen yanıt yok.', n ? 'tamam' : undefined); if (n) { isAc(g.id); return; } }
+            catch (x) { bildir(x.message, 'hata'); }
+            b.disabled = false;
+        } }), g.durum === 'onayda' ? e('span', { sinif: 'alt', metin: 'Yanıtladıktan sonra aşağıdan onaylayın ya da geri çevirin.' }) : null]));
+        return kutu;
+    }
+    // "Sorular ve yanıtlar" sekmesi: Sorduklarım / Bana sorulanlar.
+    // ── Önerilen işler (Dava Takip Süreçleri, 13.12.2026; src/dava_api.rs) ──
+    // Duruşma ya da süre girilince dosyanın sorumlusuna düşer; onaylanınca iş açılır, reddedilen bir daha gelmez
+    // (kullanıcı kararı: "kendiliğinden kullanıcıya düşsün ama onay istesin"). Tarih, saat ve sorumlu onaylarken değişir.
+    function oneriListesiCiz(liste) {
+        bos(govde);
+        const ana = e('div', { sinif: 'i-ana' });
+        govde.appendChild(ana);
+        const secili = new Set();
+        const satirlar = [];
+        const toplu = e('button', { sinif: 'i-d kucuk ana', type: 'button', metin: 'Seçilenleri onayla', disabled: true, onclick: async function() {
+            const l = satirlar.filter(function(s) { return secili.has(s.o.id); });
+            let n = 0;
+            for (const s of l) { try { await istek('dava_oneri_onayla', s.deger()); n++; } catch (x) { bildir(x.message, 'hata'); break; } }
+            if (n) bildir(n + ' öneri onaylandı; işler açıldı.', 'tamam');
+            ozetTazele(); yukle();
+        } });
+        const seciliYaz = function() { toplu.disabled = !secili.size; toplu.textContent = secili.size ? 'Seçilenleri onayla (' + secili.size + ')' : 'Seçilenleri onayla'; };
+        ana.appendChild(e('div', { sinif: 'i-arac' }, [
+            d.ben && d.ben.yonetici ? e('div', { sinif: 'i-yon', role: 'group', 'aria-label': 'Kimin' }, [[false, 'Bana düşenler'], [true, 'Herkesinki']].map(function(x) {
+                return e('button', { sinif: !!d.oneriHepsi === x[0] ? 'on' : '', type: 'button', 'aria-pressed': !!d.oneriHepsi === x[0] ? 'true' : 'false', metin: x[1],
+                    onclick: function() { d.oneriHepsi = x[0]; yukle(); } });
+            })) : null,
+            e('div', { sinif: 'i-bosluk' }), liste.length > 1 ? toplu : null]));
+        if (!liste.length) {
+            ana.appendChild(e('div', { sinif: 'i-bilgi', metin: 'Onay bekleyen öneri yok. Dava dosyasına duruşma ya da süre girildiğinde hazırlık, duruşma ve son gün işleri burada önerilir.' }));
+            return;
+        }
+        liste.forEach(function(o) {
+            const k = o.kunye || {};
+            const tarih = e('input', { type: 'date', value: o.son_tarih, 'aria-label': 'Son tarih' });
+            const saat = e('input', { type: 'time', value: o.son_saat || '', 'aria-label': 'Saat' });
+            const sorumlu = e('select', { 'aria-label': 'Sorumlu' }, (d.kisiler || []).map(function(x) { return secenek(x.id, x.ad, o.sorumlu_id || (d.ben && d.ben.id)); }));
+            const deger = function() { return { id: o.id, son_tarih: tarih.value, son_saat: saat.value, sorumlu_id: Number(sorumlu.value) || null }; };
+            const kutu = e('input', { type: 'checkbox', 'aria-label': 'Seç', onclick: function(ev) { ev.stopPropagation(); if (kutu.checked) secili.add(o.id); else secili.delete(o.id); seciliYaz(); } });
+            satirlar.push({ o: o, deger: deger });
+            const dosya = [k.mahkeme || o.birim, k.dosya_no || o.dosya_no].filter(Boolean).join(' ');
+            ana.appendChild(e('div', { sinif: 'is' }, [
+                liste.length > 1 ? kutu : null,
+                e('div', { sinif: 'ic' }, [
+                    e('div', { sinif: 'bs', metin: o.baslik }),
+                    dosya ? e('div', { sinif: 'alt' }, [dosya, k.konu ? ' · ' + k.konu : '',
+                        o.dosya && window.__cuDavaAc ? e('button', { sinif: 'is-dp', type: 'button', metin: 'Dava sayfasında aç', onclick: function(ev) { ev.stopPropagation(); window.__cuDavaAc(o.dosya); } }) : null]) : null,
+                    o.aciklama && o.aciklama !== o.baslik ? e('div', { sinif: 'alt', metin: o.aciklama }) : null,
+                    e('div', { sinif: 'eylem', stil: 'display:flex;gap:6px;flex-wrap:wrap;margin-top:6px' }, [tarih, saat, sorumlu,
+                        e('button', { sinif: 'i-d ana kucuk', type: 'button', metin: 'Onayla', onclick: async function() {
+                            try { await istek('dava_oneri_onayla', deger()); bildir('Öneri onaylandı; iş açıldı.', 'tamam'); ozetTazele(); yukle(); } catch (x) { bildir(x.message, 'hata'); }
+                        } }),
+                        e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Reddet', title: 'Bu öneri bir daha gelmez', onclick: async function() {
+                            try { await istek('dava_oneri_reddet', { id: o.id }); bildir('Öneri reddedildi.'); ozetTazele(); yukle(); } catch (x) { bildir(x.message, 'hata'); }
+                        } })])
+                ]),
+                e('div', { sinif: 'sag' }, [e('div', { metin: gunMetni(o.son_tarih) + (o.son_saat ? ' ' + o.son_saat : '') }),
+                    d.oneriHepsi ? e('div', { metin: o.sorumlu || 'Sorumlusu yok' }) : null])
+            ]));
+        });
+    }
+
+    function soruListesiCiz(liste) {
+        bos(govde);
+        const ana = e('div', { sinif: 'i-ana' });
+        govde.appendChild(ana);
+        const yon = d.soruYon || 'sorduklarim';
+        ana.appendChild(e('div', { sinif: 'i-arac' }, [e('div', { sinif: 'i-yon', role: 'group', 'aria-label': 'Yön' }, [['sorduklarim', 'Sorduklarım'], ['bana', 'Bana sorulanlar']].map(function(x) {
+            return e('button', { sinif: yon === x[0] ? 'on' : '', type: 'button', 'aria-pressed': yon === x[0] ? 'true' : 'false', metin: x[1],
+                onclick: function() { d.soruYon = x[0]; d.panel = null; d.secili = null; yukle(); } });
+        })), e('div', { sinif: 'i-bosluk' }), e('button', { sinif: 'i-d kucuk', metin: 'Onaya sun…', onclick: function() { onayaSun({}); } })]));
+        if (!liste.length) {
+            ana.appendChild(e('div', { sinif: 'i-bilgi', metin: yon === 'bana' ? 'Size sorulmuş soru yok.' : 'Henüz soru sormadınız. "Onaya sun…" ile yöneticiye soru sorabilirsiniz.' }));
+        }
+        liste.forEach(function(g) {
+            const chipler = [e('span', { sinif: 'chip', stil: '--r:' + (DURUM_RENK[g.durum] || '#8a877e'), metin: g.durum_etiket }),
+                e('span', { sinif: 'chip', stil: '--r:' + (g.yanit === g.soru ? '#3f8f5a' : '#b8901f'), metin: g.yanit + '/' + g.soru + ' yanıtlandı' })];
+            if (g.yeni) chipler.push(e('span', { sinif: 'chip', stil: '--r:#3f7fa3', metin: g.yeni + ' yeni yanıt' }));
+            const dosya = [g.birim_adi, g.dosya_no].filter(Boolean).join(' ');
+            ana.appendChild(e('div', { sinif: 'is' + (d.secili === g.id ? ' sec' : ''), onclick: function() { isAc(g.id); } }, [
+                e('div', { sinif: 'oncelik p1' }),
+                e('div', { sinif: 'ic' }, [e('div', { sinif: 'bs', metin: g.baslik }), dosya ? e('div', { sinif: 'alt', metin: dosya }) : null, e('div', {}, chipler)]),
+                e('div', { sinif: 'sag' }, [e('div', { metin: yon === 'bana' ? 'Soran: ' + g.soran : 'Onaylayacak: ' + (g.onaylayan || '—') }),
+                    e('div', { metin: g.son_yanit ? 'Son yanıt ' + g.son_yanit : g.zaman })])
+            ]));
+        });
+        panelCiz();
+    }
+
     async function isAc(id) {
         try {
             const g = await istek('gorev?id=' + id);
@@ -1182,6 +1414,9 @@
             g.sonuc ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Sonuç' }), e('b', { metin: adlar(d.sabitler && d.sabitler.sonuclar, g.sonuc) })]) : null,
             g.aciklama ? e('div', { stil: 'margin-top:8px;white-space:pre-wrap;word-break:break-word', metin: g.aciklama }) : null
         ]));
+        // Sorular (is_soru.rs): onaylayan yanıt yazar; soran yanıtları görür.
+        const sk = soruKutusu(g, y);
+        if (sk) ic.push(sk);
         // Durum eylemleri
         const acik = ['acik', 'devam', 'onayda'].indexOf(g.durum) >= 0;
         const eylem = [];
@@ -1214,9 +1449,23 @@
                     } }));
             }
             if (y.onaylayabilir) {
-                eylem.push(e('button', { sinif: 'i-d' + (hatirlatabilir ? '' : ' ana') + ' kucuk', metin: 'Onayla', onclick: function() { durumYap(g, 'tamamla', g.sonuc); } }));
-                eylem.push(e('button', { sinif: 'i-d kucuk', metin: hatirlatabilir ? 'Onaydan geri çek' : 'Geri çevir', onclick: function() {
+                // Yazılmış yanıtlar önce kaydedilir; yanıtsız soru varsa ikinci basışta onaylanır (kullanıcı kararı: zorunlu değil).
+                eylem.push(e('button', { sinif: 'i-d' + (hatirlatabilir ? '' : ' ana') + ' kucuk', metin: 'Onayla', onclick: async function(ev) {
+                    const b = ev.currentTarget;
+                    if (sk && sk.yanitlar) {
+                        try { await sk.kaydet(); } catch (x) { bildir(x.message, 'hata'); return; }
+                        const n = sk.yanitsiz();
+                        if (n && !b.dataset.onay) {
+                            b.dataset.onay = '1'; b.textContent = n + ' soru yanıtsız · yine de onayla';
+                            setTimeout(function() { delete b.dataset.onay; b.textContent = 'Onayla'; }, 6000);
+                            return;
+                        }
+                    }
+                    durumYap(g, 'tamamla', g.sonuc);
+                } }));
+                eylem.push(e('button', { sinif: 'i-d kucuk', metin: hatirlatabilir ? 'Onaydan geri çek' : 'Geri çevir', onclick: async function() {
                     if (hatirlatabilir) { durumYap(g, 'acik'); return; }
+                    if (sk && sk.yanitlar) { try { await sk.kaydet(); } catch (x) { bildir(x.message, 'hata'); return; } }
                     const n = prompt2('Geri çevirme nedeni (isteğe bağlı)'); durumYap(g, 'acik', '', n); } }));
             } else if (y.calisabilir) eylem.push(e('button', { sinif: 'i-d kucuk', metin: 'Onaydan geri çek', onclick: function() { durumYap(g, 'acik'); } }));
         }
@@ -1459,6 +1708,11 @@
         ac(true);
         hazirOlunca(function() { d.donus = on.donus_kart || null; yeniIs(on); });
     };
+    window.__cuOnayaSun = function(on) {
+        ac(true);
+        hazirOlunca(function() { onayaSun(on || {}); });
+    };
+    window.__cuIsOzetTazele = function() { if (d.ben) ozetTazele(); };   // Dava sayfası öneri değiştirince sayaç
     window.__cuIsGoster = function(id) {
         ac(true);
         hazirOlunca(function() { isAc(id); });

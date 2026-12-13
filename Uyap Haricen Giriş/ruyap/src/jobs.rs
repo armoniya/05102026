@@ -725,6 +725,14 @@ pub async fn handle_control(
         return crate::gerekceli_karar::handle_http(&m, &clean, &qp, body).await;
     }
 
+    // 4a) /__uyap_agent__/dava_liste/... (dava dosya listesini UYAP'tan alma, 13.12.2026)
+    if clean == crate::dava_liste::ON_EK || clean.starts_with(&format!("{}/", crate::dava_liste::ON_EK)) {
+        if !toplu_is_acik() && m == "POST" {
+            return json_resp(403, json!({"ok": false, "error": "Toplu işlem şu anda kapalı."}));
+        }
+        return crate::dava_liste::handle_http(&m, &clean, body).await;
+    }
+
     // 4b) /__uyap_agent__/icra_guncelle/... (icra dosyalarını UYAP'tan güncelleme)
     if clean == ICRA_GUNCELLE_PREFIX || clean.starts_with(&format!("{}/", ICRA_GUNCELLE_PREFIX)) {
         if !toplu_is_acik() && m == "POST" {
