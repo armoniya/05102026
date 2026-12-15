@@ -12,6 +12,7 @@
 // türü) dosya numarası ve / veya taraf adıyla (`/__cu__/veri/dosya_ara`, UYAP'a istek atmaz). Tek sonuç doğrudan
 // açılır; birden çok sonuç kendi penceremizde listelenir ("Dosya görüntüle": icra dosyası bizim dosya penceremizde,
 // öteki türler UYAP'ın kartında). Birim seçiliyken UYAP yanıt vermezse aynı arama veritabanında yapılır.
+// Numarasız metin (taraf adı) birim seçiliyken de veritabanında aranır (15.12.2026).
 //
 // UYAP'ın menü arama bileşeni (#searchId) KALDIRILMAZ: kartı açan kanca onun içinde (bkz.
 // uyapKartiAc); yalnız küçültülüp sağ sütuna alınır. Banner arka planı (.dash-back, sabit konumlu
@@ -291,8 +292,8 @@
         el.no = e('input', 'cu-ana-girdi cu-ana-no');
         el.no.type = 'text';
         el.no.autocomplete = 'off';
-        el.no.placeholder = 'Dosya No (2026/1234) ya da taraf adı — birim seçmezseniz büro veritabanında aranır';
-        el.no.title = 'Yargı birimi seçmeden: dosya numarası ve / veya taraf adı, programın veritabanındaki bütün dosyalarda (açık ve kapalı) aranır; UYAP\'a istek gitmez.\nBirim seçiliyse UYAP\'ta aranır. "İzmir 15. İcra Dairesi 2026/1234" de yapıştırılabilir.';
+        el.no.placeholder = 'Dosya No (2026/1234) ya da taraf adı — ad her zaman büro veritabanında aranır';
+        el.no.title = 'Taraf adı: birim seçili olsa da programın veritabanındaki bütün dosyalarda (açık ve kapalı) aranır; UYAP\'a istek gitmez.\nDosya numarası: birim seçiliyse UYAP\'ta, seçili değilse veritabanında aranır. "İzmir 15. İcra Dairesi 2026/1234" de yapıştırılabilir.';
         el.sorgula = e('button', 'cu-ana-dugme', 'Sorgula');
         el.sorgula.type = 'button';
         el.mesaj = e('div', 'cu-ana-mesaj');
@@ -492,7 +493,9 @@
         if (sorguda) return;
         const m = /(\d{4})\s*\/\s*(\d{1,8})(?!\d)/.exec(el.no.value);
         const yil = m ? Number(m[1]) : 0;
-        if (!d.birim) { vtAra(el.no.value); return; }
+        // Numarasız metin (taraf adı) birim seçiliyken de büro veritabanında, bütün dosyalarda aranır (kullanıcı
+        // isteği 15.12.2026); UYAP'ın sorgusu yalnız dosya numarasıyla çalışır.
+        if (!d.birim || (!m && /[A-Za-zÇĞİÖŞÜçğıöşü]/.test(el.no.value))) { vtAra(el.no.value); return; }
         if (!m || yil < 1900 || yil > new Date().getFullYear() + 1) { mesaj('Dosya numarasını 2026/1234 biçiminde yazın.', 'hata'); el.no.focus(); return; }
         sorguda = true;
         el.sorgula.disabled = true;
