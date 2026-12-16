@@ -337,6 +337,8 @@ impl Kurucu {
             alan,
             ilk_gun: t.talep,
             anahtar: t.anahtar,
+            avukatlar: Vec::new(),
+            avukat_ad: String::new(),
         })
     }
 }

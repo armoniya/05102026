@@ -448,6 +448,8 @@ pub struct YeniGorev {
     pub ek_sorumlular: Vec<i64>,
     /// İşin dosyadaki konusu (şema 37): 'kesinlesme', 'haciz:<kalem>', 'odeme_sozu', 'iletisim' ya da boş.
     pub konu: String,
+    /// İşi isteyen (şema 56; boşsa işi açan). Sade raporun "Patronun talepleri" bölümü buna bakar.
+    pub talep_eden_id: Option<i64>,
 }
 
 impl YeniGorev {
@@ -493,6 +495,7 @@ impl YeniGorev {
             onaylayicilar: liste("onaylayicilar"),
             ek_sorumlular: liste("ek_sorumlular"),
             konu: m("konu").chars().take(60).collect(),
+            talep_eden_id: i("talep_eden_id"),
         })
     }
 }
@@ -648,14 +651,15 @@ pub fn gorev_ac<C: GenericClient>(c: &mut C, acan: Option<&Kisi>, y: &YeniGorev,
         &y.durum_olayi_id,
         &y.eski_id,
         &y.konu,
+        &y.talep_eden_id,
     ];
     let id: i64 = tx
         .query_one(
             "INSERT INTO gorev (ust_gorev_id, baslik, aciklama, tur, onay_gerekir, oncelik, gizli, sorumlu_id, olusturan_id,
                 son_tarih, son_saat, bitis_saati, yer, dosya_id, taraf_id, evrak_id, tebligat_id, birim_adi, dosya_no,
                 dosya_turu, taraf_adi, evrak_adi, barkod, uyap_karti, sablon_id, surec_asama_id, onceki_gorev_id,
-                tekrar_id, durum_olayi_id, eski_id, konu)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
+                tekrar_id, durum_olayi_id, eski_id, konu, talep_eden_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
              RETURNING id",
             p,
         )
@@ -740,6 +744,11 @@ pub fn gorev_guncelle<C: GenericClient>(c: &mut C, k: &Kisi, id: i64, g: &Value)
             tx.execute(&format!("UPDATE gorev SET {alan} = $2 WHERE id = $1"), &[&id, &v]).map_err(hata)?;
             degisen.insert(alan.into(), json!(v));
         }
+    }
+    if let Some(v) = g.get("talep_eden_id") {
+        let t = v.as_i64();
+        tx.execute("UPDATE gorev SET talep_eden_id = $2 WHERE id = $1", &[&id, &t]).map_err(hata)?;
+        degisen.insert("talep_eden_id".into(), json!(t));
     }
     if let Some(v) = g.get("sorumlu_id") {
         if !yt.yonetebilir {
@@ -891,6 +900,42 @@ pub fn durum_degistir<C: GenericClient>(
     };
     tx.commit().map_err(hata)?;
     Ok(DurumSonucu { durum: yeni.to_string(), oneri })
+}
+
+/// Elle girilen verilen işin verildiği gün en çok bu kadar gün geriye yazılabilir (günlük rapordaki iş kaydı gibi).
+pub const VERILIS_GERI_GUN: i64 = 7;
+
+/// İstekteki `verilis_gunu` ("YYYY-AA-GG"): boşsa `None` (bugün). İleri gün ve 7 günden eski gün olmaz. İş açılmadan
+/// önce denetlenir.
+pub fn verilis_gunu_coz(g: &Value, bugun: NaiveDate) -> Result<Option<NaiveDate>, String> {
+    let Some(gun) = tarih_coz(g.get("verilis_gunu").and_then(|v| v.as_str()).unwrap_or(""))? else { return Ok(None) };
+    if gun > bugun {
+        return Err("İşin verildiği gün ileri bir gün olamaz.".into());
+    }
+    if (bugun - gun).num_days() > VERILIS_GERI_GUN {
+        return Err(format!("İşin verildiği gün en çok {VERILIS_GERI_GUN} gün geriye yazılabilir."));
+    }
+    Ok(Some(gun))
+}
+
+/// Elle girilen verilen iş (günlük rapor "Verilen iş ekle", 15.12.2026). Kullanıcı: "manuel iş eklemede işin gününü
+/// de eklemeyi koda işleyelim." İş o gün verilmiş sayılır (açılış zamanı o güne alınır; saat şimdiki saat) ve o günün
+/// raporunda görünür. `yapildi`: iş o gün yapılmış olarak kapanır (sonuç olumlu, not sonuç notu). Yalnız işi açan
+/// çağırır (iş az önce açıldı).
+pub fn verilis_gunu_uygula<C: GenericClient>(c: &mut C, k: &Kisi, id: i64, gun: NaiveDate, yapildi: bool, not: &str, bugun: NaiveDate) -> Result<(), String> {
+    const ZAMAN: &str = "(($2::date + (now() AT TIME ZONE 'Europe/Istanbul')::time) AT TIME ZONE 'Europe/Istanbul')";
+    if yapildi {
+        durum_degistir(c, k, id, "tamamlandi", "olumlu", not.trim(), bugun)?;
+    }
+    if gun < bugun {
+        let mut tx = c.transaction().map_err(hata)?;
+        tx.execute(&format!("UPDATE gorev SET olusturulma = {ZAMAN}, tamamlanma = CASE WHEN tamamlanma IS NULL THEN NULL ELSE {ZAMAN} END WHERE id = $1"), &[&id, &gun])
+            .map_err(hata)?;
+        tx.execute(&format!("UPDATE gorev_olay SET olusturulma = {ZAMAN} WHERE gorev_id = $1"), &[&id, &gun]).map_err(hata)?;
+        tx.execute(&format!("UPDATE gorev_not SET olusturulma = {ZAMAN} WHERE gorev_id = $1"), &[&id, &gun]).map_err(hata)?;
+        tx.commit().map_err(hata)?;
+    }
+    Ok(())
 }
 
 /// Öneriyi (gerekirse değiştirilmiş tarih/sorumluyla) iş olarak açar; önceki işin dosya
@@ -1205,10 +1250,13 @@ const GOREV_SEC: &str = "SELECT g.id, g.ust_gorev_id, g.baslik, g.aciklama, g.tu
         (SELECT count(*) FROM gorev_not n WHERE n.gorev_id = g.id),
         (SELECT coalesce(array_agg(ge.etiket_id ORDER BY ge.etiket_id), '{}') FROM gorev_etiket ge WHERE ge.gorev_id = g.id),
         EXISTS (SELECT 1 FROM gorev_erteleme e WHERE e.gorev_id = g.id AND e.durum = 'bekliyor'),
-        g.konu
+        g.konu, g.talep_eden_id, te.ad,
+        CASE WHEN g.dosya_id IS NULL THEN '' ELSE dosya_taraf_adlari(g.dosya_id, 'alacakli') END,
+        CASE WHEN g.dosya_id IS NULL THEN '' ELSE dosya_taraf_adlari(g.dosya_id, 'borclu') END
     FROM gorev g
     LEFT JOIN kullanici su ON su.id = g.sorumlu_id
     LEFT JOIN kullanici ol ON ol.id = g.olusturan_id
+    LEFT JOIN kullanici te ON te.id = g.talep_eden_id
     LEFT JOIN surec_asama sa ON sa.id = g.surec_asama_id";
 
 /// Görünürlük koşulu ($1 = kişi kimliği).
@@ -1272,6 +1320,10 @@ fn gorev_json(r: &postgres::Row, bugun: NaiveDate) -> Value {
         "etiketler": r.get::<_, Vec<i64>>(42),
         "erteleme_bekliyor": r.get::<_, bool>(43),
         "konu": r.get::<_, String>(44),
+        "talep_eden_id": r.get::<_, Option<i64>>(45),
+        "talep_eden_adi": r.get::<_, Option<String>>(46),
+        "alacakli": r.get::<_, String>(47),
+        "borclu": r.get::<_, String>(48),
         "gecikti": acik && son_tarih < bugun,
         "gecikme_gun": if acik && son_tarih < bugun { (bugun - son_tarih).num_days() } else { 0 },
     });
@@ -1315,7 +1367,12 @@ pub fn gorevler<C: GenericClient>(c: &mut C, k: &Kisi, s: &Suzgec, bugun: NaiveD
         }
         "onay" => {
             kosul.push("g.durum = 'onayda'".into());
-            if !k.yonetici {
+            // Yönetici de kendi onaya sunduğunu (sorumlusu olduğu iş, ör. başka yöneticiye sorduğu soru) "onayımı
+            // bekleyen" olarak görmez; açıkça onaylayıcı seçildiyse görür (15.12.2026: kendi sorusu için uyarı geliyordu).
+            if k.yonetici {
+                kosul.push("(g.sorumlu_id IS DISTINCT FROM $1
+                             OR EXISTS (SELECT 1 FROM gorev_kisi gk WHERE gk.gorev_id = g.id AND gk.kullanici_id = $1 AND gk.rol = 'onaylayici'))".into());
+            } else {
                 kosul.push("(EXISTS (SELECT 1 FROM gorev_kisi gk WHERE gk.gorev_id = g.id AND gk.kullanici_id = $1 AND gk.rol = 'onaylayici')
                              OR (g.olusturan_id = $1 AND g.sorumlu_id IS DISTINCT FROM $1))".into());
             }
@@ -1503,7 +1560,7 @@ pub fn ozet<C: GenericClient>(c: &mut C, k: &Kisi, bugun: NaiveDate) -> Result<V
             "SELECT
                count(*) FILTER (WHERE g.son_tarih <= $2 AND (g.sorumlu_id = $1)),
                count(*) FILTER (WHERE g.son_tarih <  $2 AND (g.sorumlu_id = $1)),
-               count(*) FILTER (WHERE g.durum = 'onayda' AND ($3 OR g.olusturan_id = $1 AND g.sorumlu_id IS DISTINCT FROM $1
+               count(*) FILTER (WHERE g.durum = 'onayda' AND (($3 AND g.sorumlu_id IS DISTINCT FROM $1) OR g.olusturan_id = $1 AND g.sorumlu_id IS DISTINCT FROM $1
                                 OR EXISTS (SELECT 1 FROM gorev_kisi gk WHERE gk.gorev_id = g.id AND gk.kullanici_id = $1 AND gk.rol = 'onaylayici')))
              FROM gorev g WHERE g.ust_gorev_id IS NULL AND g.durum IN ('acik','devam','onayda')
                AND (NOT g.gizli OR g.olusturan_id = $1 OR g.sorumlu_id = $1)",
@@ -1513,7 +1570,7 @@ pub fn ozet<C: GenericClient>(c: &mut C, k: &Kisi, bugun: NaiveDate) -> Result<V
     let erteleme: i64 = c
         .query_one(
             "SELECT count(*) FROM gorev_erteleme e JOIN gorev g ON g.id = e.gorev_id WHERE e.durum = 'bekliyor'
-               AND ($2 OR g.olusturan_id = $1 AND g.sorumlu_id IS DISTINCT FROM $1
+               AND (($2 AND e.isteyen_id IS DISTINCT FROM $1) OR g.olusturan_id = $1 AND g.sorumlu_id IS DISTINCT FROM $1
                     OR EXISTS (SELECT 1 FROM gorev_kisi gk WHERE gk.gorev_id = g.id AND gk.kullanici_id = $1 AND gk.rol = 'onaylayici'))",
             &[&k.id, &k.yonetici],
         )

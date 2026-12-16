@@ -89,14 +89,41 @@ fn rakam(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
-/// Dosyadaki aracı kurumlar içinde işveren: unvan eşleşmesi (`isveren_es`) ya da kurum bilgisindeki VKN.
+/// Vergi numarası (10 hane). UYAP / SGK numarayı sayı olarak verdiğinde baştaki sıfır düşer ("0910505472" → "910505472");
+/// 9 haneli numaraya sıfır eklenir, sağlama hanesi tutarsa kullanılır (kullanıcı 14.12.2026). Geçersizse boş döner.
+pub fn vkn(s: &str) -> String {
+    let r = rakam(s);
+    let r = if r.len() == 9 { format!("0{r}") } else { r };
+    if r.len() == 10 && vkn_gecerli(&r) { r } else { String::new() }
+}
+
+fn vkn_gecerli(v: &str) -> bool {
+    let d: Vec<u32> = v.chars().filter_map(|c| c.to_digit(10)).collect();
+    if d.len() != 10 {
+        return false;
+    }
+    let mut top = 0;
+    for (i, &x) in d.iter().take(9).enumerate() {
+        let t = (x + 10 - (i as u32 + 1)) % 10;
+        top += if t == 9 { 9 } else { (t * 2u32.pow(9 - i as u32)) % 9 };
+    }
+    (10 - top % 10) % 10 == d[9]
+}
+
+/// Dosyadaki aracı kurumlar içinde işveren: kurum bilgisindeki VKN (gerçek kişide T.C. kimlik no) ya da unvan eşleşmesi
+/// (`isveren_es`). UYAP VKN'yi `kisiKurumBilgileriDVO.kurumDVO.vergiNo` içinde verir (14.12.2026: eklenen kooperatif,
+/// VKN yalnız üst katmanda arandığı ve SGK unvanı kısaltılmış olduğu için bulunamadı).
 pub fn araci_bul<'a>(liste: &'a [Value], isv: &Isveren) -> Option<&'a Value> {
-    let vkn = rakam(&isv.vergi);
+    let vkn = vkn(&isv.vergi);
+    let tc = rakam(&isv.tckn);
     liste.iter().find(|x| {
-        let ad = teb::metin(x, "tarafAdi");
         let k = &x["kisiKurumBilgileriDVO"];
-        let v = rakam(&teb::metin(k, "vergiNo"));
-        (!vkn.is_empty() && v == vkn) || isveren_es(&isveren_anahtari(&ad), &isv.anahtar)
+        let kurumlar = [&k["kurumDVO"], &k["kurumTumDVO"], &x["kurumDVO"], &x["kurumTumDVO"], k, *x];
+        let vkn_tutar = !vkn.is_empty() && kurumlar.iter().any(|d| self::vkn(&teb::metin(d, "vergiNo")) == vkn);
+        let kisiler = [&k["kisiTumDVO"], &k["kisiDVO"], &x["kisiTumDVO"]];
+        let tc_tutar = tc.len() == 11 && kisiler.iter().any(|d| rakam(&teb::metin(d, "tcKimlikNo")) == tc);
+        let adlar = [teb::metin(x, "tarafAdi"), teb::metin(&k["kurumDVO"], "kurumAdi"), teb::metin(&k["kurumTumDVO"], "kurumAdi")];
+        vkn_tutar || tc_tutar || adlar.iter().any(|ad| isveren_es(&isveren_anahtari(ad), &isv.anahtar))
     })
 }
 
@@ -306,7 +333,7 @@ fn bilgiler_oku<C: postgres::GenericClient>(c: &mut C, dosya: i64, ist: &MaasIst
 /// İşveren aracı kurum olarak eklenir. Döner: (sonuç, adres türü). Dış hata: ağ / iptal.
 async fn araci_ekle<U: Uyap>(t: &Tarama, u: &U, uyap_id: &str, isv: &Isveren) -> Result<Result<&'static str, Sonuc>, String> {
     use Sonuc::*;
-    let vkn = rakam(&isv.vergi);
+    let vkn = vkn(&isv.vergi);
     let tc = rakam(&isv.tckn);
     let id = format!("{:x}", chrono::Utc::now().timestamp_millis());
     let (kurum, temel, sorgu_govde) = if vkn.len() == 10 {
@@ -431,6 +458,8 @@ async fn gonder<U: Uyap>(
                 eklendi = true;
                 adres_turu = a;
             }
+            // UYAP "Bu Taraf Dosyada Zaten Kayıtlı" derse işveren dosyada var demektir: liste yeniden alınıp eşleştirilir.
+            Err(Red(m)) if m.to_lowercase().contains("zaten kay") => {}
             Err(s) => return Ok((s, false, "", Some(tutar))),
         }
         araci = match dosya_istegi_at(t, u, ARACI_LISTESI, dosya, uyap_id, json!({"islemTuru": ARACI_ROL})).await? {
@@ -553,6 +582,15 @@ pub fn bugun() -> chrono::NaiveDate {
 mod tests {
     use super::*;
 
+    #[test]
+    fn vkn_bastaki_sifir() {
+        assert_eq!(vkn("910505472"), "0910505472");
+        assert_eq!(vkn("7810360693"), "7810360693");
+        assert_eq!(vkn("910505473"), "");
+        assert_eq!(vkn("12345"), "");
+        assert_eq!(vkn(""), "");
+    }
+
     fn isv(unvan: &str, vergi: &str) -> Isveren {
         Isveren { unvan: unvan.into(), anahtar: isveren_anahtari(unvan), vergi: vergi.into(), ..Default::default() }
     }
@@ -565,6 +603,12 @@ mod tests {
         assert_eq!(araci_bul(&l, &isv("ÖRNEK GIDA SANAYİ VE TİCARET LİMİTED ŞİRKETİ", "")).unwrap()["guncelKisiKurumId"], 2);
         assert_eq!(araci_bul(&l, &isv("BAŞKA UNVAN", "1234567890")).unwrap()["guncelKisiKurumId"], 3, "VKN eşleşmesi");
         assert!(araci_bul(&l, &isv("YENİ İŞVEREN LTD", "")).is_none());
+        // UYAP'ın gerçek biçimi: VKN kurumDVO içinde; SGK unvanı kısaltılmış (14.12.2026).
+        let l2 = vec![json!({"tarafAdi": "S.S. KALABAK KÖYÜ TARIMSAL KALKINMA KOOPERATİFİ", "guncelKisiKurumId": 7,
+                             "kisiKurumBilgileriDVO": {"kisiKurumId": 7, "kurumDVO": {"kurumAdi": "S.S. KALABAK KÖYÜ TARIMSAL KALKINMA KOOPERATİFİ", "vergiNo": "7810360693"}}})];
+        assert_eq!(araci_bul(&l2, &isv("S.S.KALABA K KÖYÜ TARIMSAL KALKINMA KOOP.", "7810360693")).unwrap()["guncelKisiKurumId"], 7);
+        let l3 = vec![json!({"tarafAdi": "ASRINAY", "guncelKisiKurumId": 8, "kisiKurumBilgileriDVO": {"kurumDVO": {"vergiNo": 910505472}}})];
+        assert!(araci_bul(&l3, &isv("BAŞKA AD", "0910505472")).is_some(), "sayı olarak gelen VKN, baştaki sıfır");
     }
 
     #[test]

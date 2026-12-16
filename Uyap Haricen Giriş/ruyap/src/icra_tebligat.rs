@@ -136,9 +136,15 @@ pub fn tur_anahtar(tur: &str) -> String {
 pub fn evraklari_duzle(sayfa: &Value) -> Vec<Value> {
     let mut tum = Vec::new();
     if let Some(gruplar) = sayfa.get("tumEvraklar").and_then(Value::as_object) {
-        for grup in gruplar.values() {
+        for (ad, grup) in gruplar {
             if let Some(liste) = grup.as_array() {
-                tum.extend(liste.iter().filter(|e| e.is_object()).cloned());
+                // Grup adı ("<no>(<tür>)") evrakla gider: dava dosyasında önceki / tevzi dosyasının evrakı ayrı
+                // grupta gösterilir (`evrak.dosya_grubu`, 15.12.2026).
+                tum.extend(liste.iter().filter_map(Value::as_object).map(|e| {
+                    let mut e = e.clone();
+                    e.insert("_grup".into(), Value::String(ad.clone()));
+                    Value::Object(e)
+                }));
             }
         }
     }

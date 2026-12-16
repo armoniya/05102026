@@ -174,7 +174,9 @@ pub fn liste<C: GenericClient>(c: &mut C, k: &Kisi, yon: &str) -> Result<Vec<Val
                 coalesce(nullif(o.ad, ''), o.hesap_adi, ''),
                 count(s.id), count(s.id) FILTER (WHERE s.cevap <> ''),
                 count(s.id) FILTER (WHERE s.cevap <> '' AND s.goruldu IS NULL),
-                to_char(max(s.cevap_zamani), 'DD.MM.YYYY HH24:MI')
+                to_char(max(s.cevap_zamani), 'DD.MM.YYYY HH24:MI'),
+                CASE WHEN g.dosya_id IS NULL THEN '' ELSE dosya_taraf_adlari(g.dosya_id, 'alacakli') END,
+                CASE WHEN g.dosya_id IS NULL THEN '' ELSE dosya_taraf_adlari(g.dosya_id, 'borclu') END
            FROM gorev g JOIN gorev_soru s ON s.gorev_id = g.id
            LEFT JOIN kullanici o ON o.id = g.olusturan_id
           WHERE {kosul}
@@ -194,6 +196,7 @@ pub fn liste<C: GenericClient>(c: &mut C, k: &Kisi, yon: &str) -> Result<Vec<Val
                 "zaman": r.get::<_, String>(6), "sira": r.get::<_, String>(7), "onaylayan": r.get::<_, String>(8),
                 "soran": r.get::<_, String>(9), "soru": r.get::<_, i64>(10), "yanit": r.get::<_, i64>(11),
                 "yeni": r.get::<_, i64>(12), "son_yanit": r.get::<_, Option<String>>(13),
+                "alacakli": r.get::<_, String>(14), "borclu": r.get::<_, String>(15),
             })
         })
         .collect())
@@ -278,4 +281,20 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     assert_eq!(iv::durum_degistir(c, &ky, id, "tamamla", "", "", bugun).unwrap().durum, "tamamlandi");
     let l = liste(c, &ku, "sorduklarim").unwrap();
     assert_eq!((&l[0]["durum"], &l[0]["yanit"], &l[0]["yeni"]), (&json!("tamamlandi"), &json!(2), &json!(2)));
+
+    // Yönetici başka yöneticiye sorarsa kendi sorusu onun "onayımı bekleyen" sayısına ve listesine girmez
+    // (15.12.2026: soran yöneticiye kendi sorusu için "Onay bekliyor" uyarısı geliyordu); yanıtlayacak olanınkine girer.
+    let yon2 = iv::kullanici_esitle(c, "soru-ortak@buro", "Ortak Yönetici", true, true).unwrap();
+    let ky2 = Kisi { id: yon2, yonetici: true };
+    let onay_sayisi = |c: &mut postgres::Client, k: &Kisi| iv::ozet(c, k, bugun).unwrap()["onay"].as_i64().unwrap();
+    let (once_soran, once_yanitlayan) = (onay_sayisi(c, &ky2), onay_sayisi(c, &ky));
+    let id2 = onaya_sun(c, &ky2, &govde(yon, json!(["Dava açalım mı?"])), bugun).unwrap();
+    assert_eq!((onay_sayisi(c, &ky2), onay_sayisi(c, &ky)), (once_soran, once_yanitlayan + 1));
+    let onay_listesi = |c: &mut postgres::Client, k: &Kisi| {
+        iv::gorevler(c, k, &iv::Suzgec { gorunum: "onay".into(), sinir: 300, ..Default::default() }, bugun).unwrap()
+    };
+    assert!(!onay_listesi(c, &ky2).iter().any(|g| g["id"] == id2), "soranın onay listesinde");
+    assert!(onay_listesi(c, &ky).iter().any(|g| g["id"] == id2), "yanıtlayanın onay listesinde yok");
+    // Sonraki senaryolar onay sayısını mutlak sayar: bekleyen iş bırakılmaz.
+    assert_eq!(iv::durum_degistir(c, &ky, id2, "tamamla", "", "", bugun).unwrap().durum, "tamamlandi");
 }

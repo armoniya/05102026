@@ -125,9 +125,179 @@ pub fn _detect_pkcs11_lib() -> Option<String> {
 /// Kart işinin sonucu: (sertifika DER, imzalı öznitelikler, ham imza, ECDSA mı).
 type KartImzasi = (Vec<u8>, Vec<u8>, Vec<u8>, bool);
 
+/// İmzalayacak avukatın kimliği (çok avukat, 13.12.2026). PKCS#11 tarafında kartı seçen **yalnız `seri`dir**
+/// (sertifika seri numarası, ondalık; `cades::parse_cert_summary().serial_decimal`). `sertifika_id` 5975 e-imza
+/// istemcisinin `certificateId`'sidir; PKCS#11'de karşılığı yok, yalnız günlük/teşhis için taşınır.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Imzaci {
+    pub seri: Option<String>,
+    pub sertifika_id: Option<String>,
+    /// Hata iletileri için ("Av. X'in kartı bulunamadı").
+    pub ad: Option<String>,
+}
+
+impl Imzaci {
+    pub fn seri_ile(seri: &str) -> Self {
+        Self { seri: Some(seri.to_string()), ..Default::default() }
+    }
+    fn ad_metni(&self) -> String {
+        match self.ad.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) => format!("Av. {a}"),
+            None => "İmzalayacak avukat".to_string(),
+        }
+    }
+    /// İyelik biçimi: "Av. X'in" / "İmzalayacak avukatın" (Türkçe ek sesli uyumuna bakılmaz; ad + 'in).
+    fn sahiplik(&self) -> String {
+        match self.ad.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) => format!("Av. {a}'in"),
+            None => "İmzalayacak avukatın".to_string(),
+        }
+    }
+    /// Boşluksuz, baştaki sıfırları atılmış seri (yoksa None).
+    fn seri_norm(&self) -> Option<String> {
+        self.seri.as_deref().and_then(seri_normallestir)
+    }
+}
+
+/// Seri numarasını karşılaştırma biçimine getirir: boşluk atılır, baştaki sıfırlar silinir. Ondalık değilse None.
+pub fn seri_normallestir(s: &str) -> Option<String> {
+    let t: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let k = t.trim_start_matches('0');
+    Some(if k.is_empty() { "0".to_string() } else { k.to_string() })
+}
+
+/// Bu önekle başlayan imza hatası: PIN karta gitti ve kart reddetti (ya da kart kilitli). Çağıran o avukatın
+/// oturumunu kilitler; kendiliğinden yeniden denenmez (kart birkaç yanlış PIN'de kilitlenir).
+pub const PIN_RED_ONEKI: &str = "[PIN reddedildi] ";
+
+pub fn pin_reddedildi_mi(hata: &str) -> bool {
+    hata.contains(PIN_RED_ONEKI)
+}
+
+/// Kart girişleri (5975 üzerinden UYAP girişi) ile PKCS#11 imzaları **tek sırada** yürüsün diye ortak kilit.
+/// PKCS#11 işleri zaten tek iş parçacığında ([`kart_kuyrugu`]); bu kilit 5975'e giden PIN'li imza isteğini de aynı
+/// sıraya sokar. Yalnız kart adımında tutulur (ağ adımlarında değil).
+pub fn kart_sirasi() -> &'static std::sync::Mutex<()> {
+    static K: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &K
+}
+
+/// Bir yuvadaki kartın PIN'siz okunan bir sertifikası (seçim için özet).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct YuvaSertifikasi {
+    /// Ondalık seri (DER çözülemediyse None: hiçbir istekle eşleşmez).
+    pub seri: Option<String>,
+    /// KeyUsage imzaya (digitalSignature / nonRepudiation) izin veriyor mu.
+    pub imza_icin: bool,
+}
+
+/// Takılı bir kartın (yuva) sertifikaları. Açılamayan yuva da boş listeyle yer alır: kart sayısı doğru kalsın.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct YuvaOzeti {
+    pub sertifikalar: Vec<YuvaSertifikasi>,
+}
+
+/// Hangi yuvadaki hangi sertifikayla imzalanacağını seçer (saf; donanımsız sınanır). PIN bu seçimden ÖNCE hiçbir
+/// karta gönderilmez.
+///
+/// - Seri biliniyorsa: seri numarası tutan sertifika **tek bir** yuvada olmalı; yoksa "kartı bulunamadı". Yedek seçim
+///   (ilk yuva / ilk sertifika) yok.
+/// - Seri bilinmiyorsa (eski tek kartlı kullanım; avukatın serisi henüz öğrenilmedi): yalnız **tam bir** kart takılıysa
+///   o kartın imza sertifikası (yoksa ilk sertifikası) seçilir. Birden çok kart varsa hangisinin olduğu bilinemez →
+///   hata (yanlış karta PIN gidip kartı kilitlemesin).
+pub fn yuva_sec(yuvalar: &[YuvaOzeti], imzaci: &Imzaci) -> Result<(usize, usize), String> {
+    let kim = imzaci.sahiplik();
+    if yuvalar.is_empty() {
+        return Err("Kartı olan okuyucu bulunamadı. E-imza kartı takılı mı?".to_string());
+    }
+    if let Some(seri) = imzaci.seri_norm() {
+        let mut eslesen: Vec<(usize, usize)> = Vec::new();
+        for (i, y) in yuvalar.iter().enumerate() {
+            for (j, s) in y.sertifikalar.iter().enumerate() {
+                if s.seri.as_deref().and_then(seri_normallestir).as_deref() == Some(seri.as_str()) {
+                    eslesen.push((i, j));
+                }
+            }
+        }
+        let mut yuva_no: Vec<usize> = eslesen.iter().map(|(i, _)| *i).collect();
+        yuva_no.dedup();
+        return match yuva_no.len() {
+            0 => Err(format!(
+                "{kim} kartı bulunamadı (sertifika seri no {seri}; takılı {} kart tarandı). PIN hiçbir karta gönderilmedi.",
+                yuvalar.len()
+            )),
+            1 => eslesen
+                .iter()
+                .find(|(i, j)| yuvalar[*i].sertifikalar[*j].imza_icin)
+                .copied()
+                .ok_or_else(|| format!("{kim} kartındaki sertifika (seri no {seri}) imza için değil. PIN gönderilmedi.")),
+            _ => Err(format!(
+                "{kim} sertifikası (seri no {seri}) birden çok kartta görünüyor; hangisi olduğu bilinemedi. PIN gönderilmedi."
+            )),
+        };
+    }
+    if yuvalar.len() > 1 {
+        return Err(format!(
+            "{} kart takılı ama {} sertifika seri numarası bilinmiyor; yanlış karta PIN gitmesin diye imza yapılmadı. \
+             Avukatın UYAP girişini yenileyin ya da yalnız onun kartını takılı bırakın.",
+            yuvalar.len(),
+            kim
+        ));
+    }
+    let y = &yuvalar[0];
+    if y.sertifikalar.is_empty() {
+        return Err("Kartta sertifika bulunamadı.".to_string());
+    }
+    let j = y.sertifikalar.iter().position(|s| s.imza_icin).unwrap_or(0);
+    Ok((0, j))
+}
+
+/// PIN girilmeden önce kalan hak denetimi: kart kilitli, son hak ya da hak azalmışsa PIN denenmez.
+pub fn pin_denenebilir(t: &akis_pkcs11::TokenInfo, imzaci: &Imzaci) -> Result<(), String> {
+    let kim = imzaci.sahiplik();
+    if t.pin_locked() {
+        return Err(format!(
+            "{kim} kartının PIN'i kilitli (kart: {}). PUK ile açılmalı; PIN denenmedi.",
+            t.label
+        ));
+    }
+    if t.pin_final_try() {
+        return Err(format!(
+            "{kim} kartında SON PIN hakkı kaldı (kart: {}). Yanlış bir deneme kartı kilitler; PIN otomatik denenmedi. \
+             PIN'i doğrulayıp kartı UYAP'ın kendi e-imza uygulamasıyla açın.",
+            t.label
+        ));
+    }
+    if t.pin_count_low() {
+        return Err(format!(
+            "{kim} kartında önceki yanlış PIN denemeleri yüzünden kalan hak azaldı (kart: {}). PIN otomatik denenmedi; \
+             PIN'i doğrulayın.",
+            t.label
+        ));
+    }
+    Ok(())
+}
+
+/// Karttan PIN'siz okunan sertifika (avukat ekleme / girişte seri bulma için).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KartSertifikasi {
+    pub yuva: usize,
+    pub kart_etiketi: String,
+    pub kart_seri: String,
+    pub seri: Option<String>,
+    pub cn: Option<String>,
+    /// Konu serialNumber (nitelikli sertifikada TCKN).
+    pub tckn: Option<String>,
+    pub imza_icin: bool,
+}
+
 enum KartIsi {
-    Imza { content_xml: Vec<u8>, pin: String, prefer_serial: Option<String>, cevap: std::sync::mpsc::Sender<Result<KartImzasi, SignError>> },
+    Imza { content_xml: Vec<u8>, pin: String, imzaci: Imzaci, cevap: std::sync::mpsc::Sender<Result<KartImzasi, SignError>> },
     KartVar { cevap: std::sync::mpsc::Sender<bool> },
+    Liste { cevap: std::sync::mpsc::Sender<Result<Vec<KartSertifikasi>, SignError>> },
 }
 
 fn kart_kuyrugu() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<KartIsi>> {
@@ -147,15 +317,25 @@ fn kart_kuyrugu() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<KartIsi>>
                                 .is_some_and(|s| !s.is_empty());
                             let _ = cevap.send(var);
                         }
-                        KartIsi::Imza { content_xml, pin, prefer_serial, cevap } => {
-                            let (sonuc, oturum) = match kitaplik_yukle(&mut kitaplik) {
-                                Ok(p) => kartla_imzala(p, &content_xml, &pin, prefer_serial.as_deref()),
-                                Err(e) => (Err(e), None),
+                        KartIsi::Imza { content_xml, pin, imzaci, cevap } => {
+                            let (sonuc, oturumlar) = match kitaplik_yukle(&mut kitaplik) {
+                                Ok(p) => kartla_imzala(p, &content_xml, &pin, &imzaci),
+                                Err(e) => (Err(e), Vec::new()),
                             };
                             let _ = cevap.send(sonuc);
-                            // Sonuç gitti; kapatma (~1 sn) sıradaki işten önce, kullanıcıyı bekletmeden.
-                            if let Some(s) = oturum {
+                            // Sonuç gitti; kapatma (~1 sn/oturum) sıradaki işten önce, kullanıcıyı bekletmeden.
+                            for s in oturumlar {
                                 s.logout();
+                                s.closeSession();
+                            }
+                        }
+                        KartIsi::Liste { cevap } => {
+                            let (sonuc, oturumlar) = match kitaplik_yukle(&mut kitaplik) {
+                                Ok(p) => kart_listesi(p),
+                                Err(e) => (Err(e), Vec::new()),
+                            };
+                            let _ = cevap.send(sonuc);
+                            for s in oturumlar {
                                 s.closeSession();
                             }
                         }
@@ -197,6 +377,37 @@ pub fn card_present() -> bool {
     kart_isi_gonder(KartIsi::KartVar { cevap: tx }).is_ok() && rx.recv().unwrap_or(false)
 }
 
+/// Takılı bütün kartların sertifikaları, PIN'siz (herkese açık nesneler). Hiçbir karta PIN gönderilmez.
+pub fn kart_sertifikalari() -> Result<Vec<KartSertifikasi>, SignError> {
+    let _sira = kart_sirasi().lock().unwrap_or_else(|e| e.into_inner());
+    let (tx, rx) = std::sync::mpsc::channel();
+    kart_isi_gonder(KartIsi::Liste { cevap: tx })?;
+    rx.recv().map_err(|_| SignError("E-imza iş parçacığı yanıt vermedi.".to_string()))?
+}
+
+/// 5975'in verdiği sertifikayı (TCKN / ad) karttan PIN'siz okunanlarla eşleştirip seri numarasını bulur (saf).
+/// Önce TCKN, sonra ad; ikisinde de yalnız **tek** eşleşme kabul edilir (belirsizse None).
+pub fn seri_eslestir(tckn: Option<&str>, ad: Option<&str>, kartlar: &[KartSertifikasi]) -> Option<String> {
+    let tek = |v: Vec<&KartSertifikasi>| -> Option<String> {
+        let mut seriler: Vec<String> = v.iter().filter_map(|k| k.seri.clone()).collect();
+        seriler.sort();
+        seriler.dedup();
+        if seriler.len() == 1 { seriler.pop() } else { None }
+    };
+    if let Some(t) = tckn.map(str::trim).filter(|t| !t.is_empty()) {
+        let v: Vec<&KartSertifikasi> = kartlar
+            .iter()
+            .filter(|k| k.imza_icin && k.tckn.as_deref().is_some_and(|x| x.trim().ends_with(t)))
+            .collect();
+        if !v.is_empty() {
+            return tek(v);
+        }
+    }
+    let ad_k = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
+    let a = ad.map(ad_k).filter(|a| !a.is_empty())?;
+    tek(kartlar.iter().filter(|k| k.imza_icin && k.cn.as_deref().map(ad_k).as_deref() == Some(a.as_str())).collect())
+}
+
 pub fn _p1363_to_der(sig: &[u8]) -> Vec<u8> {
     let n = sig.len() / 2;
     let r = cades::integer_be(&sig[..n]);
@@ -207,22 +418,25 @@ pub fn _p1363_to_der(sig: &[u8]) -> Vec<u8> {
 pub fn _make_sign_sgn(
     content_xml: &[u8],
     pin: &str,
-    prefer_serial: Option<&str>,
+    imzaci: &Imzaci,
 ) -> Result<Vec<u8>, SignError> {
     if pin.is_empty() {
         return Err(SignError(
             "Kart PIN'i bulunamadı (ofis henüz giriş yapmamış olabilir).".to_string(),
         ));
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    kart_isi_gonder(KartIsi::Imza {
-        content_xml: content_xml.to_vec(),
-        pin: pin.to_string(),
-        prefer_serial: prefer_serial.map(str::to_string),
-        cevap: tx,
-    })?;
-    let (cert_der, signed_attrs, mut signature, is_ecdsa) =
-        rx.recv().map_err(|_| SignError("E-imza iş parçacığı yanıt vermedi.".to_string()))??;
+    let (cert_der, signed_attrs, mut signature, is_ecdsa) = {
+        // Girişlerle aynı sıra: 5975'e PIN giderken karta PKCS#11 ile PIN gitmesin.
+        let _sira = kart_sirasi().lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        kart_isi_gonder(KartIsi::Imza {
+            content_xml: content_xml.to_vec(),
+            pin: pin.to_string(),
+            imzaci: imzaci.clone(),
+            cevap: tx,
+        })?;
+        rx.recv().map_err(|_| SignError("E-imza iş parçacığı yanıt vermedi.".to_string()))??
+    };
     if is_ecdsa && signature.len() % 2 == 0 {
         signature = _p1363_to_der(&signature);
     }
@@ -230,88 +444,138 @@ pub fn _make_sign_sgn(
         .map_err(SignError)
 }
 
-/// Kart iş parçacığında: oturum aç → giriş → sertifika → imza. Açılan oturum (varsa) kapatılmak üzere döner.
+/// Bir yuvanın PIN'siz okunmuş sertifikaları: (DER, CKA_ID).
+type YuvaHam = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Takılı her kartı PIN'siz tarar (yalnız herkese açık sertifika nesneleri). Her yuva için açılan oturum (açılamadıysa
+/// None) ve ham sertifikalar döner; açılamayan yuva boş listeyle yer alır (kart sayısı doğru kalsın).
+fn yuvalari_tara(
+    pkcs11: &PyKCS11Lib,
+    slots: &[akis_pkcs11::CK_ULONG],
+) -> Vec<(Option<akis_pkcs11::Session>, YuvaHam)> {
+    let mut out = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        let s = match pkcs11.openSession(slot, PyKCS11::CKF_SERIAL_SESSION) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("[e-imza] yuva {slot} açılamadı (PIN gönderilmedi): {e}");
+                out.push((None, Vec::new()));
+                continue;
+            }
+        };
+        let mut ham = Vec::new();
+        if let Ok(certs) = s.findObjects(&[(PyKCS11::CKA_CLASS, TemplateVal::Ulong(PyKCS11::CKO_CERTIFICATE))]) {
+            for c in certs {
+                if let Ok(a) = s.getAttributeValue(c, &[PyKCS11::CKA_VALUE, PyKCS11::CKA_ID]) {
+                    ham.push((a[0].as_bytes().to_vec(), a[1].as_bytes().to_vec()));
+                }
+            }
+        }
+        out.push((Some(s), ham));
+    }
+    out
+}
+
+fn yuva_ozeti(ham: &YuvaHam) -> YuvaOzeti {
+    YuvaOzeti {
+        sertifikalar: ham
+            .iter()
+            .map(|(der, _)| match cades::parse_cert_summary(der) {
+                Ok(o) => YuvaSertifikasi { seri: Some(o.serial_decimal), imza_icin: o.key_usage_ok },
+                // Çözülemeyen sertifika: seri yok → hiçbir avukatla eşleşmez (eski tek kart durumunda seçilebilir).
+                Err(_) => YuvaSertifikasi { seri: None, imza_icin: true },
+            })
+            .collect(),
+    }
+}
+
+/// Kart iş parçacığında: bütün kartları PIN'siz tara → kartı seriyle seç → kalan PIN hakkına bak → YALNIZ o karta
+/// giriş → imza. Açılan bütün oturumlar kapatılmak üzere döner.
 fn kartla_imzala(
     pkcs11: &PyKCS11Lib,
     content_xml: &[u8],
     pin: &str,
-    prefer_serial: Option<&str>,
-) -> (Result<KartImzasi, SignError>, Option<akis_pkcs11::Session>) {
+    imzaci: &Imzaci,
+) -> (Result<KartImzasi, SignError>, Vec<akis_pkcs11::Session>) {
     let slots = match pkcs11.getSlotList(true) {
         Ok(s) => s,
-        Err(e) => return (Err(SignError(format!("Slot listesi alınamadı: {}", e))), None),
+        Err(e) => return (Err(SignError(format!("Slot listesi alınamadı: {}", e))), Vec::new()),
     };
     if slots.is_empty() {
-        return (Err(SignError("Kartı olan okuyucu bulunamadı. E-imza kartı takılı mı?".to_string())), None);
+        return (Err(SignError("Kartı olan okuyucu bulunamadı. E-imza kartı takılı mı?".to_string())), Vec::new());
     }
-    let session = match pkcs11.openSession(slots[0], PyKCS11::CKF_SERIAL_SESSION) {
-        Ok(s) => s,
-        Err(e) => return (Err(SignError(format!("Oturum açılamadı: {}", e))), None),
+    let taranan = yuvalari_tara(pkcs11, &slots);
+    let ozetler: Vec<YuvaOzeti> = taranan.iter().map(|(_, h)| yuva_ozeti(h)).collect();
+    let secim = yuva_sec(&ozetler, imzaci);
+    let mut oturumlar: Vec<akis_pkcs11::Session> = Vec::new();
+    let mut secilen: Option<(akis_pkcs11::Session, Vec<u8>, Vec<u8>, akis_pkcs11::CK_ULONG)> = None;
+    for (i, (s, ham)) in taranan.into_iter().enumerate() {
+        let Some(s) = s else { continue };
+        match secim {
+            Ok((yi, sj)) if yi == i => {
+                let (der, id) = ham[sj].clone();
+                secilen = Some((s, der, id, slots[i]));
+            }
+            _ => oturumlar.push(s),
+        }
+    }
+    let (yi, _) = match secim {
+        Ok(v) => v,
+        Err(e) => return (Err(SignError(e)), oturumlar),
     };
+    let Some((session, cert_der, cid, slot)) = secilen else {
+        return (Err(SignError(format!("Seçilen kartın oturumu açılamadı (yuva {yi}); PIN gönderilmedi."))), oturumlar);
+    };
+    let eski_tek_kart = imzaci.seri_norm().is_none();
+
+    // PIN'den önce kalan hak. Bilgi okunamazsa (sürücüde yok) PIN denenir; eşleşme zaten seriyle doğrulandı.
+    match pkcs11.getTokenInfo(slot) {
+        Ok(t) => {
+            if let Err(e) = pin_denenebilir(&t, imzaci) {
+                oturumlar.push(session);
+                return (Err(SignError(e)), oturumlar);
+            }
+        }
+        Err(e) => println!("[e-imza] kart bilgisi okunamadı ({e}); kalan PIN hakkı bilinmiyor."),
+    }
 
     let sign_result: Result<KartImzasi, SignError> = (|| {
-        session.login_user(pin).map_err(|e| {
-            SignError(format!(
-                "Karta giriş yapılamadı (PIN hatalı ya da kart kilitli olabilir). Detay: {}",
-                e
-            ))
-        })?;
-
-        let certs = session
-            .findObjects(&[(
-                PyKCS11::CKA_CLASS,
-                TemplateVal::Ulong(PyKCS11::CKO_CERTIFICATE),
-            )])
-            .map_err(|e| SignError(format!("Sertifika araması başarısız: {}", e)))?;
-
-        let mut cert_der: Option<Vec<u8>> = None;
-        let mut cid: Vec<u8> = Vec::new();
-
-        for &c in &certs {
-            let attrs = session
-                .getAttributeValue(c, &[PyKCS11::CKA_VALUE, PyKCS11::CKA_ID])
-                .map_err(|e| SignError(format!("Sertifika özniteliği okunamadı: {}", e)))?;
-            let der = attrs[0].as_bytes().to_vec();
-            let id_bytes = attrs[1].as_bytes().to_vec();
-            let (ok, serial_dec) = match cades::parse_cert_summary(&der) {
-                Ok(summary) => (summary.key_usage_ok, Some(summary.serial_decimal)),
-                Err(_) => (true, None),
-            };
-            if let Some(pref) = prefer_serial {
-                if serial_dec.as_deref() != Some(pref) {
-                    continue;
-                }
-            }
-            if ok {
-                cert_der = Some(der);
-                cid = id_bytes;
-                break;
+        if let Err(e) = session.login_user(pin) {
+            let kod = (e.value as u64 & 0xFFFF_FFFF) as akis_pkcs11::CK_ULONG;
+            if kod != akis_pkcs11::CKR_USER_ALREADY_LOGGED_IN {
+                let neden = match kod {
+                    akis_pkcs11::CKR_PIN_INCORRECT => "PIN yanlış",
+                    akis_pkcs11::CKR_PIN_LOCKED => "kartın PIN'i kilitli",
+                    akis_pkcs11::CKR_PIN_EXPIRED => "PIN'in süresi dolmuş",
+                    akis_pkcs11::CKR_PIN_INVALID | akis_pkcs11::CKR_PIN_LEN_RANGE => "PIN biçimi geçersiz",
+                    _ => "karta giriş yapılamadı",
+                };
+                return Err(SignError(format!(
+                    "{PIN_RED_ONEKI}{}: {neden}. Kart kilitlenmesin diye bu avukatla otomatik yeniden denenmeyecek. Detay: {e}",
+                    imzaci.ad_metni()
+                )));
             }
         }
-
-        if cert_der.is_none() && !certs.is_empty() {
-            let attrs = session
-                .getAttributeValue(certs[0], &[PyKCS11::CKA_VALUE, PyKCS11::CKA_ID])
-                .map_err(|e| SignError(format!("Sertifika özniteliği okunamadı: {}", e)))?;
-            cert_der = Some(attrs[0].as_bytes().to_vec());
-            cid = attrs[1].as_bytes().to_vec();
-        }
-
-        let cert_der = cert_der.ok_or_else(|| SignError("Kartta sertifika bulunamadı.".to_string()))?;
 
         let (signed_attrs, _, _) =
             cades::to_be_signed(content_xml, &cert_der, None).map_err(SignError)?;
 
-        let mut priv_keys = session
-            .findObjects(&[
-                (
-                    PyKCS11::CKA_CLASS,
-                    TemplateVal::Ulong(PyKCS11::CKO_PRIVATE_KEY),
-                ),
-                (PyKCS11::CKA_ID, TemplateVal::Bytes(cid)),
-            ])
-            .unwrap_or_default();
-        if priv_keys.is_empty() {
+        let mut priv_keys = if cid.is_empty() {
+            Vec::new()
+        } else {
+            session
+                .findObjects(&[
+                    (
+                        PyKCS11::CKA_CLASS,
+                        TemplateVal::Ulong(PyKCS11::CKO_PRIVATE_KEY),
+                    ),
+                    (PyKCS11::CKA_ID, TemplateVal::Bytes(cid.clone())),
+                ])
+                .unwrap_or_default()
+        };
+        // Sertifikaya bağlı anahtar bulunamadıysa ilk anahtar YALNIZ eski tek kart durumunda (seri bilinmiyor) denenir;
+        // avukat belliyken başka anahtarla imza atılmaz.
+        if priv_keys.is_empty() && eski_tek_kart {
             priv_keys = session
                 .findObjects(&[(
                     PyKCS11::CKA_CLASS,
@@ -320,7 +584,10 @@ fn kartla_imzala(
                 .unwrap_or_default();
         }
         if priv_keys.is_empty() {
-            return Err(SignError("Kartta özel anahtar bulunamadı.".to_string()));
+            return Err(SignError(format!(
+                "{} kartında sertifikaya bağlı özel anahtar bulunamadı.",
+                imzaci.sahiplik()
+            )));
         }
         let priv_key = priv_keys[0];
         let ktype_attrs = session
@@ -353,16 +620,47 @@ fn kartla_imzala(
         Ok((cert_der, signed_attrs, signature, is_ecdsa))
     })();
 
-    (sign_result, Some(session))
+    oturumlar.push(session);
+    (sign_result, oturumlar)
+}
+
+/// Kart iş parçacığında: takılı bütün kartların sertifikaları, PIN'siz. Oturumlar kapatılmak üzere döner.
+fn kart_listesi(pkcs11: &PyKCS11Lib) -> (Result<Vec<KartSertifikasi>, SignError>, Vec<akis_pkcs11::Session>) {
+    let slots = match pkcs11.getSlotList(true) {
+        Ok(s) => s,
+        Err(e) => return (Err(SignError(format!("Slot listesi alınamadı: {}", e))), Vec::new()),
+    };
+    let mut liste = Vec::new();
+    let mut oturumlar = Vec::new();
+    for (i, (s, ham)) in yuvalari_tara(pkcs11, &slots).into_iter().enumerate() {
+        let token = pkcs11.getTokenInfo(slots[i]).unwrap_or_default();
+        for (der, _) in &ham {
+            let ozet = cades::parse_cert_summary(der).ok();
+            let konu = cades::sertifika_konusu(der).unwrap_or_default();
+            liste.push(KartSertifikasi {
+                yuva: i,
+                kart_etiketi: token.label.clone(),
+                kart_seri: token.serial.clone(),
+                seri: ozet.as_ref().map(|o| o.serial_decimal.clone()),
+                cn: konu.cn,
+                tckn: konu.seri_no,
+                imza_icin: ozet.map(|o| o.key_usage_ok).unwrap_or(true),
+            });
+        }
+        if let Some(s) = s {
+            oturumlar.push(s);
+        }
+    }
+    (Ok(liste), oturumlar)
 }
 
 fn _sign_content(
     content_xml: &[u8],
-    _certificate_id: Option<&str>,
+    imzaci: &Imzaci,
     pin: &str,
     preserved: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, SignError> {
-    let sgn = _make_sign_sgn(content_xml, pin, None)?;
+    let sgn = _make_sign_sgn(content_xml, pin, imzaci)?;
 
     let mut out = Cursor::new(Vec::new());
     {
@@ -422,7 +720,7 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
 
 pub fn sign_udf_bytes(
     udf_bytes: &[u8],
-    certificate_id: Option<&str>,
+    imzaci: &Imzaci,
     pin: &str,
 ) -> Result<Vec<u8>, SignError> {
     if pin.is_empty() {
@@ -433,7 +731,7 @@ pub fn sign_udf_bytes(
 
     let head = trim_ascii_start(udf_bytes);
     if !udf_bytes.starts_with(b"PK") && starts_with_ignore_ascii_case(head, b"<?xml") {
-        return _sign_content(udf_bytes, certificate_id, pin, &[]);
+        return _sign_content(udf_bytes, imzaci, pin, &[]);
     }
 
     let mut zin = match ZipArchive::new(Cursor::new(udf_bytes)) {
@@ -445,7 +743,7 @@ pub fn sign_udf_bytes(
                 && (contains_ignore_ascii_case(first64, b"<?xml")
                     || contains_ignore_ascii_case(first256, b"<template"))
             {
-                return _sign_content(udf_bytes, certificate_id, pin, &[]);
+                return _sign_content(udf_bytes, imzaci, pin, &[]);
             }
             return Err(SignError(format!(
                 "Geçersiz UDF: ZIP olarak açılamadı. ({})",
@@ -488,7 +786,7 @@ pub fn sign_udf_bytes(
         preserved.push((name, data));
     }
 
-    _sign_content(&content, certificate_id, pin, &preserved)
+    _sign_content(&content, imzaci, pin, &preserved)
 }
 
 fn _convert_to_content_xml(body: &[u8], ext: &str) -> Result<Vec<u8>, SignError> {
@@ -506,7 +804,7 @@ fn _convert_to_content_xml(body: &[u8], ext: &str) -> Result<Vec<u8>, SignError>
 pub fn sign_document(
     body: &[u8],
     filename_or_ext: &str,
-    certificate_id: Option<&str>,
+    imzaci: &Imzaci,
     pin: &str,
 ) -> Result<Vec<u8>, SignError> {
     if pin.is_empty() {
@@ -531,11 +829,11 @@ pub fn sign_document(
 
     let looks_xml = starts_with_ignore_ascii_case(trim_ascii_start(body), b"<?xml");
     if ext == ".udf" || (ext.is_empty() && (body.starts_with(b"PK") || looks_xml)) {
-        return sign_udf_bytes(body, certificate_id, pin);
+        return sign_udf_bytes(body, imzaci, pin);
     }
     if CONVERTIBLE_EXTS.contains(&ext.as_str()) {
         let content_xml = _convert_to_content_xml(body, &ext)?;
-        return _sign_content(&content_xml, certificate_id, pin, &[]);
+        return _sign_content(&content_xml, imzaci, pin, &[]);
     }
     Err(SignError(format!(
         "Desteklenmeyen dosya türü: {} — yalnızca .udf, .docx, .doc, .pdf kabul edilir. ({})",
@@ -596,5 +894,109 @@ mod olcum {
             let cms_oncesi = t.elapsed();
             println!("RUST udf aç + content.xml: {:?} ({} bayt)", cms_oncesi, content.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod kart_secim_testleri {
+    use super::*;
+    use crate::akis_pkcs11::{TokenInfo, CKF_USER_PIN_COUNT_LOW, CKF_USER_PIN_FINAL_TRY, CKF_USER_PIN_LOCKED};
+
+    fn yuva(seriler: &[(&str, bool)]) -> YuvaOzeti {
+        YuvaOzeti {
+            sertifikalar: seriler
+                .iter()
+                .map(|(s, ok)| YuvaSertifikasi { seri: Some(s.to_string()), imza_icin: *ok })
+                .collect(),
+        }
+    }
+
+    fn avukat(seri: &str) -> Imzaci {
+        Imzaci { seri: Some(seri.into()), ad: Some("Ayşe Yılmaz".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn seri_ile_dogru_yuva_secilir_sira_ne_olursa() {
+        let a = yuva(&[("111", true)]);
+        let b = yuva(&[("222", false), ("223", true)]);
+        assert_eq!(yuva_sec(&[a.clone(), b.clone()], &avukat("223")), Ok((1, 1)));
+        assert_eq!(yuva_sec(&[b.clone(), a.clone()], &avukat("223")), Ok((0, 1)));
+        assert_eq!(yuva_sec(&[b, a], &avukat("111")), Ok((1, 0)));
+    }
+
+    #[test]
+    fn seri_eslesmezse_ilk_yuvaya_dusulmez() {
+        let e = yuva_sec(&[yuva(&[("111", true)]), yuva(&[("222", true)])], &avukat("999")).unwrap_err();
+        assert!(e.contains("Av. Ayşe Yılmaz'in kartı bulunamadı"), "{e}");
+        assert!(e.contains("PIN hiçbir karta gönderilmedi"));
+        // Tek kart takılı olsa bile seri tutmuyorsa seçilmez.
+        assert!(yuva_sec(&[yuva(&[("111", true)])], &avukat("999")).is_err());
+        // Açılamayan (boş) yuva eşleşmez.
+        assert!(yuva_sec(&[YuvaOzeti::default()], &avukat("111")).is_err());
+    }
+
+    #[test]
+    fn seri_bastaki_sifir_ve_bosluk_onemsiz() {
+        assert_eq!(yuva_sec(&[yuva(&[("1234", true)])], &avukat(" 001234 ")), Ok((0, 0)));
+        assert_eq!(seri_normallestir("00"), Some("0".into()));
+        assert_eq!(seri_normallestir("12a"), None);
+    }
+
+    #[test]
+    fn imza_icin_olmayan_sertifika_secilmez() {
+        assert!(yuva_sec(&[yuva(&[("111", false)])], &avukat("111")).is_err());
+    }
+
+    #[test]
+    fn ayni_seri_iki_kartta_belirsiz() {
+        assert!(yuva_sec(&[yuva(&[("5", true)]), yuva(&[("5", true)])], &avukat("5")).is_err());
+    }
+
+    #[test]
+    fn seri_bilinmiyorsa_yalniz_tek_kartta_eski_davranis() {
+        let bos = Imzaci::default();
+        assert_eq!(yuva_sec(&[yuva(&[("1", false), ("2", true)])], &bos), Ok((0, 1)));
+        assert_eq!(yuva_sec(&[yuva(&[("1", false)])], &bos), Ok((0, 0)));
+        let e = yuva_sec(&[yuva(&[("1", true)]), yuva(&[("2", true)])], &bos).unwrap_err();
+        assert!(e.contains("2 kart takılı"), "{e}");
+        // Açılamayan ikinci yuva da kart sayılır.
+        assert!(yuva_sec(&[yuva(&[("1", true)]), YuvaOzeti::default()], &bos).is_err());
+        assert!(yuva_sec(&[], &bos).is_err());
+        assert!(yuva_sec(&[YuvaOzeti::default()], &bos).is_err());
+    }
+
+    #[test]
+    fn pin_hakki_azsa_denenmez() {
+        let im = avukat("1");
+        let t = |f| TokenInfo { label: "AKIS".into(), flags: f, ..Default::default() };
+        assert!(pin_denenebilir(&t(0), &im).is_ok());
+        assert!(pin_denenebilir(&t(CKF_USER_PIN_LOCKED), &im).unwrap_err().contains("kilitli"));
+        assert!(pin_denenebilir(&t(CKF_USER_PIN_FINAL_TRY), &im).unwrap_err().contains("SON PIN"));
+        assert!(pin_denenebilir(&t(CKF_USER_PIN_COUNT_LOW), &im).is_err());
+    }
+
+    #[test]
+    fn pin_red_onekli_hata_taninir() {
+        assert!(pin_reddedildi_mi(&format!("E-imza: {PIN_RED_ONEKI}Av. X: PIN yanlış")));
+        assert!(!pin_reddedildi_mi("Av. X'in kartı bulunamadı"));
+    }
+
+    #[test]
+    fn tray_sertifikasi_karttakiyle_eslesir() {
+        let k = |yuva, seri: &str, cn: &str, tckn: &str| KartSertifikasi {
+            yuva,
+            seri: Some(seri.into()),
+            cn: Some(cn.into()),
+            tckn: Some(tckn.into()),
+            imza_icin: true,
+            ..Default::default()
+        };
+        let kartlar = vec![k(0, "10", "AYŞE YILMAZ", "11111111110"), k(1, "20", "MEHMET  KAYA", "22222222220")];
+        assert_eq!(seri_eslestir(Some("22222222220"), None, &kartlar), Some("20".into()));
+        assert_eq!(seri_eslestir(None, Some("mehmet kaya"), &kartlar), Some("20".into()));
+        assert_eq!(seri_eslestir(Some("33333333330"), Some("Ali Veli"), &kartlar), None);
+        // Aynı adla iki farklı seri: belirsiz.
+        let iki = vec![k(0, "10", "ALİ VELİ", ""), k(1, "11", "ALİ VELİ", "")];
+        assert_eq!(seri_eslestir(None, Some("ALİ VELİ"), &iki), None);
     }
 }

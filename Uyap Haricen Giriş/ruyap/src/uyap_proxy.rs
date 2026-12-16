@@ -241,6 +241,8 @@ pub const DROP_REQUEST: &[&str] = &[
     "x-forwarded-host",
     "x-forwarded-proto",
     "x-uyap-local-token",
+    // Çok avukatlı oturum: tarayıcının avukat seçimi (bizim başlığımız; UYAP'a gitmez).
+    "x-cu-avukat",
 ];
 
 pub const DROP_RESPONSE: &[&str] = &[
@@ -285,7 +287,35 @@ pub fn kesilen_uc_yaniti(path: &str) -> Option<(u16, HashMap<String, String>, Ve
     }
 }
 
-pub static GW: Lazy<Mutex<Option<Arc<GatewaySession>>>> = Lazy::new(|| Mutex::new(None));
+// ── Avukat oturumları (çok avukat, 13.12.2026) ─────────────────────────────────────────────────────
+//
+// Eskiden tek `GW` (tek PIN, tek sertifika, tek çerez kavanozu) vardı. Artık her e-imza avukatının kendi oturumu var;
+// anahtar UYAP avukat kimliği (`get_avukat_id.ajx`), ilk girişten önce geçici bir ad (`varsayilan`, `gecici-N`).
+// `get_gw()` "varsayılan avukat"ı verir: eski çağıranlar değişmeden çalışır. Avukatlar arası ortak hız sınırı yok
+// (kullanıcı kararı); toplu işlerin kendi 3–4 sn beklemesi sürer.
+
+/// Varsayılan avukat oturumunun ilk girişten önceki anahtarı (`configure`).
+pub const VARSAYILAN_ANAHTAR: &str = "varsayilan";
+
+#[derive(Default)]
+struct OturumListesi {
+    /// Eklenme sırasıyla (anahtar, oturum).
+    oturumlar: Vec<(String, Arc<GatewaySession>)>,
+    /// Varsayılan avukatın anahtarı.
+    varsayilan: Option<String>,
+}
+
+impl OturumListesi {
+    fn bul(&self, anahtar: &str) -> Option<Arc<GatewaySession>> {
+        self.oturumlar.iter().find(|(k, _)| k == anahtar).map(|(_, s)| s.clone())
+    }
+}
+
+static OTURUMLAR: Lazy<Mutex<OturumListesi>> = Lazy::new(|| Mutex::new(OturumListesi::default()));
+/// `configure`'daki TLS doğrulama kararı; çalışırken eklenen avukat oturumları da aynısını kullanır.
+static VERIFY_SSL: AtomicBool = AtomicBool::new(true);
+static GECICI_ANAHTAR_NO: AtomicU64 = AtomicU64::new(1);
+
 pub static IDLE_INTERVAL: AtomicU64 = AtomicU64::new(5);
 pub static GW_USER: Lazy<Mutex<String>> =
     Lazy::new(|| Mutex::new(std::env::var("GW_USER").unwrap_or_else(|_| "uyap".into())));
@@ -294,29 +324,68 @@ pub static GW_PASS: Lazy<Mutex<Option<String>>> =
 pub static GW_LOCAL_TOKEN: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 pub static GW_LAN_TICKET: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 
-/// Son geçici UYAP giriş hatası (e-imza istemcisi hazır değil, kart takılı değil, UYAP'a ulaşılamadı).
-/// Kontrol Ekranı durum satırı için; başarılı girişte temizlenir. 2026-11-16.
-pub static SON_GECICI_HATA: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
-/// Son geçici giriş hatasının zamanı: imza sonrası hatalar da geçici sayıldığından her deneme karta imza attırır ve
-/// UYAP'a istek gönderir; keepalive (5 sn) ve gelen istekler bu süreden sık yeniden giriş denemez. 01.12.2026.
-static SON_GECICI_DENEME: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+/// Geçici giriş hatasından sonra yeniden deneme aralığı: imza sonrası hatalar da geçici sayıldığından her deneme karta
+/// imza attırır ve UYAP'a istek gönderir; keepalive (5 sn) ve gelen istekler bu süreden sık yeniden giriş denemez
+/// (01.12.2026). Durum artık oturum başına (`GatewaySession::gecici_hata/gecici_deneme`).
 const GECICI_DENEME_ARALIGI: Duration = Duration::from_secs(20);
 
-/// Paylaşım başlarken UYAP oturumunu hemen açar (ilk sayfa isteğini beklemez): kullanıcı "Bağlantı kuruldu"yu
+/// Varsayılan avukatın son geçici UYAP giriş hatası (e-imza istemcisi hazır değil, kart takılı değil, UYAP'a
+/// ulaşılamadı). Kontrol Ekranı durum satırı için (eski `SON_GECICI_HATA`'nın yerine). 2026-11-16.
+pub fn son_gecici_hata() -> Option<String> {
+    get_gw().and_then(|g| g.gecici_hata.lock().clone())
+}
+
+/// Paylaşım başlarken UYAP oturumlarını hemen açar (ilk sayfa isteğini beklemez): kullanıcı "Bağlantı kuruldu"yu
 /// ya da hatayı hemen görür. Geçici hatada 20 sn arayla yeniden dener; PIN hatası kapıyı kilitleyince durur.
+/// Varsayılan avukat burada, diğerleri ayrı görevlerde (girişler `perform_login` içinde yine birer birer yürür).
 /// Paylaşımın tokio çalışma zamanında koşar; paylaşım durunca görev de düşer.
 pub async fn oturumu_hemen_ac() {
-    *SON_GECICI_HATA.lock() = None;
-    *SON_GECICI_DENEME.lock() = None;
+    *PAYLASIM_CALISMA_ZAMANI.lock() = tokio::runtime::Handle::try_current().ok();
+    let varsayilan = get_gw();
+    for (_, s) in avukat_oturumlari() {
+        s.gecici_sifirla();
+    }
     tokio::time::sleep(Duration::from_millis(500)).await;
     println!("paylaşım adımı: UYAP oturumu açılıyor");
+    for (anahtar, s) in avukat_oturumlari() {
+        if varsayilan.as_ref().is_some_and(|v| Arc::ptr_eq(v, &s)) {
+            continue;
+        }
+        tokio::spawn(async move {
+            println!("paylaşım adımı: avukat oturumu açılıyor ({anahtar})");
+            oturum_acma_dongusu(s).await;
+        });
+    }
+    let Some(gw) = varsayilan else {
+        println!("paylaşım adımı: UYAP ağ geçidi yok, oturum açılmadı");
+        return;
+    };
+    oturum_acma_dongusu(gw).await;
+}
+
+/// Paylaşımın tokio çalışma zamanı (oturumu_hemen_ac yazar): masaüstünden paylaşım sürerken eklenen avukatın oturumu
+/// bu çalışma zamanında açılır (oturumun HTTP bağlantıları paylaşımla aynı yerde yaşasın). Çok avukatlı oturum, aşama 7.
+static PAYLASIM_CALISMA_ZAMANI: Lazy<Mutex<Option<tokio::runtime::Handle>>> = Lazy::new(|| Mutex::new(None));
+
+/// Paylaşım sürerken eklenen avukatın oturumunu arka planda açar (girişler yine birer birer). Paylaşım yoksa false:
+/// oturum, paylaşım başlayınca `oturumu_hemen_ac` ile açılır.
+pub fn avukat_oturumunu_baslat(s: Arc<GatewaySession>) -> bool {
+    let Some(h) = PAYLASIM_CALISMA_ZAMANI.lock().clone() else { return false };
+    h.spawn(async move {
+        s.gecici_sifirla();
+        oturum_acma_dongusu(s).await;
+    });
+    true
+}
+
+async fn oturum_acma_dongusu(gw: Arc<GatewaySession>) {
     loop {
-        let Some(gw) = get_gw() else {
-            println!("paylaşım adımı: UYAP ağ geçidi yok, oturum açılmadı");
-            return;
-        };
         if let Err(e) = gw.check_giris_kapisi() {
             println!("paylaşım adımı: giriş kapısı kapalı, oturum açılmadı ({e})");
+            return;
+        }
+        // Oturum listeden kaldırıldıysa uğraşma.
+        if gw.liste_anahtari().is_none() {
             return;
         }
         match gw.ensure_alive().await {
@@ -327,8 +396,106 @@ pub async fn oturumu_hemen_ac() {
     }
 }
 
+/// Varsayılan avukatın oturumu (eski tek oturumlu çağıranlar için).
 pub fn get_gw() -> Option<Arc<GatewaySession>> {
-    GW.lock().clone()
+    let l = OTURUMLAR.lock();
+    l.varsayilan.as_deref().and_then(|k| l.bul(k))
+}
+
+/// Anahtarı (UYAP avukat kimliği ya da geçici ad) verilen avukatın oturumu.
+pub fn get_gw_avukat(anahtar: &str) -> Option<Arc<GatewaySession>> {
+    OTURUMLAR.lock().bul(anahtar.trim())
+}
+
+/// Avukat anahtarı verilmişse o avukatın oturumu (yoksa None: başka avukata düşülmez), verilmemişse varsayılan.
+pub fn gw_sec(avukat: Option<&str>) -> Option<Arc<GatewaySession>> {
+    match avukat.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => get_gw_avukat(a),
+        None => get_gw(),
+    }
+}
+
+/// Bütün avukat oturumları, eklenme sırasıyla: (anahtar, oturum).
+pub fn avukat_oturumlari() -> Vec<(String, Arc<GatewaySession>)> {
+    OTURUMLAR.lock().oturumlar.clone()
+}
+
+/// Varsayılan avukatın anahtarı.
+pub fn varsayilan_avukat_anahtari() -> Option<String> {
+    OTURUMLAR.lock().varsayilan.clone()
+}
+
+/// Çalışırken yeni bir avukat oturumu ekler (PIN yalnız bellekte). Anahtar verilmezse geçici bir ad alır; ilk başarılı
+/// girişte UYAP avukat kimliğine çevrilir. Henüz varsayılan yoksa bu oturum varsayılan olur. Oturum açmayı başlatmaz:
+/// çağıran `ensure_alive()` çağırır (girişler yine birer birer).
+pub fn avukat_oturumu_ekle(
+    anahtar: Option<&str>,
+    pin: &str,
+    cert_id: Option<&str>,
+    sertifika_seri: Option<&str>,
+) -> Result<Arc<GatewaySession>, String> {
+    let bos = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let anahtar = bos(anahtar)
+        .unwrap_or_else(|| format!("gecici-{}", GECICI_ANAHTAR_NO.fetch_add(1, Ordering::Relaxed)));
+    let mut l = OTURUMLAR.lock();
+    if l.bul(&anahtar).is_some() {
+        return Err(format!("Bu avukat için zaten bir oturum var ({anahtar})."));
+    }
+    let session = Arc::new(GatewaySession::new(
+        LoginArgs { pin: bos(Some(pin)), cert_id: bos(cert_id), sertifika_seri: bos(sertifika_seri) },
+        VERIFY_SSL.load(Ordering::Relaxed),
+    ));
+    *session.anahtar.lock() = anahtar.clone();
+    l.oturumlar.push((anahtar.clone(), session.clone()));
+    if l.varsayilan.is_none() {
+        l.varsayilan = Some(anahtar);
+    }
+    Ok(session)
+}
+
+/// Avukat oturumunu kaldırır (PIN bellekten düşer). Varsayılan kaldırılırsa sıradaki varsayılan olur.
+pub fn avukat_oturumu_kaldir(anahtar: &str) -> bool {
+    let mut l = OTURUMLAR.lock();
+    let once = l.oturumlar.len();
+    l.oturumlar.retain(|(k, _)| k != anahtar);
+    let kalkti = l.oturumlar.len() != once;
+    if kalkti && l.varsayilan.as_deref() == Some(anahtar) {
+        l.varsayilan = l.oturumlar.first().map(|(k, _)| k.clone());
+    }
+    kalkti
+}
+
+/// Varsayılan avukatı değiştirir (anahtar listede olmalı).
+pub fn varsayilan_avukati_sec(anahtar: &str) -> bool {
+    let mut l = OTURUMLAR.lock();
+    if l.bul(anahtar).is_none() {
+        return false;
+    }
+    l.varsayilan = Some(anahtar.to_string());
+    true
+}
+
+/// Oturumun listedeki anahtarını yenisiyle değiştirir (ilk girişte geçici ad → UYAP avukat kimliği). Aynı anahtarla
+/// başka oturum varsa (aynı avukat iki kez eklenmiş) değiştirmez. Döner: değişti mi.
+fn oturum_anahtarini_degistir(oturum: &GatewaySession, yeni: &str) -> bool {
+    let mut l = OTURUMLAR.lock();
+    let Some(i) = l.oturumlar.iter().position(|(_, s)| std::ptr::eq(Arc::as_ptr(s), oturum)) else {
+        return false;
+    };
+    let eski = l.oturumlar[i].0.clone();
+    if eski == yeni {
+        return false;
+    }
+    if l.bul(yeni).is_some() {
+        println!("[!] Avukat {yeni} için zaten bir oturum var; '{eski}' oturumunun anahtarı değiştirilmedi.");
+        return false;
+    }
+    l.oturumlar[i].0 = yeni.to_string();
+    if l.varsayilan.as_deref() == Some(eski.as_str()) {
+        l.varsayilan = Some(yeni.to_string());
+    }
+    *oturum.anahtar.lock() = yeni.to_string();
+    true
 }
 
 pub fn set_gw_lan_ticket(ticket: Option<String>) {
@@ -337,8 +504,11 @@ pub fn set_gw_lan_ticket(ticket: Option<String>) {
 
 #[derive(Debug, Clone)]
 pub struct LoginArgs {
+    /// Yalnız bellekte; diske yazılmaz.
     pub pin: Option<String>,
     pub cert_id: Option<String>,
+    /// Kart sertifikasının seri numarası (ondalık), biliniyorsa: PKCS#11 imzasında kart bununla seçilir.
+    pub sertifika_seri: Option<String>,
 }
 
 pub struct GatewaySession {
@@ -350,7 +520,19 @@ pub struct GatewaySession {
     pub lock: AsyncMutex<()>,
     pub last_request_ts: Mutex<Instant>,
     pub logged_in: AtomicBool,
+    /// Kalıcı kilit (PIN reddedildi / kimlik tutmadı): yalnız bu avukatın oturumu; kendiliğinden yeniden denenmez.
     pub giris_hatasi: Mutex<Option<String>>,
+    /// Oturum listesindeki anahtar (bkz. [`avukat_oturumlari`]).
+    pub anahtar: Mutex<String>,
+    /// Son başarılı girişte öğrenilen UYAP avukat kimliği.
+    pub uyap_avukat_id: Mutex<Option<String>>,
+    /// Kart sertifikası seri numarası (ondalık): `login_args`'tan ya da girişte öğrenilir.
+    pub sertifika_seri: Mutex<Option<String>>,
+    pub avukat_adi: Mutex<Option<String>>,
+    pub tckn: Mutex<Option<String>>,
+    /// Son geçici giriş hatası ve zamanı (oturum başına; eskiden global `SON_GECICI_HATA/DENEME`).
+    pub gecici_hata: Mutex<Option<String>>,
+    gecici_deneme: Mutex<Option<Instant>>,
 }
 
 impl GatewaySession {
@@ -368,6 +550,7 @@ impl GatewaySession {
             .expect("reqwest client build");
         Self {
             cert_id: Mutex::new(login_args.cert_id.clone()),
+            sertifika_seri: Mutex::new(login_args.sertifika_seri.clone()),
             login_args,
             verify_ssl,
             jar,
@@ -376,11 +559,66 @@ impl GatewaySession {
             last_request_ts: Mutex::new(Instant::now()),
             logged_in: AtomicBool::new(false),
             giris_hatasi: Mutex::new(None),
+            anahtar: Mutex::new(VARSAYILAN_ANAHTAR.to_string()),
+            uyap_avukat_id: Mutex::new(None),
+            avukat_adi: Mutex::new(None),
+            tckn: Mutex::new(None),
+            gecici_hata: Mutex::new(None),
+            gecici_deneme: Mutex::new(None),
         }
     }
 
     pub fn touch(&self) {
         *self.last_request_ts.lock() = Instant::now();
+    }
+
+    /// Oturum hâlâ listede mi; öyleyse anahtarı.
+    pub fn liste_anahtari(&self) -> Option<String> {
+        OTURUMLAR
+            .lock()
+            .oturumlar
+            .iter()
+            .find(|(_, s)| std::ptr::eq(Arc::as_ptr(s), self))
+            .map(|(k, _)| k.clone())
+    }
+
+    pub fn gecici_sifirla(&self) {
+        *self.gecici_hata.lock() = None;
+        *self.gecici_deneme.lock() = None;
+    }
+
+    /// Bu oturumun PKCS#11 imzacısı: kart sertifika seri numarasıyla seçilir.
+    pub fn imzaci(&self) -> crate::udf_signer::Imzaci {
+        crate::udf_signer::Imzaci {
+            seri: self.sertifika_seri.lock().clone(),
+            sertifika_id: self.cert_id.lock().clone(),
+            ad: self.avukat_adi.lock().clone(),
+        }
+    }
+
+    /// Belgeyi bu avukatın kartıyla imzalar. Oturum kilitliyse (önceki yanlış PIN) karta hiç gidilmez; kart PIN'i
+    /// reddederse yalnız bu avukatın oturumu kilitlenir (kendiliğinden yeniden denenmez, öbür avukatlar etkilenmez).
+    pub async fn belge_imzala(&self, belge: Vec<u8>, ad: String) -> Result<Vec<u8>, String> {
+        self.check_giris_kapisi()?;
+        let pin = self.login_args.pin.clone().unwrap_or_default();
+        let imzaci = self.imzaci();
+        let sonuc = tokio::task::spawn_blocking(move || crate::udf_signer::sign_document(&belge, &ad, &imzaci, &pin))
+            .await
+            .map_err(|e| format!("İmzalama tamamlanamadı: {e}"))?;
+        match sonuc {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                if crate::udf_signer::pin_reddedildi_mi(&e.0) {
+                    let kilit = format!(
+                        "{} Bu avukatla giriş ve imza durduruldu; PIN'i düzeltip oturumu yeniden başlatın.",
+                        e.0.replace(crate::udf_signer::PIN_RED_ONEKI, "")
+                    );
+                    println!("[!] E-imza PIN'i reddedildi, avukat oturumu kilitlendi ({}): {kilit}", self.anahtar.lock());
+                    *self.giris_hatasi.lock() = Some(kilit);
+                }
+                Err(e.0)
+            }
+        }
     }
 
     pub fn check_giris_kapisi(&self) -> Result<(), String> {
@@ -417,23 +655,49 @@ impl GatewaySession {
         let login_args = self.login_args.clone();
         let verify_ssl = self.verify_ssl;
         let cert_id = self.cert_id.lock().clone();
+        let sertifika_seri = self.sertifika_seri.lock().clone();
+        let tckn = self.tckn.lock().clone();
 
-        let (cookies, used_cert_id) = tokio::task::spawn_blocking(move || {
+        let (cookies, kimlik) = tokio::task::spawn_blocking(move || {
             let args = uyap_login::LoginArgs {
                 pin: login_args.pin.clone().unwrap_or_default(),
                 cert_id: login_args.cert_id.clone(),
+                sertifika_seri,
+                tckn,
                 ..Default::default()
             };
-            let (session, used_id) =
+            let (session, kimlik) =
                 uyap_login::perform_login(&args, verify_ssl, cert_id.as_deref())?;
             let cookies = session.cookies.lock().unwrap().clone();
-            Ok::<_, String>((cookies, used_id))
+            Ok::<_, String>((cookies, kimlik))
         })
         .await
         .map_err(|e| format!("Giris hatasi: {}", e))?
         .map_err(|e| format!("Giris hatasi: {}", e))?;
 
-        *self.cert_id.lock() = Some(used_cert_id);
+        // Kimlik denetimi: bu oturum daha önce başka bir avukatla açıldıysa yeni çerezler kullanılmaz (kart/okuyucu
+        // değişmiş olabilir; A'nın işleri B'nin oturumuyla gitmesin). Kalıcı hata → oturum kilitlenir.
+        if let Some(onceki) = self.uyap_avukat_id.lock().clone() {
+            if onceki != kimlik.uyap_avukat_id {
+                return Err(format!(
+                    "Giris hatasi: bu oturum UYAP avukat kimliği {onceki} ile açılmıştı, yeni giriş {} ile yapıldı; \
+                     yanlış avukat adına işlem yapılmasın diye oturum kullanılmadı",
+                    kimlik.uyap_avukat_id
+                ));
+            }
+        }
+        *self.cert_id.lock() = Some(kimlik.sertifika_id.clone());
+        *self.uyap_avukat_id.lock() = Some(kimlik.uyap_avukat_id.clone());
+        if kimlik.seri.is_some() {
+            *self.sertifika_seri.lock() = kimlik.seri.clone();
+        }
+        if !kimlik.ad.is_empty() {
+            *self.avukat_adi.lock() = Some(kimlik.ad.clone());
+        }
+        if kimlik.tckn.is_some() {
+            *self.tckn.lock() = kimlik.tckn.clone();
+        }
+        oturum_anahtarini_degistir(self, &kimlik.uyap_avukat_id);
         let uyap_url = url::Url::parse(UYAP_BASE).unwrap();
         for c in cookies {
             let d = if c.domain.is_empty() {
@@ -468,8 +732,8 @@ impl GatewaySession {
         if self.logged_in.load(Ordering::SeqCst) && self._probe().await {
             return Ok(());
         }
-        if SON_GECICI_DENEME.lock().is_some_and(|t| t.elapsed() < GECICI_DENEME_ARALIGI) {
-            let e = SON_GECICI_HATA.lock().clone().unwrap_or_else(|| "UYAP girişi şimdilik yapılamadı".into());
+        if self.gecici_deneme.lock().is_some_and(|t| t.elapsed() < GECICI_DENEME_ARALIGI) {
+            let e = self.gecici_hata.lock().clone().unwrap_or_else(|| "UYAP girişi şimdilik yapılamadı".into());
             return Err(e);
         }
         println!("[*] Oturum yok/koptu — e-imza ile yeniden giriş yapılıyor...");
@@ -479,8 +743,8 @@ impl GatewaySession {
             // E-imza istemcisi hazır değil / kart takılı değil / UYAP'a ulaşılamadı gibi hatalar bir sonraki
             // istekte yeniden denenir (Armonia: istemci açılıştan ~20-30 sn sonra hazır olur). 2026-11-14.
             if e.contains(uyap_login::GECICI_HATA) {
-                *SON_GECICI_DENEME.lock() = Some(Instant::now());
-                *SON_GECICI_HATA.lock() = Some(e.replace(uyap_login::GECICI_HATA, "").replace("Giris hatasi: ", ""));
+                *self.gecici_deneme.lock() = Some(Instant::now());
+                *self.gecici_hata.lock() = Some(e.replace(uyap_login::GECICI_HATA, "").replace("Giris hatasi: ", ""));
                 println!("[!] UYAP girişi şimdilik yapılamadı: {}", e.replace(uyap_login::GECICI_HATA, ""));
                 return Err(e.replace(uyap_login::GECICI_HATA, ""));
             }
@@ -492,9 +756,8 @@ impl GatewaySession {
             *self.giris_hatasi.lock() = Some(e.clone());
             return Err(e);
         }
-        *SON_GECICI_HATA.lock() = None;
-        *SON_GECICI_DENEME.lock() = None;
-        println!("[+] Oturum hazır.");
+        self.gecici_sifirla();
+        println!("[+] Oturum hazır ({}).", self.anahtar.lock());
         Ok(())
     }
 }
@@ -1363,9 +1626,13 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         try {
             const buf = new Uint8Array(await file.arrayBuffer());
             const url = SIGN_ENDPOINT + '?name=' + encodeURIComponent(file.name);
+            // Çok avukatlı oturum (14.12.2026): belge, UYAP ekranının açık olduğu avukatın (cu_avukat çerezi) kartıyla
+            // imzalanır; başlık bu avukatı açıkça bildirir (oturumu yoksa vekil sunucu reddeder, başka karta düşmez).
+            const avm = document.cookie.match(/(?:^|;\s*)cu_avukat=([^;]*)/);
+            const avBaslik = avm && avm[1] ? { 'X-CU-Avukat': decodeURIComponent(avm[1]) } : {};
             const resp = await window.fetch(url, {
                 method: 'POST', body: buf,
-                headers: { 'Content-Type': 'application/octet-stream' }
+                headers: Object.assign({ 'Content-Type': 'application/octet-stream' }, avBaslik)
             });
             if (!resp.ok) {
                 let msg = 'İmzalama başarısız (' + resp.status + ').';
@@ -4075,7 +4342,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
     // S=useRef(#searchId), D=useRef(#mainSearchArea). Kancalar S ref'inden geriye sayılarak bulunur;
     // yapı tutmazsa hiçbir şey yapılmaz (UYAP güncellenmiş olabilir) ve kullanıcıya söylenir.
     const KART_ALANLARI = ['dosyaId', 'dosyaNo', 'birimId', 'birimAdi', 'dosyaTurKod', 'dosyaTurKodAciklama',
-                           'dosyaDurum', 'dosyaDurumKod', 'birimTuru3'];
+                           'dosyaDurum', 'dosyaDurumKod', 'birimTuru3', 'birimTuru2'];
     function kartAlanlari(d) {
         const o = {};
         KART_ALANLARI.forEach(function(k) { if (d[k] !== undefined && d[k] !== null) o[k] = d[k]; });
@@ -4171,6 +4438,13 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         try {
             if (sakli[String(dosya.birimId)]) {
                 const k = await dene(sakli[String(dosya.birimId)]);
+                if (k) return k;
+            }
+            // UYAP'ın duruşma listesi birimin doğru mahkeme türü kodunu verir (birimTuru2, ör. asliye hukuk 0920;
+            // turu3 0992 aramada tutmuyordu, 15.12.2026): biliniyorsa yargı birimleri listesi istenmeden önce o denenir.
+            const bt2v = String(dosya.birimTuru2 || '');
+            if (/^\d{4}$/.test(bt2v) && bt2v !== sakli[String(dosya.birimId)]) {
+                const k = await dene(bt2v);
                 if (k) return k;
             }
             const a = await bt2Adaylari({ birimTuru3: dosya.birimTuru3 });
@@ -5365,8 +5639,11 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
 
         ilerle('E-imzalanıyor…');
         const ad = String(d.dosyaNo || 'dosya').replace(/\//g, '_') + adEki;
+        // Çok avukatlı oturum (14.12.2026): imza ve gönderim, talebin hazırlandığı UYAP oturumunun avukatıyla (cu_avukat).
+        const avm = document.cookie.match(/(?:^|;\s*)cu_avukat=([^;]*)/);
+        const avBaslik = avm && avm[1] ? { 'X-CU-Avukat': decodeURIComponent(avm[1]) } : {};
         const sr = await hamFetch('/__uyap_agent__/sign_udf?name=' + encodeURIComponent(ad + '.udf'), {
-            method: 'POST', body: udf, headers: { 'Content-Type': 'application/octet-stream' } });
+            method: 'POST', body: udf, headers: Object.assign({ 'Content-Type': 'application/octet-stream' }, avBaslik) });
         if (!sr.ok) {
             let m = 'İmzalama başarısız (' + sr.status + ').';
             try { const j = await sr.json(); if (j && j.error) m = j.error; } catch (e) {}
@@ -5397,7 +5674,7 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
         fd.append('talepBilgileri', talepBilgileri);
         let gr, sonuc = null;
         for (let deneme = 1; ; deneme++) {
-            gr = await hamFetch('/avukatIcraTalepEvrakiGonder.ajx', { method: 'POST', body: fd });
+            gr = await hamFetch('/avukatIcraTalepEvrakiGonder.ajx', { method: 'POST', body: fd, headers: avBaslik });
             sonuc = null;
             try { sonuc = await gr.json(); } catch (e) {}
             // Yalnız "eş zamanlı sorgulama" reddinde yeniden gönderilir: UYAP o istekte hiçbir şey işlememiştir.
@@ -6362,7 +6639,9 @@ const _EK_BETIK_DOSYALARI: &[&str] = &[
 ];
 // armonia-renk.css: UYAP stilindeki lacivert/gri renkleri tema değişkenlerimize bağlayan, araclar/renk_uret.py ile
 // üretilen katman (2026-11-14). tema.css'ten önce gelir: elle ince ayarlar eşit özgüllükte kazanır.
-const _STIL_DOSYALARI: &[&str] = &["armonia-renk.css", "tema.css", "mobil.css"];
+// bicim.css (13.12.2026): UYAP öğelerinin biçimi (köşe, yükseklik, yazı ölçüsü), simge.css: UYAP simgeleri yerine
+// kendi simge setimiz (araclar/simge_uret.mjs). Bütün temalarda geçerli; mobil.css en sonda kalır.
+const _STIL_DOSYALARI: &[&str] = &["armonia-renk.css", "tema.css", "bicim.css", "simge.css", "mobil.css"];
 
 static _EK_BETIK_ONBELLEK: Lazy<Vec<String>> = Lazy::new(_yukle_ek_betik_metinleri);
 static _TEMA_CSS_ONBELLEK: Lazy<String> = Lazy::new(_yukle_tema_css);
@@ -7512,6 +7791,34 @@ pub async fn _keepalive_loop(session: Arc<GatewaySession>, idle_interval: u64) {
     }
 }
 
+/// Bütün avukat oturumlarını canlı tutar (çok avukat). Her oturumun boşta kalma süresi, girişi ve kilidi ayrıdır:
+/// PIN'i reddedilen (kilitli) oturum atlanır, ötekiler sürer. Avukatlar arası ek bekleme yok.
+pub async fn _keepalive_hepsi(idle_interval: u64) {
+    let mut durduruldu: HashSet<usize> = HashSet::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(idle_interval)).await;
+        for (anahtar, session) in avukat_oturumlari() {
+            let kimlik = Arc::as_ptr(&session) as usize;
+            if session.giris_hatasi.lock().is_some() {
+                if durduruldu.insert(kimlik) {
+                    println!("[!] {anahtar}: otomatik giriş denemeleri durduruldu; yeniden denemek için oturumu yeniden başlatın.");
+                }
+                continue;
+            }
+            if session.last_request_ts.lock().elapsed() < Duration::from_secs(idle_interval) {
+                continue;
+            }
+            let res = {
+                let _guard = crate::runtime::batch_write().await;
+                session.ensure_alive().await
+            };
+            if let Err(e) = res {
+                println!("[!] Keepalive hatası ({anahtar}): {}", e);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct AppRuntimeState {
     is_lan_tls: bool,
@@ -8173,6 +8480,38 @@ async fn proxy_handler(
             .unwrap();
     }
 
+    // Çevrimdışı mod (14.12.2026): kendi kabuk sayfamız; çevrimdışıyken UYAP'a, UYAP işlerine ve kapıya hiçbir istek
+    // gitmez (sayfa açılışı kabuğa yönlenir, öbür istekler açıklamalı 503 alır).
+    if full_path == "__cu__/cevrimdisi" {
+        return _cevrimdisi_kabugu();
+    }
+    if full_path == "__cu__/cevrimdisi_durum" {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .body(Body::from(serde_json::json!({"cevrimdisi": cevrimdisi_mi()}).to_string()))
+            .unwrap();
+    }
+    if cevrimdisi_mi() {
+        let html = req_headers_axum.get("accept").and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/html"));
+        if method == axum::http::Method::GET && html {
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header("Location", "/__cu__/cevrimdisi")
+                .header("Cache-Control", "no-store")
+                .body(Body::empty())
+                .unwrap();
+        }
+        let m = "Çevrimdışı mod: UYAP bağlantısı yok. Bu işlem için UYAP'a bağlanın (E-imza PIN'i ve \"Bağlantıyı paylaş\").";
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .body(Body::from(serde_json::json!({"ok": false, "cevrimdisi": true, "error": m, "detail": m, "hata": m}).to_string()))
+            .unwrap();
+    }
+
     if is_gecit_path(&full_path) {
         let headers_dict: HashMap<String, String> = req_headers_axum
             .iter()
@@ -8188,14 +8527,30 @@ async fn proxy_handler(
         return tuple_to_axum_response(status, out_headers, out_body);
     }
 
+    // Çok avukatlı oturum (aşama 4–5, 14.12.2026): isteğin avukatı — X-CU-Avukat başlığı (bağlı dosyanın avukatı), yoksa
+    // cu_avukat çerezi (üst çubuktaki avukat çipi), yoksa varsayılan; yalnız çalışanın yetkili olduğu avukatlar.
+    // Tek avukatlı büroda Ok(None): varsayılan oturum, veritabanına bakılmaz.
+    let avukat_sec = istek_avukati_coz(&req_headers_axum, hesap.as_deref()).await;
+    let acik_istenen = req_headers_axum.get(crate::avukat_veri::AVUKAT_BASLIGI).is_some_and(|v| !v.as_bytes().trim_ascii().is_empty());
+    if let (Err(e), true) = (&avukat_sec, acik_istenen) {
+        // Açıkça istenen avukat kullanılamıyor: imza / gönderim başka avukata düşmesin.
+        let govde = serde_json::json!({"ok": false, "error": e, "detail": e}).to_string();
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .body(Body::from(govde))
+            .unwrap();
+    }
+
     if jobs::is_control_path(&full_path) {
         let kaynak = if _LOCAL_HOSTS.contains(&client_host.as_str()) {
             "yerel".to_string()
         } else {
             format!("LAN:{}", user)
         };
+        let avukat = avukat_sec.as_ref().ok().cloned().flatten();
         let (status, out_headers, out_body) =
-            jobs::handle_control(method.as_str(), &full_path, &query, &body, Some(&kaynak), hesap.as_deref()).await;
+            jobs::handle_control(method.as_str(), &full_path, &query, &body, Some(&kaynak), hesap.as_deref(), avukat.as_deref()).await;
         return tuple_to_axum_response(status, out_headers, out_body);
     }
 
@@ -8203,7 +8558,23 @@ async fn proxy_handler(
         return tuple_to_axum_response(status, out_headers, out_body);
     }
 
-    let gw = match get_gw() {
+    let istek_avukati = match &avukat_sec {
+        Ok(a) => a.clone(),
+        Err(e) => {
+            // Çalışanın yetkili olduğu bir avukatın oturumu yok.
+            let html = req_headers_axum.get("accept").and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/html"));
+            if method == axum::http::Method::GET && html {
+                return _oturum_yok_sayfasi(Some(e));
+            }
+            let govde = serde_json::json!({"detail": e}).to_string();
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body(Body::from(govde))
+                .unwrap();
+        }
+    };
+    let gw = match gw_sec(istek_avukati.as_deref()) {
         Some(g) => g,
         None => {
             return Response::builder()
@@ -8305,7 +8676,7 @@ async fn proxy_handler(
     // Portaldan gönderilen talep Taleplerim'e düşer (07.12.2026; UYAP'a ek istek atılmaz, bkz. portal_talep).
     {
         let istek_turu = req_headers_axum.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
-        crate::portal_talep::yakala(&full_path, method.as_str(), status, istek_turu, &body, &resp_bytes, hesap.clone());
+        crate::portal_talep::yakala(&full_path, method.as_str(), status, istek_turu, &body, &resp_bytes, hesap.clone(), istek_avukati.clone());
         // Harcı ödenen yeni takip: "UYAP'tan alayım mı?" sorusu (12.12.2026, bkz. yeni_takip).
         crate::yeni_takip::yakala(&full_path, method.as_str(), status, istek_turu, &body, &resp_bytes, hesap.clone());
     }
@@ -8328,6 +8699,31 @@ async fn proxy_handler(
     }
 
     tuple_to_axum_response(status, out_headers, out_body)
+}
+
+/// Tarayıcı isteğinin avukatı (bkz. `avukat_veri::istek_avukati`): X-CU-Avukat başlığı, cu_avukat çerezi, varsayılan;
+/// çalışanın yetkisine göre. Tek avukatlı büroda (başlık yoksa) hemen Ok(None).
+pub async fn istek_avukati_coz(headers: &HeaderMap, hesap: Option<&str>) -> Result<Option<String>, String> {
+    let baslik = headers
+        .get(crate::avukat_veri::AVUKAT_BASLIGI)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if baslik.is_none() && !crate::avukat_veri::coklu_mu() {
+        return Ok(None);
+    }
+    let cerez = Some(extract_cookie(headers, crate::avukat_veri::AVUKAT_CEREZI)).filter(|c| !c.trim().is_empty());
+    istek_avukati_coz_metin(baslik, cerez, hesap.map(str::to_string)).await
+}
+
+/// [`istek_avukati_coz`]ın başlık / çerez değerleriyle sürümü (tünel: `office_agent`).
+pub async fn istek_avukati_coz_metin(baslik: Option<String>, cerez: Option<String>, hesap: Option<String>) -> Result<Option<String>, String> {
+    if baslik.as_deref().is_none_or(|b| b.trim().is_empty()) && !crate::avukat_veri::coklu_mu() {
+        return Ok(None);
+    }
+    tokio::task::spawn_blocking(move || crate::avukat_veri::istek_avukati(baslik.as_deref(), cerez.as_deref(), hesap.as_deref()))
+        .await
+        .map_err(|e| format!("Avukat seçimi okunamadı: {e}"))?
 }
 
 /// UYAP oturumu açık değilken UYAP giriş sayfası yerine gösterilen Çoklu UYAP sayfası.
@@ -8380,6 +8776,102 @@ button{{margin-top:8px;padding:9px 18px;border:0;border-radius:9px;background:va
     );
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .body(Body::from(html))
+        .unwrap()
+}
+
+/// Çevrimdışı mod (14.12.2026; uyap_app::cevrimdisi_baslat): UYAP'a istek gitmez, sayfalar kabukta açılır.
+static CEVRIMDISI: AtomicBool = AtomicBool::new(false);
+
+pub fn cevrimdisi_ayarla(acik: bool) {
+    CEVRIMDISI.store(acik, Ordering::SeqCst);
+}
+
+pub fn cevrimdisi_mi() -> bool {
+    CEVRIMDISI.load(Ordering::SeqCst)
+}
+
+/// Kabuk sayfasının iskeleti: UYAP sayfasının yerleşim kimlikleri (#av-sidebar-wrapper, #page-content-wrapper) kendi
+/// tasarımımızla kurulur; enjekte betikler (menü, görev çubuğu, İcra Takip Süreçleri, İş Listesi, rapor, belgeler)
+/// UYAP sayfasındaki gibi bunlara yerleşir. UYAP'ın hiçbir dosyası yüklenmez.
+const CEVRIMDISI_STIL: &str = r#"
+html,body{margin:0;height:100%}
+body.cu-cd{font:14px/1.45 Poppins,"Segoe UI",Roboto,Arial,sans-serif;background:var(--cu-t-zemin,#f4f5f2);color:var(--cu-t-yazi,#1f2421)}
+body.cu-cd #av-sidebar-wrapper{position:fixed;left:0;top:0;bottom:0;width:290px;z-index:1500;display:flex;flex-direction:column;
+  background:var(--cu-t-yuzey,#fff);border-right:1px solid var(--cu-t-kenar,#dcdfd8);overflow:hidden}
+body.cu-cd #av-sidebar-wrapper>div.sidebar-heading{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow-y:auto;padding:10px 8px}
+body.cu-cd #av-sidebar-wrapper .cu-cd-logo{display:flex;align-items:center;gap:10px;padding:6px 8px 12px;font-weight:600;font-size:16px}
+body.cu-cd #av-sidebar-wrapper ul.menu-list{list-style:none;margin:0 0 4px;padding:0}
+body.cu-cd #av-sidebar-wrapper ul.menu-list a{display:flex;align-items:center;min-height:37px;padding:7px 12px;border-radius:9px;color:inherit;text-decoration:none;font-weight:500}
+body.cu-cd #av-sidebar-wrapper ul.menu-list a:hover{background:color-mix(in srgb,var(--cu-vurgu,#3d7346) 10%,transparent)}
+body.cu-cd #av-sidebar-wrapper ul.menu-list.on a{background:color-mix(in srgb,var(--cu-vurgu,#3d7346) 16%,transparent);font-weight:600}
+body.cu-cd #page-content-wrapper{margin-left:290px;min-height:100%}
+body.cu-cd .cu-cd-serit{position:sticky;top:0;z-index:5;display:flex;gap:10px;align-items:center;min-height:var(--cu-nav-yuk,56px);box-sizing:border-box;
+  padding:8px 20px;background:var(--cu-d-uyari-zemin,#fdf3d7);color:var(--cu-d-uyari-yazi,#735507);border-bottom:1px solid var(--cu-t-kenar,#e6dcb8)}
+body.cu-cd .cu-cd-serit b{font-weight:600}
+body.cu-cd .cu-cd-ana{max-width:760px;padding:32px 28px}
+body.cu-cd .cu-cd-ana h1{font-size:19px;font-weight:600;margin:0 0 8px}
+body.cu-cd .cu-cd-ana p{margin:0 0 10px;color:color-mix(in srgb,var(--cu-t-yazi,#1f2421) 74%,var(--cu-t-yuzey,#fff))}
+body.cu-cd .cu-cd-dugmeler{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+body.cu-cd .cu-cd-dugmeler button{min-height:37px;padding:7px 13px;border-radius:9px;border:1px solid var(--cu-t-kenar,#dcdfd8);background:var(--cu-t-yuzey,#fff);
+  color:inherit;font:inherit;font-weight:500;cursor:pointer}
+body.cu-cd .cu-cd-dugmeler button:hover{border-color:var(--cu-vurgu,#3d7346)}
+body.cu-cd .cu-cd-dugmeler button:focus-visible{outline:2px solid var(--cu-vurgu,#3d7346);outline-offset:2px}
+body.cu-cd button.cu-cd-kapali{opacity:.45!important;cursor:not-allowed!important}
+@media (max-width:900px){body.cu-cd #av-sidebar-wrapper{position:static;width:auto;border-right:0;border-bottom:1px solid var(--cu-t-kenar,#dcdfd8)}
+  body.cu-cd #page-content-wrapper{margin-left:0}}
+"#;
+
+const CEVRIMDISI_GOVDE: &str = r#"<div id="root"><div id="wrapper" class="d-flex">
+<nav id="av-sidebar-wrapper" aria-label="Ana menü"><div class="sidebar-heading"><div class="sidebar-top"><div class="cu-cd-logo">Çoklu UYAP</div>
+<div class="sidebar-top-part"></div></div></div></nav>
+<div id="page-content-wrapper">
+<div class="cu-cd-serit" role="status"><b>Çevrimdışı mod</b><span>UYAP bağlantısı yok. Veriler büro veritabanındaki son kaydedilen hâliyle; UYAP'a giden işlemler kapalı.</span></div>
+<main class="cu-cd-ana" id="cu-cd-ana"><h1>Büro verileri (çevrimdışı)</h1>
+<p>Sol menüden ya da aşağıdaki düğmelerle açın. Dosya penceresinde evraklar ve büro belgeleri açılır; İş Listesi'nde iş tamamlama, not ve telefon kaydı yapılabilir.</p>
+<p>UYAP'a bağlanmak için Çoklu UYAP programında E-imza PIN'ini girip "Bağlantıyı paylaş"a basın; sayfa normal moda geçer.</p>
+<div class="cu-cd-dugmeler">
+<button type="button" data-cu-cd="icra">İcra Takip Süreçleri</button>
+<button type="button" data-cu-cd="isler">İş Listesi</button>
+<button type="button" data-cu-cd="rapor">Günlük Rapor</button>
+<button type="button" data-cu-cd="belgeler">Belgeler</button>
+</div></main>
+</div></div></div>
+<script>(function(){
+var ac={icra:'__cuIcraTakipAc',isler:'__cuIslerAc',rapor:'__cuRaporAc',belgeler:'__cuBelgelerAc'};
+document.addEventListener('click',function(ev){var b=ev.target.closest&&ev.target.closest('[data-cu-cd]');if(!b)return;
+var f=window[ac[b.getAttribute('data-cu-cd')]];if(typeof f==='function'){try{f();}catch(x){}}});
+// UYAP'a giden düğmeler soluk ve basılamaz (sunucu zaten 503 ile geri çevirir; kullanıcı basmadan görsün).
+var UYAP_ISI=/UYAP'(tan|ta|a)\b|[Ss]orgula|^E-imzala|[Hh]ac[iı]z gönder|[Hh]aczi gönder|[Tt]alep gönder|^Gönder \(|^Bankalara|^Önizle/;
+var YEREL=/Hatırlatma/;
+var KAPALI='Çevrimdışı: UYAP bağlantısı yok';
+function tara(){var l=document.querySelectorAll('button:not([data-cu-cd-bakildi])');
+for(var i=0;i<l.length;i++){var b=l[i];b.setAttribute('data-cu-cd-bakildi','');var m=(b.textContent||'').trim();
+if(!m||YEREL.test(m)||b.hasAttribute('data-cu-cd')||!UYAP_ISI.test(m))continue;
+b.disabled=true;b.setAttribute('aria-disabled','true');b.title=KAPALI;b.classList.add('cu-cd-kapali');}}
+var bekle=0;new MutationObserver(function(){if(bekle)return;bekle=setTimeout(function(){bekle=0;tara();},120);})
+.observe(document.documentElement,{childList:true,subtree:true});
+document.addEventListener('DOMContentLoaded',tara);
+// Bağlantı geri gelince (program normal moda geçti) sayfa UYAP'la açılsın.
+setInterval(function(){fetch('/__cu__/cevrimdisi_durum',{cache:'no-store',credentials:'same-origin'}).then(function(r){return r.json();})
+.then(function(j){if(j&&j.cevrimdisi===false)location.replace('/');}).catch(function(){});},15000);
+})();</script>"#;
+
+fn _cevrimdisi_kabugu() -> Response {
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Çoklu UYAP · Çevrimdışı</title>{}<style>{}</style><script>window.__cuCevrimdisi=true;</script>{}{}</head>\
+<body class=\"cu-cd\">{}</body></html>",
+        _tema_on_eki(),
+        CEVRIMDISI_STIL,
+        INLINE_INJECT_SCRIPT,
+        _ek_betikler(),
+        CEVRIMDISI_GOVDE
+    );
+    Response::builder()
+        .status(StatusCode::OK)
         .header("Content-Type", "text/html; charset=utf-8")
         .header("Cache-Control", "no-store")
         .body(Body::from(html))
@@ -8449,12 +8941,19 @@ pub fn configure(
     let login_args = LoginArgs {
         pin: pin.map(|s| s.to_string()),
         cert_id: cert_id.map(|s| s.to_string()),
+        sertifika_seri: None,
     };
-    let session = Arc::new(GatewaySession::new(
-        login_args,
-        resolve_verify_ssl(no_verify),
-    ));
-    *GW.lock() = Some(session.clone());
+    let verify_ssl = resolve_verify_ssl(no_verify);
+    VERIFY_SSL.store(verify_ssl, Ordering::Relaxed);
+    let session = Arc::new(GatewaySession::new(login_args, verify_ssl));
+    // Varsayılan avukat oturumu yenilenir (eskisi listeden düşer); çalışırken eklenen öbür avukatlar kalır.
+    let mut l = OTURUMLAR.lock();
+    if let Some(eski) = l.varsayilan.take() {
+        l.oturumlar.retain(|(k, _)| *k != eski);
+    }
+    l.oturumlar.retain(|(k, _)| k != VARSAYILAN_ANAHTAR);
+    l.oturumlar.insert(0, (VARSAYILAN_ANAHTAR.to_string(), session.clone()));
+    l.varsayilan = Some(VARSAYILAN_ANAHTAR.to_string());
     session
 }
 
@@ -8513,8 +9012,9 @@ impl ServerHandle {
                         e
                     ),
                 }
+                let _ = session;
                 let interval = IDLE_INTERVAL.load(Ordering::Relaxed);
-                keepalive_task = Some(tokio::spawn(_keepalive_loop(session, interval)));
+                keepalive_task = Some(tokio::spawn(_keepalive_hepsi(interval)));
             }
         }
 
@@ -8788,5 +9288,72 @@ mod origin_testleri {
         assert!(!_origin_host_ayni("bozuk", "192.168.1.5:8843"));
         // Host başlığı yoksa eski davranış.
         assert!(_origin_host_ayni("http://192.168.1.5", ""));
+    }
+}
+
+#[cfg(test)]
+mod avukat_oturum_testleri {
+    use super::*;
+
+    #[test]
+    fn ekle_bul_anahtar_degistir_kaldir() {
+        let a = avukat_oturumu_ekle(Some("test-a"), "1234", Some("certA"), Some("111")).unwrap();
+        assert!(avukat_oturumu_ekle(Some("test-a"), "x", None, None).is_err());
+        assert!(Arc::ptr_eq(&get_gw_avukat("test-a").unwrap(), &a));
+        assert!(Arc::ptr_eq(&gw_sec(Some(" test-a ")).unwrap(), &a));
+        assert_eq!(a.imzaci().seri.as_deref(), Some("111"));
+        assert_eq!(a.imzaci().sertifika_id.as_deref(), Some("certA"));
+        // Bilinmeyen avukat istenirse başka oturuma düşülmez.
+        assert!(gw_sec(Some("yok-boyle")).is_none());
+
+        // İlk girişte geçici anahtar UYAP avukat kimliğine döner.
+        assert!(oturum_anahtarini_degistir(&a, "990001"));
+        assert!(get_gw_avukat("test-a").is_none());
+        assert_eq!(a.liste_anahtari().as_deref(), Some("990001"));
+
+        let b = avukat_oturumu_ekle(None, "5678", None, None).unwrap();
+        let bk = b.anahtar.lock().clone();
+        assert!(bk.starts_with("gecici-"), "{bk}");
+        // Aynı avukat ikinci kez: anahtar çakışmaz.
+        assert!(!oturum_anahtarini_degistir(&b, "990001"));
+
+        // Geçici hata ve kilit oturum başına.
+        *a.gecici_hata.lock() = Some("kart yok".into());
+        *a.giris_hatasi.lock() = Some("PIN".into());
+        assert!(b.gecici_hata.lock().is_none());
+        assert!(b.check_giris_kapisi().is_ok());
+        assert!(a.check_giris_kapisi().is_err());
+
+        assert!(avukat_oturumu_kaldir("990001"));
+        assert!(avukat_oturumu_kaldir(&bk));
+        assert!(!avukat_oturumu_kaldir(&bk));
+        assert!(a.liste_anahtari().is_none());
+    }
+
+    #[test]
+    fn kilitli_oturum_karta_gitmeden_reddeder() {
+        let s = GatewaySession::new(
+            LoginArgs { pin: Some("1234".into()), cert_id: None, sertifika_seri: Some("5".into()) },
+            true,
+        );
+        *s.giris_hatasi.lock() = Some("PIN reddedildi".into());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let e = rt.block_on(s.belge_imzala(b"PK".to_vec(), "x.udf".into())).unwrap_err();
+        assert!(e.contains("PIN reddedildi"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod cevrimdisi_kabuk_testleri {
+    #[test]
+    fn kabuk_sayfasi() {
+        let r = super::_cevrimdisi_kabugu();
+        assert_eq!(r.status(), axum::http::StatusCode::OK);
+        assert!(super::CEVRIMDISI_GOVDE.contains("id=\"av-sidebar-wrapper\"") && super::CEVRIMDISI_GOVDE.contains("id=\"page-content-wrapper\""));
+        assert!(!super::CEVRIMDISI_GOVDE.contains("uyap.gov.tr"), "UYAP'ın hiçbir dosyası yüklenmez");
+        super::cevrimdisi_ayarla(true);
+        assert!(super::cevrimdisi_mi());
+        super::cevrimdisi_ayarla(false);
+        assert!(!super::cevrimdisi_mi());
     }
 }

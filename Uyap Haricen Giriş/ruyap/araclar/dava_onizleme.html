@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Dosya penceresi önizlemesi (15.12.2026). Sunucu: `cargo test --lib icra_api::onizleme::dava_penceresi -- --ignored --nocapture`
+     (UYDURMA veriyle geçici veritabanı; canlıya ve UYAP'a dokunmaz). Adres parametreleri:
+       id     = açılacak büro dosyası (sunucu çıktısında yazar)
+       sekme  = nedir | oldu | yapilacak
+       ac     = açılacak bölümler, virgülle (ör. belgeler,durusma); ilki ekrana kaydırılır
+       tema   = armonia (açık) | koyu
+     Ekran görüntüsü: chrome --headless --window-size=1366,768 --virtual-time-budget=8000 --screenshot=<dosya> "<adres>" -->
+<html lang="tr"><head><meta charset="utf-8"><title>önizleme</title>
+<link rel="stylesheet" href="/e/armonia-renk.css">
+<link rel="stylesheet" href="/e/tema.css">
+<link rel="stylesheet" href="/e/bicim.css">
+<link rel="stylesheet" href="/e/simge.css">
+<script>
+    const P = new URLSearchParams(location.search);
+    document.documentElement.setAttribute('data-cu-tema', P.get('tema') || 'armonia');
+    window.__uyapBildirim = function(m) { console.log('BİLDİRİM', m); };
+</script>
+</head>
+<body style="margin:0">
+<div id="av-sidebar-wrapper" style="position:fixed;left:0;top:60px;width:220px;bottom:0"><div class="sidebar-top-part"></div></div>
+<div id="page-content-wrapper" style="margin-left:220px;height:100vh"></div>
+<script src="/e/icra.js"></script>
+<script src="/e/dava.js"></script>
+<script>
+(async function() {
+    const bekle = function(ms) { return new Promise(function(r) { setTimeout(r, ms); }); };
+    for (let i = 0; i < 100 && !window.__cuDosyaPenceresi; i++) await bekle(50);
+    await window.__cuDosyaPenceresi(Number(P.get('id')));
+    await bekle(800);
+    const sekme = P.get('sekme');
+    if (sekme) { const b = document.querySelector('[data-dp="' + sekme + '"]'); if (b) b.click(); await bekle(800); }
+    const ac = (P.get('ac') || '').split(',').filter(Boolean);
+    ac.forEach(function(kod) { const el = document.querySelector('.dp-bolum[data-bolum="' + kod + '"]'); if (el) el.open = true; });
+    await bekle(600);
+    if (ac.length) { const el = document.querySelector('.dp-bolum[data-bolum="' + ac[0] + '"]'); if (el) el.scrollIntoView({ block: 'start' }); }
+    document.title = 'hazır';
+})();
+</script>
+</body></html>

@@ -158,7 +158,8 @@ static BEKLEYEN: [Sutun; 7] = [
 ];
 
 /// Ortak süzgeç sütunları: (anahtar, kodlu, sınırlı seçenek).
-const ORTAK: [(&str, bool, bool); 10] = [
+const ORTAK: [(&str, bool, bool); 11] = [
+    ("avukat", true, false),
     ("birim", false, false),
     ("dosya_no", false, true),
     ("alacakli", false, true),
@@ -339,6 +340,9 @@ pub struct Satir {
     pub anahtar: String,
     /// Taleplerim satırının günlük iş raporu için bağları ([`crate::gunluk_rapor`]). Öteki görünümlerde `None`.
     pub bag: Option<Box<TalepBag>>,
+    /// Dosyada vekil olan avukatlarımız (`avukat.id`; çok avukatlı oturum) ve görünen adları (sıralama, rapor).
+    pub avukatlar: Vec<i64>,
+    pub avukat_ad: String,
 }
 
 /// Taleplerim satırının günlük iş raporu için bağları: hangi evraklar, hangi gönderim kaydı, kim.
@@ -745,6 +749,8 @@ pub fn satir_kur(h: &Ham, d: &DosyaBilgi, bugun: NaiveDate) -> (Satir, Option<Sa
         ilk_gun: h.ilk_gun,
         anahtar: String::new(),
         bag: None,
+        avukatlar: Vec::new(),
+        avukat_ad: String::new(),
     };
 
     // Bekleyen süreler: zincirin beklediği adım ya da düşmek üzere olan haciz.
@@ -1148,6 +1154,12 @@ pub(crate) fn satirlari_oku_rapor<C: GenericClient>(c: &mut C, bugun: NaiveDate,
         talep_dosyalari.extend(talep_ek);
         crate::icra_taleplerim::satirlar(c, &hamlar, &talep_dosyalari, bugun, talep_bas, &yalniz_bizim)?
     };
+    // Avukat sütunu (çok avukatlı oturum, 14.12.2026): dosyada vekil olan avukatlarımız.
+    let la = crate::avukat_veri::ListeAvukatlari::oku(c)?;
+    for s in out.tumu.iter_mut().chain(out.bekleyen.iter_mut()).chain(out.varlik.iter_mut()).chain(out.talep.iter_mut()) {
+        s.avukatlar = la.dosyanin(s.dosya);
+        s.avukat_ad = la.adlar(&s.avukatlar);
+    }
     Ok(out)
 }
 
@@ -1162,6 +1174,7 @@ impl Satir {
             "kume" => bir(self.kume),
             "grup" => bir(self.grup),
             "tg" => bir(self.tg),
+            "avukat" => crate::avukat_veri::avukat_degerleri(&self.avukatlar),
             "yil" => vec![if self.yil > 0 { self.yil.to_string() } else { String::new() }],
             "acilis_yil" => vec![self.acilis.map(|g| g.year().to_string()).unwrap_or_default()],
             "acilis_ay" => vec![self.acilis.map(|g| g.month().to_string()).unwrap_or_default()],
@@ -1180,6 +1193,7 @@ impl Satir {
             "grup_etiket": grup_etiketi(gruplar, self.grup), "istek": self.istek,
             "alan": self.alan.iter().map(|a| json!({"m": a.metin, "ek": a.ek, "ton": a.ton})).collect::<Vec<_>>(),
             "a": self.anahtar,
+            "avukatlar": self.avukatlar,
         })
     }
 }
@@ -1289,6 +1303,7 @@ fn sirala_anahtari(s: &Satir, alan: &str, g: Gorunum) -> Option<Anahtar> {
         "borclu" => metin(&s.borclular.join(", ")),
         "kume" => KUMELER.iter().position(|k| k.0 == s.kume).map(|i| Anahtar::Sayi(i as i64, 0)),
         "grup" => g.gruplar().iter().position(|x| x.0 == s.grup).map(|i| Anahtar::Sayi(i as i64, 0)),
+        "avukat" => metin(&s.avukat_ad),
         _ => {
             let sutunlar = g.sutunlar();
             let i = sutunlar.iter().position(|c| c.k == alan)?;
@@ -1492,7 +1507,7 @@ pub fn haciz_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, b
     } else {
         Value::Null
     };
-    Ok(json!({
+    let mut yanit = json!({
         "gorunum": g.kod(), "talep": talep, "toplam": toplam, "dosya_sayisi": dosya_sayisi, "sayfa": sayfa, "boyut": boyut, "satirlar": dilim,
         "secenekler": secenekler, "secenek_siniri": SECENEK_SINIRI, "genel_toplam": genel_toplam,
         "sutunlar": sutunlar.iter().map(|s| json!({"k": s.k, "ad": s.ad, "kodlu": s.kodlu, "sayi": s.sayi, "tarih": s.tarih, "genis": s.genis})).collect::<Vec<_>>(),
@@ -1505,7 +1520,9 @@ pub fn haciz_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, b
                        {"kod": "tumu", "etiket": "Tümü", "adet": adetler.0},
                        {"kod": "talep", "etiket": "Taleplerim", "adet": talep_adet}],
         "rol_disi": rol_disi, "uzere_gun": UZERE_GUN, "eski_gun": ESKI_BEKLEYIS_GUN, "bugun": bugun.to_string(),
-    }))
+    });
+    crate::avukat_veri::ListeAvukatlari::oku(c)?.yanit_ekle(&mut yanit);
+    Ok(yanit)
 }
 
 /// Taleplerim'in Excel çıktısı: süzgeçteki bütün satırlar (sayfalanmaz); rapor süzgeci varsa "Rapordaki iş" sütunu.

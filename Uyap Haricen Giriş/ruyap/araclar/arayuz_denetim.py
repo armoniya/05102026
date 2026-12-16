@@ -7,7 +7,7 @@ import os, re, sys, subprocess
 
 KOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "uyap_core", "enjekte")
 # armonia-renk.css UYAP stilinden araclar/renk_uret.py ile üretilir; elle düzenlenmez, denetlenmez.
-ATLA = {"armonia-renk.css"}
+ATLA = {"armonia-renk.css", "simge.css"}  # simge.css: araclar/simge_uret.mjs ile üretilir
 
 KURALLAR = [
     ("hareket", "transition: all (yalnız gereken özellikleri yaz)", re.compile(r"transition\s*:\s*all\b")),

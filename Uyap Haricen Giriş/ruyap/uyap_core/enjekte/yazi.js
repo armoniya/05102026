@@ -256,9 +256,14 @@
         try {
             const f = await sonHali(d);
             if (!/\.(udf|docx)$/i.test(f.name)) throw new Error('Yalnız UDF ve Word belgesi imzalanabilir.');
+            // Çok avukatlı oturum (14.12.2026): bağlı dosyanın avukatıyla imzalanır; birden çok avukatımız vekilse ve
+            // imzalayan seçilmemişse önce sorulur. Avukat X-CU-Avukat başlığıyla bildirilir (oturumu yoksa reddedilir).
+            const av = await imzalayanAvukat();
+            if (av === null) { bildir('İmzalama iptal edildi.'); return; }
             bildir('E-imzalanıyor… (kart takılı olmalı)');
             const r = await fetch('/__uyap_agent__/sign_udf?name=' + encodeURIComponent(f.name), {
-                method: 'POST', body: f, credentials: 'include', cache: 'no-store', headers: { 'Content-Type': 'application/octet-stream' } });
+                method: 'POST', body: f, credentials: 'include', cache: 'no-store',
+                headers: Object.assign({ 'Content-Type': 'application/octet-stream' }, avukatBasligi(av)) });
             if (!r.ok) {
                 let m = 'İmzalama başarısız (' + r.status + ').';
                 try { const j = await r.json(); if (j && j.error) m = j.error; } catch (x) {}
@@ -269,6 +274,7 @@
             // "Dosyaya gönder") ve editörde salt okunur açılır (değişip imza bozulmasın).
             dosyaVer(dosya);
             imzali = dosya;
+            imzaliAvukat = av || '';
             imzaliZaman = Date.now();
             araclariGuncelle();
             let ek = '';
@@ -322,10 +328,25 @@
         return !!(s && !s.hidden && s.classList.contains('imza'));
     }
     function dosyaEtiketi(v) { return v ? [v.birimAdi, v.dosyaNo].filter(Boolean).join(' ') : ''; }
+    // ── Avukat (çok avukatlı oturum, 14.12.2026) ──
+    // Kart verisindeki dosyaId, kartın açıldığı UYAP oturumuna (o anki avukat çipi / cu_avukat) aittir: bağlanırken bu
+    // avukat yazılır, gönderim de onun oturumundan gider. İmzalayan bu avukattan farklı seçilirse gönderilmez.
+    let imzaliAvukat = '';
+    function cuAvukat() { return window.CU && window.CU.avukat ? window.CU.avukat : null; }
+    function avukatBasligi(k) { return k ? { 'X-CU-Avukat': k } : {}; }
+    function avukatAdi(k) { const a = cuAvukat() && cuAvukat().bul(k); return a ? (a.etiket || a.ad) : 'seçilen avukat'; }
+    // İmzalayacak avukat: tek avukatlı büroda '' (varsayılan), vazgeçilirse null.
+    async function imzalayanAvukat() {
+        const A = cuAvukat();
+        if (!A) return '';
+        if (bagli && bagli.dosyaId) return A.dosyaIcin({ birim_id: bagli.birimId, dosya_no: bagli.dosyaNo }, true);
+        if (bagli && bagli.buroDosyaId) return A.dosyaIcin({ dosya: bagli.buroDosyaId }, true);
+        return A.aktif();
+    }
     function bagla(v) {
         if (!v || !v.dosyaId) return;
         bagli = { dosyaId: v.dosyaId, dosyaNo: v.dosyaNo, birimId: v.birimId, birimAdi: v.birimAdi, dosyaTurKod: v.dosyaTurKod,
-                  dosyaTurKodAciklama: v.dosyaTurKodAciklama, evrakTipi: v.evrakTipi };
+                  dosyaTurKodAciklama: v.dosyaTurKodAciklama, evrakTipi: v.evrakTipi, avukat: cuAvukat() ? cuAvukat().aktif() : '' };
         araclariGuncelle();
     }
     function araclariGuncelle() {
@@ -443,7 +464,7 @@
     }
     async function uyapJson(uc, govde) {
         const r = await hamFetch('/' + uc, { method: 'POST', body: JSON.stringify(govde),
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*' } });
+            headers: Object.assign({ 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*' }, avukatBasligi(bagli && bagli.avukat)) });
         if (!r.ok) throw new Error('UYAP ' + uc + ' HTTP ' + r.status);
         return r.json();
     }
@@ -483,7 +504,7 @@
         fd.append('dosyaNo', v.dosyaNo);
         fd.append('birimId', v.birimId);
         fd.append('birimAdi', v.birimAdi);
-        const r = await hamFetch('/evrakGonder_brd.ajx', { method: 'POST', body: fd });
+        const r = await hamFetch('/evrakGonder_brd.ajx', { method: 'POST', body: fd, headers: avukatBasligi(v.avukat) });
         let j = null;
         try { j = await r.json(); } catch (x) {}
         const mesaj = String((j && j.message) || ('HTTP ' + r.status)).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -493,6 +514,12 @@
     function gonderPenceresi() {
         if (!bagli || !bagli.dosyaId || !imzali) return;
         if (!buBilgisayar()) { bildir('Gönderim şimdilik yalnız ofis bilgisayarında.'); return; }
+        // Çok avukatlı oturum: imzalayan avukat, kartın açıldığı oturumun avukatı olmalı (dosyaId o oturuma ait).
+        if (imzaliAvukat && bagli.avukat && imzaliAvukat !== bagli.avukat) {
+            bildir('Belge ' + avukatAdi(imzaliAvukat) + ' ile imzalandı ama dosya kartı ' + avukatAdi(bagli.avukat)
+                + ' oturumunda açık. Gönderilmedi: dosyayı ' + avukatAdi(imzaliAvukat) + ' oturumunda açın (görev çubuğundaki avukat çipi) ya da belgeyi yeniden imzalayın.');
+            return;
+        }
         const v = bagli, dosya = imzali;
         const kat = el('div', 'cu-yz-katman');
         const kutu = el('div', 'cu-yz-kutu');

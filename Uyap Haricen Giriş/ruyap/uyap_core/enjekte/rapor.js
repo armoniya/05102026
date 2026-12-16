@@ -39,14 +39,20 @@
     // Ekrandaki tablolar (sırası ekrandaki sıradır) ve adları.
     const TABLOLAR = ['takip', 'talep', 'gor', 'onay', 'tamam', 'uyap', 'elle', 'ert', 'iptal'];
     const TABLO_ADI = { takip: 'Açılan takipler', talep: 'Talepler', gor: 'Görüşmeler', onay: 'Onaya sunulanlar', tamam: 'Tamamlanan işler',
-                        uyap: 'Programdaki UYAP işleri', elle: 'Elle yazılan iş kayıtları', ert: 'Ertelenen işler', iptal: 'İptal edilen işler' };
+                        uyap: 'Programdaki UYAP işleri', elle: 'Elle yazılan iş kayıtları', ert: 'Ertelenen işler', iptal: 'İptal edilen işler',
+                        sgor: 'Aranan dosyalar', sver: 'Verilen işler', ssor: 'Sorularım' };
+    // Sade rapor (15.12.2026): üç tablo. Patronun isteği: "1) Kaç dosya aradın 2) Benim taleplerim, yapıldı yapılmadı
+    // 3) Senin taleplerin (sorular), yapıldı yapılmadı … Dosya alacaklısı borçlusu yazman gerekiyor."
+    const SADE_TABLOLAR = ['sgor', 'sver', 'ssor'];
+    const SADE_ANAHTAR = 'cuRaporSade';
+    const ISTEYEN_ANAHTAR = 'cuRaporIsteyen';
     // PDF'te seçilebilen bölümler (src/gunluk_rapor.rs BOLUMLER ile aynı anahtarlar).
     const PDF_BOLUM = [['ozet', 'Özet'], ['takip', 'Açılan takipler'], ['talep', 'Talepler'], ['talep_metin', 'Talep ve karar metinleri', 'talep'],
                        ['gorusme', 'Görüşmeler'], ['onay', 'Onaya sunulanlar'], ['tamam', 'Tamamlanan işler'], ['uyap', 'Programdaki UYAP işleri'],
                        ['elle', 'Elle yazılan iş kayıtları'], ['ertele', 'Ertelenen işler'], ['iptal', 'İptal edilen işler']];
     const PDF_ANAHTAR = 'cuRaporPdfBolumleri';
-    function bosSuz() { const o = {}; TABLOLAR.forEach(function(t) { o[t] = {}; }); return o; }
-    function bosSira() { const o = {}; TABLOLAR.forEach(function(t) { o[t] = null; }); return o; }
+    function bosSuz() { const o = {}; TABLOLAR.concat(SADE_TABLOLAR).forEach(function(t) { o[t] = {}; }); return o; }
+    function bosSira() { const o = {}; TABLOLAR.concat(SADE_TABLOLAR).forEach(function(t) { o[t] = null; }); return o; }
     // Belge indirme tahmini: istek başına saniye (UYAP'ı yormamak için istekler aralıklı gider).
     const ISTEK_SN = 3.5;
 
@@ -127,6 +133,9 @@
         suzAcik: null,                               // açık süzgeç ya da PDF kutusu { tablo, k, el }
         kapali: new Set(),                           // katlanmış bölümler (tablo adı)
         elle: null,                                  // "İş kaydı ekle" formu: { gun, saat, dosya, metin, ara, sonuclar, kaydediliyor }
+        sade: (function() { try { return localStorage.getItem(SADE_ANAHTAR) !== '0'; } catch (x) { return true; } })(), // sade / ayrıntılı görünüm
+        verilen: null,                               // "Verilen iş ekle" formu: { baslik, isteyen, son, dosya, ara, sonuclar, kaydediliyor }
+        kisiListesi: null,                           // İş Listesi kişileri (verilen iş formu için; ilk açılışta okunur)
     };
     let kok = null, govde = null, gorunum = 'kapali';
     const buradanAcilan = new Set();
@@ -238,6 +247,15 @@
             '#cu-rapor .r-form .sonuc{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:5;background:var(--i-yuzey);border:1px solid var(--i-kenar);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.16);max-height:240px;overflow:auto}',
             '#cu-rapor .r-form .sonuc button{all:unset;display:block;box-sizing:border-box;width:100%;padding:6px 10px;cursor:pointer;font-size:13px;border-top:1px solid var(--i-kenar)}',
             '#cu-rapor .r-form .sonuc button:first-child{border-top:0}',
+            // Sade rapor (15.12.2026)
+            '#cu-rapor .r-gorunum{display:inline-flex;gap:4px}',
+            '#cu-rapor .r-kart.uyari{border-color:color-mix(in srgb,#b84444 45%,var(--i-kenar))}',
+            '#cu-rapor .r-kart.uyari b{color:color-mix(in srgb,#b84444 85%,var(--i-yazi))}',
+            '#cu-rapor button.r-bolum.sade{font-size:13.5px;letter-spacing:0;text-transform:none;color:var(--i-yazi);margin:14px 0 6px}',
+            '#cu-rapor .r-bos{color:var(--i-soluk);font-size:13px;padding:2px 2px 6px}',
+            '#cu-rapor td.sdosya{min-width:210px;max-width:320px}',
+            '#cu-rapor td.sdosya b{font-weight:600}',
+            '#cu-rapor td.sdosya .eylem{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}',
             '#cu-rapor .r-form .sonuc button:focus-visible{outline:2px solid var(--i-vurgu);outline-offset:-2px}',
             '@media (hover:hover) and (pointer:fine){#cu-rapor .r-form .sonuc button:hover{background:var(--i-vurgu-zemin)}}',
             '#cu-rapor .r-pdf label.alt{padding-left:22px}',
@@ -346,9 +364,16 @@
         if (!kok) return;
         bos(kok);
         kok.appendChild(e('div', { sinif: 'r-bas' }, [
-            e('h1', { metin: 'Günlük İş Raporu' }), e('div', { sinif: 'r-durum', id: 'cu-rapor-durum' }), e('div', { sinif: 'r-bosluk' }),
-            e('button', { sinif: 'i-d', id: 'cu-rapor-elle', metin: 'İş kaydı ekle', title: 'Programın kendiliğinden yazmadığı bir işi rapora ekleyin (en çok 7 gün geriye)', onclick: elleAc }),
-            e('button', { sinif: 'i-d ana', id: 'cu-rapor-pdf', metin: 'PDF indir…', title: 'Önce PDF\'i düzenlersiniz: bölümleri seçer, satır çıkarır, metinleri düzeltirsiniz. PDF\'teki dosya numaraları cokluuyap.com\'da dosya penceresini açar.', onclick: pdfDuzenAc }),
+            e('h1', { metin: d.sade ? 'Günlük Rapor' : 'Günlük İş Raporu' }), e('div', { sinif: 'r-durum', id: 'cu-rapor-durum' }), e('div', { sinif: 'r-bosluk' }),
+            e('div', { sinif: 'r-gorunum', role: 'group', 'aria-label': 'Rapor görünümü' }, [
+                e('button', { sinif: 'i-d kucuk' + (d.sade ? ' sec' : ''), type: 'button', metin: 'Sade', 'aria-pressed': d.sade ? 'true' : 'false',
+                    title: 'Aranan dosyalar, verilen işler (yapıldı / yapılmadı) ve sorular; her satırda alacaklı ve borçlu', onclick: function() { gorunumSec(true); } }),
+                e('button', { sinif: 'i-d kucuk' + (d.sade ? '' : ' sec'), type: 'button', metin: 'Ayrıntılı', 'aria-pressed': d.sade ? 'false' : 'true',
+                    title: 'Talepler, takipler, UYAP işleri ve bütün bölümler', onclick: function() { gorunumSec(false); } })]),
+            d.sade ? e('button', { sinif: 'i-d', id: 'cu-rapor-verilen', metin: 'Verilen iş ekle', title: 'Size sözlü ya da notla verilen bir işi yazın; yapılana kadar her gün raporda görünür', onclick: verilenAc })
+                : e('button', { sinif: 'i-d', id: 'cu-rapor-elle', metin: 'İş kaydı ekle', title: 'Programın kendiliğinden yazmadığı bir işi rapora ekleyin (en çok 7 gün geriye)', onclick: elleAc }),
+            d.sade ? e('button', { sinif: 'i-d ana', id: 'cu-rapor-pdf', metin: 'PDF indir', title: 'Sade raporun PDF\'i (aranan dosyalar, verilen işler, sorular)', onclick: sadePdfIndir })
+                : e('button', { sinif: 'i-d ana', id: 'cu-rapor-pdf', metin: 'PDF indir…', title: 'Önce PDF\'i düzenlersiniz: bölümleri seçer, satır çıkarır, metinleri düzeltirsiniz. PDF\'teki dosya numaraları cokluuyap.com\'da dosya penceresini açar.', onclick: pdfDuzenAc }),
             e('button', { sinif: 'i-d', metin: '–', title: 'Görev çubuğuna küçült', 'aria-label': 'Küçült', stil: 'min-width:38px;font-weight:700', onclick: kucult }),
             e('button', { sinif: 'i-d', metin: 'Kapat', title: 'Sayfayı kapat (görev çubuğundan da çıkar)', onclick: kapat })
         ]));
@@ -420,6 +445,8 @@
         // İş kaydı canlı rapora yazılır; arşiv o günün saklanmış hâlidir.
         const ed = document.getElementById('cu-rapor-elle');
         if (ed) { ed.disabled = !!d.arsivGun || !v; ed.title = d.arsivGun ? 'Arşivdeki rapora kayıt eklenmez; canlı rapora geçin.' : 'Programın kendiliğinden yazmadığı bir işi rapora ekleyin (en çok 7 gün geriye)'; }
+        const vd = document.getElementById('cu-rapor-verilen');
+        if (vd) { vd.disabled = !!d.arsivGun; if (d.arsivGun) vd.title = 'Arşivdeki rapora iş eklenmez; canlı rapora geçin.'; }
     }
 
     async function yukle() {
@@ -446,6 +473,7 @@
         const v = d.veri;
         if (!v) { if (!d.hata) govde.appendChild(e('div', { sinif: 'r-bilgi', metin: 'Okunuyor…' })); return; }
         if (d.duzen) { duzenCiz(); govde.scrollTop = yer; return; }
+        if (d.sade) { sadeCiz(v); govde.scrollTop = yer; return; }
         const o = v.ozet || {};
         const kart = function(n, ad, ipucu, hep) {
             if (!n && !hep) return null;
@@ -498,6 +526,7 @@
             tamam: isler.filter(function(i) { return i.durum === 'tamamlandi'; }),
             uyap: k.uyap_isleri || [], elle: k.elle || [], ert: k.ertelemeler || [],
             iptal: isler.filter(function(i) { return i.durum === 'iptal'; }),
+            sgor: sadeAramalar(k), sver: k.verilen_isler || [], ssor: sadeSorular(k),
         };
     }
 
@@ -552,10 +581,28 @@
                     h: function(x) { return e('td', { stil: 'white-space:nowrap', metin: x.zaman || '' }); } };
     const TARAF = { k: 'taraf', ad: 'Taraflar', d: tarafMetni, h: tarafHucresi };
     const DOSYA = { k: 'dosya', ad: 'Dosya', d: dosyaNo, h: dosyaHucresi };
+    // Dosyanın vekil avukatlarımız (çok avukatlı oturum, 14.12.2026): sunucu `dosyalar`a yazar (yalnız birden çok avukat
+    // varken `avukat` adları dolu; sütun da yalnız o zaman görünür). Yetkisiz avukatların dosyaları rapora hiç girmez.
+    function avukatMetni(x) { const b = dosyaBilgi(x.dosya); return (b && b.avukat) || ''; }
+    const AVUKAT = { k: 'avukat', ad: 'Avukat', avukat: true, d: function(x) { return avukatMetni(x) || '(avukatı bilinmiyor)'; },
+        h: function(x) {
+            const b = dosyaBilgi(x.dosya);
+            const l = (b && b.avukatlar) || [];
+            if (!l.length) return e('td', { sinif: 'alt', metin: '—' });
+            return e('td', { stil: 'white-space:nowrap', title: avukatMetni(x) }, l.map(function(a) {
+                const r = window.CU && window.CU.avukat ? window.CU.avukat.rozet(a) : e('span', { metin: a.kisa || '' });
+                r.style.marginRight = '3px';
+                return r;
+            }));
+        } };
+    function raporCoklu() {
+        const ds = (d.veri && d.veri.dosyalar) || {};
+        return Object.keys(ds).some(function(k) { return !!(ds[k] && ds[k].avukat); });
+    }
 
     // Sütunlar: ad, d (süzgeç / sıra değeri), h (hücre). Karar verdiren sütunlar solda, Taraflar sonda (DESIGN.md).
     const TAKIP_SUTUN = [
-        DOSYA,
+        DOSYA, AVUKAT,
         Object.assign({}, ZAMAN, { ad: 'Harç ödendi' }),
         { k: 'harc', ad: 'Ödenen harç', d: null, h: function(x) { return e('td', { stil: 'white-space:nowrap', metin: x.harc == null && x.kaynak === 'uyap_acilis' ? 'Bilinmiyor' : tl(x.harc) }); } },
         { k: 'buro', ad: 'Büroda', d: function(x) { return x.dosya ? 'Büroda' : 'Büroya alınmadı'; }, h: function(x) {
@@ -563,7 +610,7 @@
         TARAF,
     ];
     const TALEP_SUTUN = [
-        DOSYA,
+        DOSYA, AVUKAT,
         { k: 'tur', ad: 'Talep', d: function(t) { return t.tur || ''; }, h: function(t) {
             return e('td', null, [e('div', { metin: t.tur || '' }), chip(talepIsi(t), t.gonderildi ? '#3f7fa3' : '#8a877e'), t.kaynak ? e('div', { sinif: 'alt', metin: t.kaynak }) : null]); } },
         { k: 'gun', ad: 'Talep günü', d: function(t) { return t.gun || ''; }, s: function(t) { return (t.gun || '').split('.').reverse().join(''); },
@@ -583,7 +630,7 @@
         return m;
     }
     const GOR_SUTUN = [
-        DOSYA,
+        DOSYA, AVUKAT,
         { k: 'sekil', ad: 'Görüşme', d: function(x) { return x.sekil_etiket || ''; }, h: function(x) {
             return e('td', null, [chip(x.sekil_etiket || '', '#3f7fa3'), x.gorusulen ? e('div', { sinif: 'iki', title: x.gorusulen, metin: x.gorusulen }) : null,
                 x.telefon ? e('div', { sinif: 'alt', stil: 'white-space:nowrap', metin: x.telefon }) : null]); } },
@@ -601,11 +648,12 @@
         return m;
     }
     const ONAY_SUTUN = [
-        DOSYA,
+        DOSYA, AVUKAT,
         { k: 'ne', ad: 'Onaya sunulan', d: function(x) { return x.tur_etiket || ''; }, h: function(x) {
             const sorular = x.sorular || [];
             const yanitli = sorular.filter(function(q) { return q.cevap; }).length;
-            return e('td', null, [chip(x.tur_etiket || 'İş', '#7a5fb0'), e('div', { sinif: 'iki', title: onayNe(x), metin: onayNe(x) }),
+            return e('td', null, [chip(x.tur_etiket || 'İş', '#7a5fb0'), x.devreden ? chip('Önceki günden', '#8a6d1f') : null,
+                e('div', { sinif: 'iki', title: onayNe(x), metin: onayNe(x) }),
                 x.onaylayici ? e('div', { sinif: 'alt', metin: 'Onaylayıcı: ' + x.onaylayici }) : null,
                 sorular.length ? e('div', { sinif: 'alt', metin: yanitli + '/' + sorular.length + ' soru yanıtlandı' }) : null,
                 sorular.length && x.gorev && window.__cuIsGoster ? e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'İşi aç', title: 'İş Listesi\'nde aç (yanıtlar orada yazılır)',
@@ -619,7 +667,7 @@
         TARAF,
     ];
     const IS_SUTUN = [
-        DOSYA,
+        DOSYA, AVUKAT,
         { k: 'baslik', ad: 'İş', d: function(x) { return x.baslik || ''; }, h: function(x) { return e('td', null, [e('div', { sinif: 'iki', title: x.baslik, metin: x.baslik || '' })]); } },
         { k: 'durum', ad: 'Sonuç', d: function(x) { return x.sonuc_etiketi || x.durum_etiket || ''; }, h: function(x) {
             return e('td', null, [chip(x.durum_etiket || '', IS_RENK[x.durum]), x.sonuc_etiketi ? chip(x.sonuc_etiketi, IS_RENK[x.sonuc]) : null]); } },
@@ -649,7 +697,7 @@
                 onclick: function(ev) { elleSil(x, ev.currentTarget); } })]); } },
     ];
     const ERT_SUTUN = [
-        DOSYA,
+        DOSYA, AVUKAT,
         { k: 'baslik', ad: 'İş', d: function(x) { return x.baslik || ''; }, h: function(x) { return e('td', null, [e('div', { sinif: 'iki', title: x.baslik, metin: x.baslik || '' })]); } },
         { k: 'durum', ad: 'Karar', d: function(x) { return x.durum_etiket || ''; }, h: function(x) {
             const r = x.durum === 'kabul' ? '#4f8a57' : x.durum === 'ret' ? '#b84444' : '#b8901f';
@@ -660,8 +708,91 @@
         Object.assign({}, ZAMAN, { ad: 'İstenme' }),
         TARAF,
     ];
+    // ── Sade rapor sütunları (15.12.2026) ──
+    // Dosya hücresi: önce alacaklı ve borçlu (patronun dosyayı tanıdığı adlar), altında daire ve esas no.
+    function sadeTarafMetni(x) { const b = dosyaBilgi(x.dosya); return (b && b.borclu) || x.taraf || dosyaNo(x) || 'Dosyasız'; }
+    function sadeDosyaHucresi(x) {
+        const b = dosyaBilgi(x.dosya);
+        const no = (b && b.dosya_no) || x.dosya_no || '', birim = (b && b.birim) || x.birim || '';
+        const a = b && b.alacakli, br = b && b.borclu;
+        const satir = function(etk, ad) { return e('div', { sinif: 'satir', title: etk + ': ' + ad }, [e('span', { sinif: 'alt', metin: etk + ': ' }), e('b', { metin: ad })]); };
+        if (!no && !birim && !x.taraf) return e('td', { sinif: 'sdosya' }, [e('span', { sinif: 'alt', metin: 'Dosyaya bağlı değil' })]);
+        return e('td', { sinif: 'sdosya' }, [
+            a ? satir('Alacaklı', a) : null, br ? satir('Borçlu', br) : null,
+            !a && !br && x.taraf ? e('div', { sinif: 'satir', metin: x.taraf }) : null,
+            e('div', { sinif: 'alt', metin: [birim, no].filter(Boolean).join(' · ') }),
+            x.dosya ? e('div', { sinif: 'eylem' }, [e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Dosya penceresi', title: 'Programın dosya penceresi (UYAP\'a gitmez)',
+                onclick: function() { dosyaPenceresi(x.dosya); } })]) : null]);
+    }
+    const SADE_DOSYA = { k: 'sdosya', ad: 'Dosya (alacaklı / borçlu)', d: sadeTarafMetni, h: sadeDosyaHucresi };
+    // Görüşmeler dosyaya göre gruplanır: bir satır = bir aranan dosya.
+    function sadeAramalar(k) {
+        const l = [], yer = {};
+        (k.gorusmeler || []).forEach(function(g) {
+            const a = g.dosya == null ? 'x' + l.length : String(g.dosya);
+            if (!yer[a]) { yer[a] = { dosya: g.dosya, gorusmeler: [], zaman: g.zaman }; l.push(yer[a]); }
+            yer[a].gorusmeler.push(g);
+        });
+        return l;
+    }
+    // Sorularım: onaya sunulanlar; verilen işler arasındaki onay işi orada görünür, burada tekrar yazılmaz.
+    function sadeSorular(k) {
+        const isler = new Set((k.verilen_isler || []).map(function(x) { return x.gorev; }));
+        return (k.onaylar || []).filter(function(o) { return !isler.has(o.gorev); });
+    }
+    function gorusmeCumlesi(g) {
+        let s = [g.sekil_etiket, g.gorusulen].filter(Boolean).join(' · ');
+        if (g.metin) s += (s ? ': ' : '') + g.metin;
+        if (g.odeme) s += '\nÖdeme sözü: ' + (g.odeme.tarih || '') + (g.odeme.tutar != null ? ', ' + tl(g.odeme.tutar) : '');
+        return s;
+    }
+    const VERILEN_RENK = { evet: '#4f8a57', onayda: '#7a5fb0', iptal: '#8a877e', hayir: '#b84444' };
+    function gorusenler(x) { return Array.from(new Set(x.gorusmeler.map(function(g) { return g.gorusen || ''; }))).join(', '); }
+    const SGOR_SUTUN = [
+        SADE_DOSYA,
+        { k: 'sayi', ad: 'Görüşme', d: function(x) { return x.gorusmeler.length + ' görüşme'; }, h: function(x) {
+            const telefon = x.gorusmeler.map(function(g) { return g.telefon; }).filter(Boolean);
+            return e('td', { stil: 'white-space:nowrap' }, [chip(x.gorusmeler.length + ' görüşme', '#3f7fa3'),
+                telefon.length ? e('div', { sinif: 'alt', metin: Array.from(new Set(telefon)).join(', ') }) : null]); } },
+        { k: 'ne', ad: 'Ne konuşuldu', d: null, h: function(x, i) {
+            return metinHucresi('sg' + i, x.gorusmeler.map(function(g) { return (g.zaman || '').slice(11) + ' ' + gorusmeCumlesi(g); }).join('\n'), ''); } },
+        { k: 'gorusen', ad: 'Görüşen', d: gorusenler, h: function(x) { return e('td', { metin: gorusenler(x) }); } },
+    ];
+    const SVER_SUTUN = [
+        SADE_DOSYA,
+        { k: 'baslik', ad: 'İş', d: function(x) { return x.baslik || ''; }, h: function(x) {
+            return e('td', null, [e('div', { sinif: 'iki', title: x.baslik, metin: x.baslik || '' }),
+                e('div', { sinif: 'alt', metin: (x.elle ? 'Elle yazıldı · ' : 'Verildi: ') + (x.verilis || '').slice(0, 10) })]); } },
+        { k: 'durum', ad: 'Yapıldı mı', d: function(x) { return x.etiket || ''; }, h: function(x, _i, hesap) {
+            const ben = d.veri && d.veri.yetki && d.veri.yetki.ben;
+            const acik = x.yapildi === 'hayir' && !(d.veri && d.veri.arsiv) && hesap === ben;
+            return e('td', null, [chip(x.etiket || '', VERILEN_RENK[x.yapildi]),
+                x.gecikme_gun > 0 ? e('div', { sinif: 'alt', stil: 'color:#b84444', metin: x.gecikme_gun + ' gün gecikti' }) : null,
+                x.kapanis ? e('div', { sinif: 'alt', metin: x.kapanis }) : null,
+                acik ? e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Yapıldı', title: 'İşi tamamlandı olarak işaretler (onay isteyen iş onaya gider)',
+                    onclick: function(ev) { verilenYapildi(x, ev.currentTarget); } }) : null]); } },
+        { k: 'isteyen', ad: 'İsteyen', d: function(x) { return x.isteyen || ''; }, h: function(x) { return e('td', { metin: x.isteyen || '' }); } },
+        { k: 'son', ad: 'Son gün', d: function(x) { return x.son_tarih || ''; }, s: function(x) { const z = x.son_tarih || ''; return z.slice(6, 10) + z.slice(3, 5) + z.slice(0, 2); },
+          h: function(x) { return e('td', { stil: 'white-space:nowrap', metin: (x.son_tarih || '') + (x.son_saat ? ' ' + x.son_saat : '') }); } },
+        { k: 'not', ad: 'Not', d: null, h: function(x, i) { return metinHucresi('sv' + i + x.gorev, x.not, ''); } },
+    ];
+    const SSOR_SUTUN = [
+        SADE_DOSYA,
+        { k: 'soru', ad: 'Soru', d: null, h: function(x, i) {
+            const sorular = x.sorular || [];
+            const m = [onayNe(x)].concat(sorular.map(function(q, j) { return (j + 1) + '. ' + q.soru; })).filter(Boolean).join('\n');
+            return metinHucresi('ss' + i + x.gorev, m, ''); } },
+        { k: 'durum', ad: 'Yanıt', d: function(x) { return x.sonuc === 'bekliyor' ? 'Yanıt bekliyor' : (x.sonuc_etiket || ''); }, h: function(x) {
+            return e('td', null, [chip(x.sonuc === 'bekliyor' ? 'Yanıt bekliyor' : (x.sonuc_etiket || ''), ONAY_RENK[x.sonuc] || '#7a5fb0'),
+                x.devreden ? e('div', { sinif: 'alt', metin: 'Soruldu: ' + (x.zaman || '').slice(0, 10) }) : null,
+                x.karar_veren ? e('div', { sinif: 'alt', metin: x.karar_veren }) : null]); } },
+        { k: 'yanit', ad: 'Yanıt metni', d: null, h: function(x, i) {
+            const l = (x.sorular || []).filter(function(q) { return q.cevap; }).map(function(q) { return '• ' + q.cevap; });
+            if (x.karar_notu) l.push(x.karar_notu);
+            return metinHucresi('sy' + i + x.gorev, l.join('\n'), x.sonuc === 'bekliyor' ? 'Henüz yanıt yok' : ''); } },
+    ];
     const SUTUNLAR = { takip: TAKIP_SUTUN, talep: TALEP_SUTUN, gor: GOR_SUTUN, onay: ONAY_SUTUN, tamam: IS_SUTUN, uyap: UYAP_SUTUN,
-                       elle: ELLE_SUTUN, ert: ERT_SUTUN, iptal: IS_SUTUN };
+                       elle: ELLE_SUTUN, ert: ERT_SUTUN, iptal: IS_SUTUN, sgor: SGOR_SUTUN, sver: SVER_SUTUN, ssor: SSOR_SUTUN };
 
     // ── Tablo, sütun başlığı süzgeci ve sıralama ──
     function suzgectenGecer(ad, satir) {
@@ -669,6 +800,8 @@
         return SUTUNLAR[ad].every(function(c) { const z = s[c.k]; return !z || !c.d || z.has(c.d(satir)); });
     }
     function tablo(ad, sutunlar, satirlar, hesap) {
+        const coklu = raporCoklu();
+        sutunlar = sutunlar.filter(function(c) { return !c.avukat || coklu; });
         let l = satirlar.map(function(x, i) { return { x: x, i: hesap + ':' + i }; }).filter(function(o) { return suzgectenGecer(ad, o.x); });
         const sr = d.sira[ad];
         if (sr) {
@@ -831,6 +964,178 @@
         s.ozet = s.alinan + ' belge UYAP\'tan alındı' + (s.hata ? ', ' + s.hata + ' belge alınamadı' : '') + (s.iptal && s.bitti < l.length ? ' (durduruldu)' : '') + '.';
         bildir(s.ozet, s.hata ? 'hata' : 'tamam');
         if (kok) yukle();
+    }
+
+    // ── Sade rapor (15.12.2026) ──
+    function gorunumSec(sade) {
+        if (d.sade === sade) return;
+        d.sade = sade; d.duzen = null; d.elle = null; d.verilen = null; suzKapat();
+        try { localStorage.setItem(SADE_ANAHTAR, sade ? '1' : '0'); } catch (x) {}
+        ciz(); durumYaz();
+    }
+    function sadeCiz(v) {
+        if (d.verilen) verilenFormu();
+        etiketlerCiz();
+        const kisiler = (v.kisiler || []).filter(function(k) { const b = bolumVerisi(k); return b.sgor.length || b.sver.length || b.ssor.length; });
+        if (!kisiler.length) { govde.appendChild(e('div', { sinif: 'r-bilgi', metin: 'Bu aralıkta görüşme, verilen iş ya da soru yok.' })); return; }
+        kisiler.forEach(function(k) {
+            const b = bolumVerisi(k);
+            const gorusme = b.sgor.reduce(function(t, x) { return t + x.gorusmeler.length; }, 0);
+            const yapildi = b.sver.filter(function(x) { return x.yapildi === 'evet' || x.yapildi === 'onayda'; }).length;
+            const yapilmadi = b.sver.filter(function(x) { return x.yapildi === 'hayir'; }).length;
+            const bekleyen = b.ssor.filter(function(x) { return x.sonuc === 'bekliyor'; }).length;
+            if (kisiler.length > 1 || (v.yetki && v.yetki.yonetici)) govde.appendChild(e('div', { sinif: 'r-kisi' }, [e('h2', { metin: k.ad })]));
+            govde.appendChild(e('div', { sinif: 'r-kartlar' }, [
+                e('div', { sinif: 'r-kart' }, [e('b', { metin: String(b.sgor.length) }), e('span', { metin: 'Aranan dosya' })]),
+                e('div', { sinif: 'r-kart' }, [e('b', { metin: String(yapildi) }), e('span', { metin: 'Yapılan iş' })]),
+                e('div', { sinif: 'r-kart' + (yapilmadi ? ' uyari' : '') }, [e('b', { metin: String(yapilmadi) }), e('span', { metin: 'Yapılmayan iş' })]),
+                e('div', { sinif: 'r-kart' }, [e('b', { metin: String(bekleyen) }), e('span', { metin: 'Yanıt bekleyen' })]),
+            ]));
+            const baslik = { sgor: '1) Aranan dosyalar: ' + b.sgor.length + ' dosya, ' + gorusme + ' görüşme',
+                             sver: '2) Verilen işler: ' + yapildi + ' yapıldı, ' + yapilmadi + ' yapılmadı',
+                             ssor: '3) Sorularım: ' + (b.ssor.length - bekleyen) + ' yanıtlandı, ' + bekleyen + ' bekliyor' };
+            const bosMetin = { sgor: 'Görüşme yok.', sver: 'Verilen iş yok. Sözlü verilen işi "Verilen iş ekle" ile yazabilirsiniz.', ssor: 'Soru yok.' };
+            SADE_TABLOLAR.forEach(function(ad) {
+                const kapali = d.kapali.has(ad);
+                govde.appendChild(e('button', { sinif: 'r-bolum sade', type: 'button', 'aria-expanded': kapali ? 'false' : 'true',
+                    title: kapali ? 'Bölümü aç' : 'Bölümü kapat',
+                    onclick: function() { if (d.kapali.has(ad)) d.kapali.delete(ad); else d.kapali.add(ad); suzKapat(); govdeCiz(); } },
+                    [e('span', { metin: kapali ? '▸' : '▾' }), baslik[ad]]));
+                if (kapali) return;
+                if (!b[ad].length) govde.appendChild(e('div', { sinif: 'r-bos', metin: bosMetin[ad] }));
+                else govde.appendChild(tablo(ad, SUTUNLAR[ad], b[ad], k.hesap));
+            });
+        });
+    }
+    async function verilenYapildi(x, dugme) {
+        dugme.disabled = true;
+        try {
+            const r = await istek('is/durum', { id: x.gorev, durum: 'tamamlandi' });
+            bildir(r && r.durum === 'onayda' ? 'İş onaya gönderildi.' : 'İş yapıldı olarak işaretlendi.', 'tamam');
+            yukle();
+        } catch (y) { dugme.disabled = false; bildir(y.message, 'hata'); }
+    }
+    async function verilenAc() {
+        if (d.arsivGun) return;
+        // Verildiği gün: raporun günü (bugün değilse o gün; en çok 7 gün geriye). Kullanıcı 15.12.2026: "manuel iş eklemede
+        // işin gününü de eklemeyi koda işleyelim."
+        const rgun = d.son && d.son < bugun() && d.son >= gunEkle(bugun(), -7) ? d.son : bugun();
+        if (!d.verilen) d.verilen = { baslik: '', isteyen: '', gun: rgun, son: rgun, yapildi: false, not: '', dosya: null, ara: '', sonuclar: null, kaydediliyor: false };
+        if (!d.kisiListesi) {
+            try { const r = await istek('is/ben'); d.kisiListesi = { ben: r.ben, kisiler: r.kisiler || [] }; }
+            catch (x) { bildir(x.message, 'hata'); d.verilen = null; return; }
+        }
+        // İsteyen: son seçilen kişi (bu tarayıcıda hatırlanır; kullanıcı 15.12.2026), yoksa ilk yönetici.
+        if (!d.verilen.isteyen) {
+            let son = '';
+            try { son = localStorage.getItem(ISTEYEN_ANAHTAR) || ''; } catch (x) {}
+            const kisiler = d.kisiListesi.kisiler.filter(function(k) { return k.id !== d.kisiListesi.ben.id; });
+            const yon = kisiler.find(function(k) { return String(k.id) === son; }) || kisiler.find(function(k) { return k.rol === 'yonetici'; });
+            if (yon) d.verilen.isteyen = String(yon.id);
+        }
+        govdeCiz();
+        const m = document.getElementById('cu-rapor-verilen-is');
+        if (m) m.focus();
+        if (govde) govde.scrollTop = 0;
+    }
+    let vAraZaman = null, vAraSira = 0;
+    function verilenFormu() {
+        const f = d.verilen, kl = d.kisiListesi || { ben: {}, kisiler: [] };
+        const is = e('input', { id: 'cu-rapor-verilen-is', type: 'text', value: f.baslik, maxlength: '300', placeholder: 'Verilen iş (ör. Borçluyu ara, ödeme planı sor)', 'aria-label': 'Verilen iş', stil: 'flex:1;min-width:260px' });
+        is.addEventListener('input', function() { f.baslik = is.value; });
+        is.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') verilenKaydet(); });
+        const isteyen = e('select', { 'aria-label': 'İsteyen' }, [e('option', { value: '', metin: 'Seçin' })].concat(kl.kisiler.filter(function(k) { return k.id !== kl.ben.id; }).map(function(k) {
+            const o = e('option', { value: String(k.id), metin: k.ad || k.hesap }); if (String(k.id) === f.isteyen) o.selected = true; return o; })));
+        isteyen.addEventListener('change', function() { f.isteyen = isteyen.value; try { if (f.isteyen) localStorage.setItem(ISTEYEN_ANAHTAR, f.isteyen); } catch (x) {} });
+        const son = e('input', { type: 'date', value: f.son, 'aria-label': 'Son gün' });
+        son.addEventListener('change', function() { f.son = son.value; });
+        const gun = e('input', { type: 'date', value: f.gun, min: gunEkle(bugun(), -7), max: bugun(), 'aria-label': 'Verildiği gün' });
+        // Son gün verildiği günden önce kalmasın.
+        gun.addEventListener('change', function() { f.gun = gun.value; if (f.son && f.gun && f.son < f.gun) { f.son = f.gun; son.value = f.gun; } });
+        const yapildi = e('input', { type: 'checkbox', 'aria-label': 'O gün yapıldı' });
+        yapildi.checked = !!f.yapildi;
+        yapildi.addEventListener('change', function() { f.yapildi = yapildi.checked; govdeCiz(); });
+        const not = f.yapildi ? e('input', { type: 'text', value: f.not, maxlength: '2000', placeholder: 'Ne yapıldı (isteğe bağlı)', 'aria-label': 'Ne yapıldı', stil: 'flex:1;min-width:220px' }) : null;
+        if (not) not.addEventListener('input', function() { f.not = not.value; });
+        let dosyaYeri;
+        if (f.dosya) {
+            dosyaYeri = e('span', { sinif: 'r-etiket' }, [f.dosya.ad, e('button', { type: 'button', 'aria-label': 'Dosyayı kaldır', title: 'Dosyayı kaldır', metin: '✕',
+                onclick: function() { f.dosya = null; govdeCiz(); } })]);
+        } else {
+            const ara = e('input', { type: 'search', value: f.ara, placeholder: 'Dosya (isteğe bağlı): dosya no ya da taraf adı', 'aria-label': 'Dosya ara' });
+            const liste = e('div', { sinif: 'sonuc', role: 'listbox' });
+            const listeCiz = function() {
+                bos(liste);
+                const l = f.sonuclar;
+                liste.style.display = l && f.ara.trim().length >= 3 ? '' : 'none';
+                if (!l) return;
+                if (!l.length) { liste.appendChild(e('div', { sinif: 'alt', stil: 'padding:6px 10px', metin: 'Büroda böyle bir dosya yok.' })); return; }
+                l.slice(0, 8).forEach(function(s) {
+                    const tr = (s.taraflar || []).slice(0, 2).map(function(t) { return t.ad; }).join(' / ');
+                    const ad = (s.dosya_no || '') + ' · ' + (s.mahkeme || '');
+                    liste.appendChild(e('button', { type: 'button', role: 'option', onclick: function() { f.dosya = { id: s.id, ad: ad + (tr ? ' · ' + tr : '') }; f.sonuclar = null; f.ara = ''; govdeCiz(); } },
+                        [e('div', { metin: ad }), tr ? e('div', { sinif: 'alt', metin: tr }) : null]));
+                });
+            };
+            ara.addEventListener('input', function() {
+                f.ara = ara.value;
+                clearTimeout(vAraZaman);
+                if (f.ara.trim().length < 3) { f.sonuclar = null; listeCiz(); return; }
+                const sira = ++vAraSira;
+                vAraZaman = setTimeout(async function() {
+                    try {
+                        const r = await istek('dosya_ara?q=' + encodeURIComponent(f.ara.trim()));
+                        if (sira !== vAraSira || d.verilen !== f) return;
+                        f.sonuclar = r.sonuclar || [];
+                    } catch (x) { if (sira === vAraSira) f.sonuclar = []; }
+                    listeCiz();
+                }, 300);
+            });
+            ara.addEventListener('keydown', function(ev) { if (ev.key === 'Escape') { f.sonuclar = null; listeCiz(); } });
+            listeCiz();
+            dosyaYeri = e('div', { sinif: 'ara' }, [ara, liste]);
+        }
+        govde.appendChild(e('div', { sinif: 'r-form', role: 'group', 'aria-label': 'Verilen iş ekle' }, [
+            e('div', { sinif: 'sat' }, [e('b', { metin: 'Verilen iş ekle' }), is]),
+            e('div', { sinif: 'sat' }, [e('label', null, ['İsteyen', isteyen]), e('label', { title: 'İş o günün raporunda görünür (en çok 7 gün geriye)' }, ['Verildiği gün', gun]),
+                e('label', null, ['Son gün', son]), dosyaYeri]),
+            e('div', { sinif: 'sat' }, [e('label', { title: 'İş verildiği gün yapılmış olarak kaydedilir' }, [yapildi, 'O gün yapıldı']), not]),
+            e('div', { sinif: 'sat' }, [e('button', { sinif: 'i-d ana kucuk', type: 'button', metin: f.kaydediliyor ? 'Kaydediliyor…' : 'Kaydet', disabled: f.kaydediliyor, onclick: verilenKaydet }),
+                e('button', { sinif: 'i-d kucuk', type: 'button', metin: 'Vazgeç', onclick: function() { d.verilen = null; govdeCiz(); } }),
+                e('span', { sinif: 'alt', stil: 'font-size:12px;color:var(--i-soluk)', metin: 'İş sizin İş Listenize de yazılır; yapılınca "Yapıldı" deyin.' })]),
+        ]));
+    }
+    async function verilenKaydet() {
+        const f = d.verilen;
+        if (!f || f.kaydediliyor) return;
+        if (!f.baslik.trim()) { bildir('Verilen işi yazın.', 'hata'); return; }
+        if (!f.isteyen) { bildir('İşi kimin istediğini seçin.', 'hata'); return; }
+        f.kaydediliyor = true; govdeCiz();
+        try {
+            await istek('is/ac', { baslik: f.baslik.trim(), son_tarih: f.son || f.gun || bugun(), dosya_id: f.dosya ? f.dosya.id : null, talep_eden_id: Number(f.isteyen),
+                verilis_gunu: f.gun || '', yapildi: !!f.yapildi, not: f.yapildi ? f.not.trim() : '' });
+            const g = f.gun && f.gun !== bugun() ? f.gun.split('-').reverse().join('.') : '';
+            d.verilen = null;
+            bildir('Verilen iş eklendi' + (g ? '; ' + g + ' raporunda görünür' : '') + '.', 'tamam');
+            yukle();
+        } catch (x) { f.kaydediliyor = false; bildir(x.message, 'hata'); govdeCiz(); }
+    }
+    async function sadePdfIndir() {
+        const v = d.veri, p = document.getElementById('cu-rapor-pdf');
+        if (!v || (p && p.disabled)) return;
+        if (p) p.disabled = true;
+        try {
+            const r = await cuFetch(UC + 'gunluk_rapor_pdf', { method: 'POST', cache: 'no-store', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rapor: v, sade: true }) });
+            if (!r.ok) { let m = 'PDF hazırlanamadı (' + r.status + ').'; try { m = (await r.json()).error || m; } catch (x) {} throw new Error(m); }
+            const ad = (/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '') || [])[1] || 'Gunluk_Rapor_Sade.pdf';
+            const url = URL.createObjectURL(await r.blob());
+            const a = e('a', { href: url, download: ad, 'data-uyap-internal': '1', stil: 'display:none' });
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(function() { URL.revokeObjectURL(url); }, 30000);
+            bildir('PDF indirildi: ' + ad, 'tamam');
+        } catch (x) { bildir(x.message, 'hata'); }
+        if (p) p.disabled = false;
     }
 
     // ── Elle yazılan iş kaydı ("İş kaydı ekle"): sayfanın içinde form; kişi oturumdan, en çok 7 gün geriye ──

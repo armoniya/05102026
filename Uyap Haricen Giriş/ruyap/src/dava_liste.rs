@@ -74,6 +74,9 @@ pub struct Inner {
     pub birlesen: usize,
     /// Tarafı olmayan dosyalar: (büro kimliği, UYAP dosya kimliği).
     pub taraf_adaylari: Vec<(i64, String)>,
+    /// Çok avukatlı oturum: taraf adayının UYAP dosya kimliği hangi avukatın oturumunda alındı (taraflar da o
+    /// oturumdan sorulur; UYAP dosyaId'si oturuma bağlı olabilir).
+    pub taraf_avukati: HashMap<i64, Option<String>>,
     pub i: usize,
     pub toplam: usize,
     pub taraf_alinan: usize,
@@ -282,7 +285,29 @@ async fn listele(t: &Tarama) -> Result<(), String> {
         (g.turler.clone(), g.durumlar.clone())
     };
     let adlar: HashMap<i16, &str> = crate::dava_veri::DAVA_YARGI_TURLERI.iter().copied().collect();
-    for (y, turler) in hepsi {
+    // Çok avukatlı oturum (aşama 6, 14.12.2026): liste her avukatın oturumuyla ayrı alınır (UYAP her avukata yalnız
+    // kendi dosyalarını verir); bulunan dosya o avukata bağlanır (dosya_avukat). Tek avukatta eskisi gibi tek tur.
+    // Mahkeme türü listesi avukattan bağımsız, varsayılan oturumla bir kez alınır.
+    let oturumlar: Vec<Option<String>> = if crate::avukat_veri::coklu_mu() {
+        crate::uyap_proxy::avukat_oturumlari()
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| {
+                let d = crate::avukat_veri::oturum_durumu(k);
+                if !d.kullanilabilir() {
+                    t.uyari(format!("Avukat oturumu {k} {}: bu avukatın dosyaları alınmadı.", d.etiket()));
+                }
+                d.kullanilabilir()
+            })
+            .map(Some)
+            .collect()
+    } else {
+        vec![None]
+    };
+    for avukat in oturumlar {
+    t.ind.avukat_ayarla(avukat.clone());
+    let avukat_db = crate::icra_guncelle::avukat_db_kimligi(avukat.clone().or_else(crate::uyap_proxy::varsayilan_avukat_anahtari)).await;
+    for (y, turler) in hepsi.clone() {
         let yad = adlar.get(&y).copied().unwrap_or("");
         let mut adet = 0usize;
         for (n, (kod, tad)) in turler.iter().enumerate() {
@@ -302,7 +327,17 @@ async fn listele(t: &Tarama) -> Result<(), String> {
                     for rec in kayitlar {
                         let etiket = format!("{} {}", metin(rec.get("birimAdi")), metin(rec.get("dosyaNo")));
                         let uyap_id = metin(rec.get("dosyaId"));
-                        match vt(move |c| kaydet(c, &rec, y)).await {
+                        match vt(move |c| {
+                            let r = kaydet(c, &rec, y)?;
+                            if let Some(a) = avukat_db {
+                                if let Err(e) = crate::avukat_veri::dosya_avukat_bagla(c, r.0, a) {
+                                    println!("[!] Dava dosyası avukata bağlanamadı (dosya {}, avukat {a}): {e}", r.0);
+                                }
+                            }
+                            Ok(r)
+                        })
+                        .await
+                        {
                             Ok((id, yeni, birlesen, tarafsiz)) => {
                                 adet += 1;
                                 let mut g = t.inner.lock().unwrap();
@@ -311,6 +346,7 @@ async fn listele(t: &Tarama) -> Result<(), String> {
                                 g.birlesen += birlesen;
                                 if tarafsiz && !uyap_id.is_empty() && !g.taraf_adaylari.iter().any(|x| x.0 == id) {
                                     g.taraf_adaylari.push((id, uyap_id));
+                                    g.taraf_avukati.insert(id, avukat.clone());
                                 }
                             }
                             Err(e) => t.uyari(format!("{etiket}: kaydedilemedi ({e})")),
@@ -322,8 +358,17 @@ async fn listele(t: &Tarama) -> Result<(), String> {
                 }
             }
         }
-        t.inner.lock().unwrap().sayilar.push((y, adet));
+        {
+            // Çok avukatta aynı yargı türü her avukat için bir kez sayılır: toplanır.
+            let mut g = t.inner.lock().unwrap();
+            match g.sayilar.iter_mut().find(|x| x.0 == y) {
+                Some(x) => x.1 += adet,
+                None => g.sayilar.push((y, adet)),
+            }
+        }
     }
+    }
+    t.ind.avukat_ayarla(None);
     Ok(())
 }
 
@@ -341,6 +386,8 @@ async fn taraflari_al(t: &Tarama) -> Result<(), String> {
         }
         t.ind.iptal_kontrol()?;
         t.mesaj_yaz(format!("Taraflar alınıyor: {}/{}", sira + 1, t.inner.lock().unwrap().toplam));
+        let avukat = t.inner.lock().unwrap().taraf_avukati.get(&id).cloned().flatten();
+        t.ind.avukat_ayarla(avukat);
         let veri = uyap(t, TARAF_BILGILERI, &json!({"dosyaId": uyap_id})).await?;
         match veri.as_ref().and_then(Value::as_array).cloned() {
             Some(liste) => {
@@ -352,7 +399,9 @@ async fn taraflari_al(t: &Tarama) -> Result<(), String> {
         let mut g = t.inner.lock().unwrap();
         g.i = sira + 1;
         g.taraf_adaylari.retain(|x| x.0 != id);
+        g.taraf_avukati.remove(&id);
     }
+    t.ind.avukat_ayarla(None);
     Ok(())
 }
 

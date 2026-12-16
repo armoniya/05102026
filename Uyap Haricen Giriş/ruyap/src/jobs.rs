@@ -187,6 +187,22 @@ impl JobContext {
         Self { job }
     }
 
+    /// İşin avukat oturumu (çok avukatlı oturum, aşama 4): `params.avukat` (oturum anahtarı = UYAP avukat kimliği).
+    /// Tarayıcıdan başlatılan işte verilmemişse vekil sunucu tarayıcının o anki avukatını yazar (`handle_control`).
+    pub fn avukat(&self) -> Option<String> {
+        let g = self.job.inner.lock().unwrap();
+        g.params.get("avukat").and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    /// İşin oturumu: avukat verilmişse yalnız o (başka avukata düşülmez), değilse varsayılan.
+    pub fn gw(&self) -> Result<Arc<uyap_proxy::GatewaySession>, String> {
+        let avukat = self.avukat();
+        uyap_proxy::gw_sec(avukat.as_deref()).ok_or_else(|| match avukat {
+            Some(a) => format!("Avukat oturumu hazır değil ({a})."),
+            None => "Ofis UYAP oturumu henüz hazır değil.".to_string(),
+        })
+    }
+
     pub fn check_cancel(&self) -> Result<(), JobError> {
         if self.job.cancel_flag.load(Ordering::SeqCst) {
             return Err(JobError::Cancelled("Kullanıcı tarafından iptal edildi.".to_string()));
@@ -254,8 +270,7 @@ impl JobContext {
         headers: Option<&HashMap<String, String>>,
     ) -> Result<UyapResponse, JobError> {
         self.check_cancel()?;
-        let gw = uyap_proxy::get_gw()
-            .ok_or_else(|| JobError::Failed("Ofis UYAP oturumu henüz hazır değil.".to_string()))?;
+        let gw = self.gw().map_err(JobError::Failed)?;
 
         let m = method.trim().to_uppercase();
         let is_write = runtime::is_write_method(&m);
@@ -369,8 +384,7 @@ impl JobContext {
         fields: Vec<(String, Option<String>, Vec<u8>, Option<String>)>,
     ) -> Result<UyapResponse, JobError> {
         self.check_cancel()?;
-        let gw = uyap_proxy::get_gw()
-            .ok_or_else(|| JobError::Failed("Ofis UYAP oturumu henüz hazır değil.".to_string()))?;
+        let gw = self.gw().map_err(JobError::Failed)?;
         let clean_path = path.trim_start_matches('/');
         let url = format!("{}/{}", UYAP_BASE, clean_path);
 
@@ -640,6 +654,9 @@ pub async fn handle_control(
     body: &[u8],
     kaynak: Option<&str>,
     hesap: Option<&str>,
+    // Tarayıcı isteğinin avukat oturumu (vekil sunucu seçti: X-CU-Avukat / cu_avukat / varsayılan, yetkiye göre;
+    // tek avukatlı büroda None). Çok avukatlı oturum, aşama 4 (14.12.2026).
+    istek_avukati: Option<&str>,
 ) -> (u16, HashMap<String, String>, Vec<u8>) {
     let clean = format!("/{}", path.trim_start_matches('/'));
     let m = method.trim().to_uppercase();
@@ -650,17 +667,37 @@ pub async fn handle_control(
         if m != "POST" {
             return json_resp(405, json!({"ok": false, "error": "Yalnız POST desteklenir."}));
         }
-        let gw = match uyap_proxy::get_gw() {
+        // `avukat=` (isteğe bağlı): imzalayacak avukatın oturum anahtarı; yoksa tarayıcı isteğinin avukatı (X-CU-Avukat /
+        // cu_avukat). Verilip oturumu yoksa başka avukatın kartına düşülmez. Çok avukatlı büroda avukat hiç belli değilse
+        // (çalışanın yetkili avukatı yok) imzalanmaz (14.12.2026).
+        let avukat = qp
+            .get("avukat")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| istek_avukati.map(str::to_string));
+        if avukat.is_none() && crate::avukat_veri::coklu_mu() {
+            return json_resp(403, json!({"ok": false, "error": "İmzalayacak avukat belli değil: yetkili olduğunuz bir avukatın oturumu açık değil."}));
+        }
+        if let (Some(a), Some(h)) = (avukat.as_deref(), qp.get("avukat")) {
+            // Sayfanın `avukat=` ile istediği avukat çalışanın yetkisinde mi (başlıktaki gibi; tek avukatta denetim yok).
+            if crate::avukat_veri::coklu_mu() && !h.trim().is_empty() {
+                let hs = hesap.map(str::to_string);
+                let kapsam = tokio::task::spawn_blocking(move || crate::avukat_veri::kapsam_onbellekli(hs.as_deref())).await.unwrap_or_default();
+                if !kapsam.izinli_anahtar(a) {
+                    return json_resp(403, json!({"ok": false, "error": "Bu avukatla iş yapma yetkiniz yok."}));
+                }
+            }
+        }
+        let gw = match uyap_proxy::gw_sec(avukat.as_deref()) {
             Some(g) => g,
             None => {
-                return json_resp(
-                    503,
-                    json!({"ok": false, "error": "Ofis UYAP oturumu henüz hazır değil."}),
-                )
+                let hata = match &avukat {
+                    Some(a) => format!("Avukat oturumu bulunamadı ({a})."),
+                    None => "Ofis UYAP oturumu henüz hazır değil.".to_string(),
+                };
+                return json_resp(503, json!({"ok": false, "error": hata}));
             }
         };
-        let pin = gw.login_args.pin.clone().unwrap_or_default();
-        let cert_id = gw.cert_id.lock().clone();
         // Sayfa dosya adını `name=` ile yollar (Python sürümü de onu okuyordu); okunmazsa Word/PDF
         // UDF sanılıp "Geçersiz UDF" ile reddedilir.
         let filename = qp
@@ -676,20 +713,18 @@ pub async fn handle_control(
             use sha2::Digest as _;
             let ozet = hex::encode(sha2::Sha256::digest(&body_vec));
             println!(
-                "[e-imza] {} | kaynak={} | dosya={:?} | {} bayt | sha256={}",
+                "[e-imza] {} | kaynak={} | avukat={} | dosya={:?} | {} bayt | sha256={}",
                 chrono::Local::now().format("%d.%m.%Y %H:%M:%S"),
                 kaynak.unwrap_or("-"),
+                gw.anahtar.lock().clone(),
                 filename.chars().take(120).collect::<String>(),
                 body_vec.len(),
                 ozet
             );
         }
-        let sign_res = tokio::task::spawn_blocking(move || {
-            udf_signer::sign_document(&body_vec, &filename, cert_id.as_deref(), &pin)
-        })
-        .await;
+        let sign_res = gw.belge_imzala(body_vec, filename).await;
         return match sign_res {
-            Ok(Ok(signed_bytes)) => {
+            Ok(signed_bytes) => {
                 let mut headers = HashMap::new();
                 headers.insert(
                     "content-type".to_string(),
@@ -697,8 +732,7 @@ pub async fn handle_control(
                 );
                 (200, headers, signed_bytes)
             }
-            Ok(Err(e)) => json_resp(400, json!({"ok": false, "error": e.0})),
-            Err(e) => json_resp(500, json!({"ok": false, "error": e.to_string()})),
+            Err(e) => json_resp(400, json!({"ok": false, "error": e})),
         };
     }
 
@@ -714,7 +748,7 @@ pub async fn handle_control(
         if !toplu_is_acik() && m == "POST" {
             return json_resp(403, json!({"ok": false, "error": "Toplu işlem şu anda kapalı."}));
         }
-        return crate::evrak_toplu::handle_http(&m, &clean, &qp, body).await;
+        return crate::evrak_toplu::handle_http(&m, &clean, &qp, body, istek_avukati).await;
     }
 
     // 4) /__uyap_agent__/gerekceli/... (panel ve Python sürümüyle aynı adres)
@@ -731,6 +765,14 @@ pub async fn handle_control(
             return json_resp(403, json!({"ok": false, "error": "Toplu işlem şu anda kapalı."}));
         }
         return crate::dava_liste::handle_http(&m, &clean, body).await;
+    }
+
+    // 4a') /__uyap_agent__/dava_durusma/... (duruşma listesini UYAP'tan alma; sayfa sorar, 15.12.2026)
+    if clean == crate::dava_durusma::ON_EK || clean.starts_with(&format!("{}/", crate::dava_durusma::ON_EK)) {
+        if !toplu_is_acik() && m == "POST" {
+            return json_resp(403, json!({"ok": false, "error": "Toplu işlem şu anda kapalı."}));
+        }
+        return crate::dava_durusma::handle_http(&m, &clean, body).await;
     }
 
     // 4b) /__uyap_agent__/icra_guncelle/... (icra dosyalarını UYAP'tan güncelleme)
@@ -775,7 +817,27 @@ pub async fn handle_control(
             if job_type.is_empty() {
                 return json_resp(400, json!({"ok": false, "error": "İş türü ('type') gerekli."}));
             }
-            let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+            let mut params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+            // Çok avukatlı oturum: iş avukat belirtmediyse tarayıcının o anki avukatıyla (sayfadaki dosya kimlikleri o
+            // avukatın oturumundan). Avukat belirttiyse çalışanın yetkisinde olmalı.
+            if let Some(o) = params.as_object_mut() {
+                let istenen = o.get("avukat").and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                match istenen {
+                    Some(a) if crate::avukat_veri::coklu_mu() => {
+                        let hs = hesap.map(str::to_string);
+                        let kapsam = tokio::task::spawn_blocking(move || crate::avukat_veri::kapsam_onbellekli(hs.as_deref())).await.unwrap_or_default();
+                        if !kapsam.izinli_anahtar(&a) {
+                            return json_resp(403, json!({"ok": false, "error": "Bu avukatla iş yapma yetkiniz yok."}));
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let Some(a) = istek_avukati {
+                            o.insert("avukat".into(), json!(a));
+                        }
+                    }
+                }
+            }
             let owner = kaynak.unwrap_or("local");
             return match MANAGER.submit(job_type, params, owner) {
                 Ok(job) => json_resp(200, json!({"ok": true, "job": job.to_dict(0)})),

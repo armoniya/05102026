@@ -203,7 +203,7 @@ pub fn dosya_maas<C: GenericClient>(c: &mut C, dosya: i64, bugun: NaiveDate) -> 
             if yeniden {
                 durum = "yeniden";
             }
-            let vkn: String = r.get::<_, String>(2).chars().filter(|c| c.is_ascii_digit()).collect();
+            let vkn = crate::maas_haczi_gonder::vkn(&r.get::<_, String>(2));
             let tc: String = r.get::<_, String>(18).chars().filter(|c| c.is_ascii_digit()).collect();
             let kimlik = if vkn.len() == 10 { "vkn" } else if tc.len() == 11 { "tckn" } else { "" };
             let teb = z.and_then(|z| z.tebligatlar.iter().find(|t| isveren_es(&isveren_anahtari(&t.0), &a)).or(z.tebligatlar.first()));

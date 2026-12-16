@@ -120,7 +120,10 @@ pub trait Uyap: Send + Sync {
     fn post_tek(&self, uc: &'static str, govde: Value) -> impl Future<Output = Result<Option<Value>, String>> + Send;
 }
 
-pub(crate) struct GercekUyap(pub(crate) Arc<Indirme>);
+/// İkinci alan: imzalayacak avukatın oturum anahtarı (`uyap_proxy::get_gw_avukat`); None → işin avukatı
+/// (`Indirme::avukat`, çok avukatlı toplu işte her grupta değişir; aşama 4, 14.12.2026), o da yoksa varsayılan avukat.
+/// İstekler (`evrak_toplu::_uyap*`) de `Indirme::avukat`ın oturumundan gider: istek ve imza hep aynı avukatla.
+pub(crate) struct GercekUyap(pub(crate) Arc<Indirme>, pub(crate) Option<String>);
 
 impl Uyap for GercekUyap {
     fn post(&self, uc: &'static str, govde: Value) -> impl Future<Output = Result<Option<Value>, String>> + Send {
@@ -139,14 +142,13 @@ impl Uyap for GercekUyap {
         async move { evrak_toplu::_uyap(&ind, "POST", uc, Some(&govde), None).await.map(|(st, _, b, _)| (st, b)) }
     }
     fn imzala(&self, udf: Vec<u8>, ad: String) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+        let avukat = self.1.clone().or_else(|| self.0.avukat());
         async move {
-            let gw = crate::uyap_proxy::get_gw().ok_or("UYAP oturumu hazır değil.")?;
-            let pin = gw.login_args.pin.clone().unwrap_or_default();
-            let sertifika = gw.cert_id.lock().clone();
-            tokio::task::spawn_blocking(move || crate::udf_signer::sign_document(&udf, &ad, sertifika.as_deref(), &pin))
-                .await
-                .map_err(|e| format!("İmzalama tamamlanamadı: {e}"))?
-                .map_err(|e| format!("E-imza: {}", e.0))
+            let gw = crate::uyap_proxy::gw_sec(avukat.as_deref()).ok_or_else(|| match &avukat {
+                Some(a) => format!("Avukat oturumu hazır değil ({a})."),
+                None => "UYAP oturumu hazır değil.".to_string(),
+            })?;
+            gw.belge_imzala(udf, ad).await.map_err(|e| format!("E-imza: {e}"))
         }
     }
     fn yukle(&self, uc: &'static str, alanlar: Vec<(String, Option<String>, Vec<u8>)>) -> impl Future<Output = Result<Option<Value>, String>> + Send {
@@ -613,6 +615,16 @@ pub struct TaramaInner {
     /// İşi başlatan büro hesabı (Taleplerim personel raporu, 08.12.2026: gönderim kaydındaki "yazan"). Yoksa bu
     /// bilgisayarda programa girişli hesap.
     pub yapan: Option<String>,
+    // ── Çok avukatlı oturum (aşama 4–6, 14.12.2026; `coklu_akis`) ──
+    /// Şu an işlenen avukat grubunun `avukat.id`'si: UYAP'ta bu avukatın oturumuyla bulunan dosyalar ona bağlanır
+    /// (`dosya_avukat`). Tek avukatlı büroda varsayılan avukatın kaydı (biliniyorsa).
+    pub avukat_db: Option<i64>,
+    /// Bütün liste birden çok avukatla alınıyorsa görülen dosyaların birikimi: kapanan dosya denetimi yalnız son grupta,
+    /// bütün avukatların listesiyle yapılır (yoksa A'nın listesinde olmayan B dosyası "kapandı" sanılırdı).
+    pub coklu_gorulen: Option<Vec<i64>>,
+    pub coklu_son_grup: bool,
+    /// Bir avukat grubu yarıda kaldı / oturumu yoktu: liste eksik, kapanan dosya denetimi yapılmaz.
+    pub coklu_eksik: bool,
 }
 
 /// `evrak_toplu::Indirme`'nin iptal / doğrulama / yavaşlatma davranışını aynen kullanır (durum, mesaj, captcha
@@ -969,7 +981,15 @@ pub(crate) async fn kimlik_yenile<U: Uyap>(t: &Tarama, u: &U, dosya: i64, eski: 
         None => {}
     }
     let Some((birim_id, yil, sira_no, tur_kod)) = anahtar.filter(|a| !a.0.is_empty()) else { return Ok(None) };
-    let a = ArananDosya { id: dosya, yil, sira_no, tur_kod, durum_kod: 1, birim_id, birim_ad: String::new() };
+    // Dava dosyası (dava penceresi) kendi mahkeme türü / yargı koduyla aranır; bilinmiyorsa icra gibi.
+    let (yargi, birim_turu2) = aranan_dosyalar(vec![dosya])
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .next()
+        .map(|x| (x.yargi, x.birim_turu2))
+        .unwrap_or((YargiTuru::Icra.kod(), String::new()));
+    let a = ArananDosya { id: dosya, yil, sira_no, tur_kod, durum_kod: 1, birim_id, birim_ad: String::new(), yargi, birim_turu2 };
     let k = match dosya_ara(t, u, &a, 1).await? {
         Ok(Some(r)) => teb::metin(&r, "dosyaId"),
         _ => return Ok(None),
@@ -1299,6 +1319,7 @@ async fn kunyeleri_yaz(t: &Tarama, kayitlar: Vec<Value>) -> Result<KunyeSonucu, 
     let mut gorulen: Vec<i64> = Vec::new();
     let mut eslesme: Vec<(i64, String, String)> = Vec::new();
     let mut yeniler: HashSet<i64> = HashSet::new();
+    let avukat_db = t.inner.lock().unwrap().avukat_db;
     for parca in kayitlar.chunks(250) {
         t.ind.iptal_kontrol()?;
         let parca = parca.to_vec();
@@ -1308,7 +1329,7 @@ async fn kunyeleri_yaz(t: &Tarama, kayitlar: Vec<Value>) -> Result<KunyeSonucu, 
             let mut yeni: Vec<i64> = Vec::new();
             for rec in &parca {
                 let etiket = format!("{} {}", teb::metin(rec, "birimAdi"), teb::metin(rec, "dosyaNo"));
-                match veri::dosya_kunyesi_kaydet(c, rec, Some(YargiTuru::Icra.kod())) {
+                match kunye_kaydet_bagla(c, rec, avukat_db, YargiTuru::Icra.kod()) {
                     Ok((id, y)) => {
                         if y {
                             yeni.push(id);
@@ -1769,7 +1790,8 @@ async fn kapananlari_uzlastir<U: Uyap>(t: &Tarama, u: &U, gorulen: Vec<i64>) -> 
         match eslesen {
             Some(rec) => {
                 let durum = teb::metin(&rec, "dosyaDurum");
-                vt(move |c| veri::dosya_kunyesi_kaydet(c, &rec, Some(YargiTuru::Icra.kod())).map(|_| ())).await?;
+                let avukat_db = t.inner.lock().unwrap().avukat_db;
+                vt(move |c| kunye_kaydet_bagla(c, &rec, avukat_db, YargiTuru::Icra.kod()).map(|_| ())).await?;
                 t.inner.lock().unwrap().kapandi += 1;
                 let _ = id;
                 t.uyari(format!("✔ {etiket} kapalı olarak güncellendi ({}).", if durum.is_empty() { "Kapalı".into() } else { durum }));
@@ -2218,7 +2240,8 @@ async fn yalniz_ptt<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
     Ok(())
 }
 
-/// UYAP'ta numarasıyla aranacak bir icra dosyası (veritabanından).
+/// UYAP'ta numarasıyla aranacak bir dosya (veritabanından). İcra dosyası; tek dosya işinde dava dosyası da
+/// (15.12.2026, dava dosya penceresi): aramada mahkeme türü kodu (`birimTuru2`) ve yargı türü (`birimTuru3`) dosyanınkidir.
 #[derive(Debug, Clone)]
 struct ArananDosya {
     id: i64,
@@ -2228,6 +2251,9 @@ struct ArananDosya {
     durum_kod: i32,
     birim_id: String,
     birim_ad: String,
+    yargi: i16,
+    /// Aramadaki `birimTuru2`: icrada sabit, davada birimin mahkeme türü kodu (bilinmiyorsa adından tahmin).
+    birim_turu2: String,
 }
 
 impl ArananDosya {
@@ -2236,6 +2262,18 @@ impl ArananDosya {
     }
     fn etiket(&self) -> String {
         format!("{} {}", self.birim_ad, self.no())
+    }
+    fn icra(&self) -> bool {
+        self.yargi == YargiTuru::Icra.kod()
+    }
+    /// Arama gövdesindeki birim türleri: icrada "1101" / "2"; davada mahkeme türü kodu / yargı türü kodu (dava_liste'nin
+    /// canlıda çalışan aramasıyla aynı biçim).
+    fn birim_turleri(&self) -> (String, String) {
+        if self.icra() {
+            (BIRIM_TURU2.into(), BIRIM_TURU3.into())
+        } else {
+            (self.birim_turu2.clone(), self.yargi.to_string())
+        }
     }
     /// UYAP kaydı bu dosya mı (daire, numara, tür).
     fn uyar(&self, r: &Value) -> bool {
@@ -2250,9 +2288,11 @@ impl ArananDosya {
 async fn aranan_dosyalar(idler: Vec<i64>) -> Result<Vec<ArananDosya>, String> {
     vt(move |c| {
         Ok(c.query(
-            "SELECT d.id, d.yil, d.sira_no, d.tur_kod, d.durum_kod, b.birim_id, b.ad FROM dosya d JOIN birim b ON b.id = d.birim_id
-              WHERE d.id = ANY($1) AND d.yargi_turu = 2 ORDER BY d.yil DESC, d.sira_no DESC",
-            &[&idler],
+            "SELECT d.id, d.yil, d.sira_no, d.tur_kod, d.durum_kod, b.birim_id, b.ad, d.yargi_turu, b.turu2
+               FROM dosya d JOIN birim b ON b.id = d.birim_id
+              WHERE d.id = ANY($1) AND (d.yargi_turu = 2 OR (d.yargi_turu = ANY($2) AND b.birim_id NOT LIKE 'elle-%'))
+              ORDER BY d.yil DESC, d.sira_no DESC",
+            &[&idler, &crate::dava_veri::DAVA_YARGI_TURLERI.iter().map(|(k, _)| *k).collect::<Vec<i16>>()],
         )
         .map_err(|e| format!("veritabanı: {e}"))?
         .iter()
@@ -2263,7 +2303,9 @@ async fn aranan_dosyalar(idler: Vec<i64>) -> Result<Vec<ArananDosya>, String> {
             tur_kod: s.get(3),
             durum_kod: s.get(4),
             birim_id: s.get(5),
+            birim_turu2: crate::dava_veri::mahkeme_turu_kodu(&s.get::<_, String>(8), &s.get::<_, String>(6)).unwrap_or_default().to_string(),
             birim_ad: s.get(6),
+            yargi: s.get(7),
         })
         .collect())
     })
@@ -2275,8 +2317,9 @@ async fn aranan_dosyalar(idler: Vec<i64>) -> Result<Vec<ArananDosya>, String> {
 async fn dosya_ara<U: Uyap>(t: &Tarama, u: &U, a: &ArananDosya, ilk_durum: i64) -> Result<Result<Option<Value>, String>, String> {
     for durum in [ilk_durum, 1 - ilk_durum] {
         t.ind.iptal_kontrol()?;
+        let (bt2, bt3) = a.birim_turleri();
         let govde = json!({"dosyaDurumKod": durum, "pageSize": 50, "pageNumber": 1, "dosyaYil": a.yil, "dosyaSira": a.sira_no,
-                           "birimId": a.birim_id, "birimTuru2": BIRIM_TURU2, "birimTuru3": BIRIM_TURU3});
+                           "birimId": a.birim_id, "birimTuru2": bt2, "birimTuru3": bt3});
         let v = u.post(ARAMA, govde).await?;
         if let Some(neden) = sayfa_gecersiz(&v) {
             return Ok(Err(neden));
@@ -2398,6 +2441,9 @@ async fn tek_dosya<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
     let a = aranan_dosyalar(vec![dosya]).await?.into_iter().next().ok_or("Dosya veritabanında yok ya da icra dosyası değil.")?;
     let etiket = a.etiket();
     t.inner.lock().unwrap().dosya_etiket = etiket.clone();
+    if !a.icra() && a.birim_turu2.is_empty() {
+        return Err(format!("{etiket}: mahkemenin UYAP türü bilinmiyor, dosya aranamadı. Duruşma listesini ya da Dava Takip'te dosya listesini UYAP'tan alınca öğrenilir."));
+    }
     if let Some(uyap_id) = bilinen {
         // Dosya içinden "Dosyaya tebligat ekle": yalnız seçilen tebligat belgeleri (en az istek).
         return dosya_tebligat_adimi(t, u, dosya, uyap_id, etiket, &secim).await;
@@ -2421,7 +2467,10 @@ async fn tek_dosya<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
     let uyap_id = teb::metin(&rec, "dosyaId");
     let durum = teb::metin(&rec, "dosyaDurum");
     t.inner.lock().unwrap().dosya_uyap_kimligi = Some(uyap_id.clone()).filter(|x| !x.is_empty());
-    vt(move |c| veri::dosya_kunyesi_kaydet(c, &rec, Some(YargiTuru::Icra.kod())).map(|_| ())).await?;
+    let avukat_db = t.inner.lock().unwrap().avukat_db;
+    // Dava dosyası dava olarak kalır (künye yazımı yargı türünü yeniden yazar).
+    let yargi = a.yargi;
+    vt(move |c| kunye_kaydet_bagla(c, &rec, avukat_db, yargi).map(|_| ())).await?;
     {
         let mut g = t.inner.lock().unwrap();
         g.alinan = 1;
@@ -2434,7 +2483,10 @@ async fn tek_dosya<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
         takip_ayrintilari(t, u, vec![(dosya, uyap_id.clone(), etiket.clone())]).await?;
     }
     if taraf {
-        taraflari_cek(t, u, vec![TarafIsi { dosya, uyap_id: uyap_id.clone(), etiket: etiket.clone(), borclu_listesi: true, taraf_bilgisi: true, evrak: evrak_gerekli(dosya).await? }]).await?;
+        // Borçlu listesi (kimlik veren uç) yalnız icrada; dava dosyasında taraf bilgileri yeter.
+        let icra = a.icra();
+        taraflari_cek(t, u, vec![TarafIsi { dosya, uyap_id: uyap_id.clone(), etiket: etiket.clone(), borclu_listesi: icra, taraf_bilgisi: true,
+                                             evrak: icra && evrak_gerekli(dosya).await? }]).await?;
     }
     if tebligat {
         dosya_tebligat_adimi(t, u, dosya, uyap_id.clone(), etiket.clone(), &secim).await?;
@@ -2995,7 +3047,9 @@ pub async fn akis<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
             tebligatlari_cek(t, u, dosyalar).await?;
         }
         if kapanan {
-            kapananlari_uzlastir(t, u, gorulen).await?;
+            if let Some(gorulen) = kapanan_gorulen(t, gorulen) {
+                kapananlari_uzlastir(t, u, gorulen).await?;
+            }
         }
         Ok(())
     }
@@ -3005,6 +3059,267 @@ pub async fn akis<U: Uyap>(t: &Tarama, u: &U) -> Result<(), String> {
     hesapla(t).await?;
     t.asama("bitti", 0);
     Ok(())
+}
+
+// ── Çok avukatlı oturum (aşama 4–6, 14.12.2026) ─────────────────────────────────────────────────
+
+/// Künyeyi yazar; iş bir avukatın oturumuyla yürüyorsa dosyayı o avukata bağlar (UYAP her avukata yalnız kendi
+/// dosyalarını verir: o oturumda bulunan dosyada avukat vekildir). Bağ yazılamazsa künye yine yazılmış sayılır.
+fn kunye_kaydet_bagla(c: &mut postgres::Client, rec: &Value, avukat_db: Option<i64>, yargi: i16) -> Result<(i64, bool), String> {
+    let (id, yeni) = veri::dosya_kunyesi_kaydet(c, rec, Some(yargi))?;
+    if let Some(a) = avukat_db {
+        if let Err(e) = crate::avukat_veri::dosya_avukat_bagla(c, id, a) {
+            println!("[!] Dosya avukata bağlanamadı (dosya {id}, avukat {a}): {e}");
+        }
+    }
+    Ok((id, yeni))
+}
+
+/// Kapanan dosya denetiminin göreceği dosyalar. Tek grupta (tek avukat) hemen; çok avukatta birikir, yalnız son grupta
+/// ve hiçbir grup eksik kalmadıysa bütün avukatların listesiyle (None: bu turda denetim yok).
+fn kapanan_gorulen(t: &Tarama, gorulen: Vec<i64>) -> Option<Vec<i64>> {
+    let mut g = t.inner.lock().unwrap();
+    let (son, eksik) = (g.coklu_son_grup, g.coklu_eksik);
+    let Some(birikim) = g.coklu_gorulen.as_mut() else {
+        // Tek avukat (ya da seçili dosyalar): eskisi gibi hemen.
+        return Some(gorulen);
+    };
+    birikim.extend(gorulen);
+    if !son {
+        return None;
+    }
+    if eksik {
+        g.uyarilar.push("⚠️ Bir avukatın dosya listesi alınamadı: kapanan dosya denetimi bu turda yapılmadı.".into());
+        return None;
+    }
+    let mut hepsi = birikim.clone();
+    hepsi.sort_unstable();
+    hepsi.dedup();
+    Some(hepsi)
+}
+
+/// Bu iş UYAP'a imzalı / yazma isteği gönderecek mi (gönderimde avukat belirsizse dosya atlanır; okumada herhangi bir
+/// vekil avukat yeter).
+fn gonderim_mi(g: &TaramaInner) -> bool {
+    matches!(g.mod_, Mod::Talep | Mod::YenidenTeblig)
+        || (g.mod_ == Mod::Dosya
+            && (g.dosya_pencere.var() || g.dosya_maas.is_some() || g.dosya_banka.is_some() || g.dosya_alacak.is_some() || g.dosya_varlik.is_some()))
+}
+
+/// Oturum anahtarının (UYAP avukat kimliği) `avukat.id`'si (veritabanı yoksa / kayıt yoksa None).
+pub(crate) async fn avukat_db_kimligi(anahtar: Option<String>) -> Option<i64> {
+    let k = anahtar.filter(|k| k.chars().all(|c| c.is_ascii_digit()) && !k.is_empty())?;
+    if !crate::veritabani::hazir() {
+        return None;
+    }
+    vt(move |c| crate::avukat_veri::avukat_uyap_kimligiyle(c, &k).map(|a| a.map(|a| a.id))).await.ok().flatten()
+}
+
+/// Bir avukat grubu: oturum anahtarı (None: varsayılan), `avukat.id`, görünen ad, dosyalar (None: bütün liste).
+struct AvukatGrubu {
+    anahtar: Option<String>,
+    avukat_id: Option<i64>,
+    ad: String,
+    dosyalar: Option<Vec<i64>>,
+}
+
+/// "Varsayılan" yönlendirmenin oturumu: varsayılan avukat kullanıcının kapsamındaysa o, değilse kapsamdaki ilk
+/// kullanılabilir oturum. Hiçbiri yoksa None.
+fn varsayilan_oturum(kapsam: &crate::avukat_veri::AvukatKapsami) -> Option<(String, String)> {
+    let ad = |s: &crate::uyap_proxy::GatewaySession, k: &str| {
+        s.avukat_adi.lock().clone().map(|a| crate::avukat_veri::avukat_etiketi(&a)).unwrap_or_else(|| k.to_string())
+    };
+    let uygun = |k: &str| kapsam.izinli_anahtar(k) && crate::avukat_veri::oturum_durumu(k).kullanilabilir();
+    let oturumlar = crate::uyap_proxy::avukat_oturumlari();
+    let v = crate::uyap_proxy::varsayilan_avukat_anahtari();
+    oturumlar
+        .iter()
+        .find(|(k, _)| Some(k) == v.as_ref() && uygun(k))
+        .or_else(|| oturumlar.iter().find(|(k, _)| uygun(k)))
+        .map(|(k, s)| (k.clone(), ad(s, k)))
+}
+
+/// Toplu işi avukatlara göre gruplayıp her grubu kendi avukatının oturumuyla ayrı bir [`akis`] turu olarak çalıştırır
+/// (aşama 4, kullanıcı kararları 13.12.2026). Tek avukatlı büroda doğrudan `akis` (davranış değişmez; yalnız
+/// bulunan dosyalar varsayılan avukata bağlanır).
+/// - Seçili dosyalar: her dosya [`crate::avukat_veri::yonlendir`] ile bir avukata düşer; oturumu kapalı / kilitli /
+///   yetkisiz avukatın ya da imzalayanı belirsiz (gönderimde) dosya **atlanır**, nedeni rapora yazılır, istek atılmaz.
+/// - Bütün liste ("UYAP'tan al"): kullanıcının kapsamındaki her avukatın oturumuyla ayrı ayrı (aşama 6).
+/// - Bekleme her avukatın kendi işinde 3–4 sn (`evrak_toplu::SON_ISTEK` oturum başına); avukatlar arası ortak sınır yok.
+async fn coklu_akis(t: &Arc<Tarama>) -> Result<(), String> {
+    use crate::avukat_veri::{self as av, Yonlendirme};
+    let oturumlar = crate::uyap_proxy::avukat_oturumlari();
+    if oturumlar.len() <= 1 {
+        let anahtar = oturumlar.first().map(|(k, _)| k.clone());
+        t.inner.lock().unwrap().avukat_db = avukat_db_kimligi(anahtar).await;
+        return akis(t, &GercekUyap(t.ind.clone(), None)).await;
+    }
+    let (mod_, dosya, secili, yapan, gonderim) = {
+        let g = t.inner.lock().unwrap();
+        (g.mod_, g.dosya, g.kapsam.dosyalar.clone(), g.yapan.clone(), gonderim_mi(&g))
+    };
+    let kapsam = tokio::task::spawn_blocking(move || av::kapsam_onbellekli(yapan.as_deref()))
+        .await
+        .map_err(|e| format!("Avukat yetkisi okunamadı: {e}"))?;
+    // UYAP'a dosya adına gitmeyen işler (PTT, takip türü listesi, daire araması) tek oturumla.
+    if matches!(mod_, Mod::Ptt | Mod::TakipListesi | Mod::Ara) {
+        let (k, _) = varsayilan_oturum(&kapsam).ok_or("Yetkili olduğunuz bir avukatın UYAP oturumu açık değil.")?;
+        t.inner.lock().unwrap().avukat_db = avukat_db_kimligi(Some(k.clone())).await;
+        t.ind.avukat_ayarla(Some(k));
+        return akis(t, &GercekUyap(t.ind.clone(), None)).await;
+    }
+    let grup_yap = |y: Yonlendirme, dosyalar: Option<Vec<i64>>| -> Result<AvukatGrubu, String> {
+        match y {
+            Yonlendirme::Avukat { id, anahtar, ad } => {
+                Ok(AvukatGrubu { anahtar: Some(anahtar), avukat_id: Some(id), ad: av::avukat_etiketi(&ad), dosyalar })
+            }
+            Yonlendirme::Varsayilan => {
+                let (k, ad) = varsayilan_oturum(&kapsam).ok_or("Yetkili olduğunuz bir avukatın UYAP oturumu açık değil.")?;
+                Ok(AvukatGrubu { anahtar: Some(k), avukat_id: None, ad, dosyalar })
+            }
+            Yonlendirme::Atla { neden } => Err(neden),
+        }
+    };
+    // Tek dosya (dosya penceresi): dosyanın avukatı.
+    if mod_ == Mod::Dosya {
+        let d = dosya.ok_or("Dosya seçilmedi.")?;
+        let k = kapsam.clone();
+        let y = vt(move |c| av::dosya_yonlendir(c, d, &k, gonderim)).await?;
+        let g = grup_yap(y, None).map_err(|n| format!("{n} — UYAP'a istek atılmadı."))?;
+        let avukat_db = match g.avukat_id {
+            Some(a) => Some(a),
+            None => avukat_db_kimligi(g.anahtar.clone()).await,
+        };
+        t.inner.lock().unwrap().avukat_db = avukat_db;
+        t.ind.avukat_ayarla(g.anahtar);
+        return akis(t, &GercekUyap(t.ind.clone(), None)).await;
+    }
+    // Sorgu sırası seçimsiz başlatıldıysa dosyalar sıradan (akış da aynı listeyi kurar; burada yalnız gruplamak için).
+    let secili = match (mod_, secili) {
+        (Mod::Sorgu, None) => Some(vt(|c| crate::icra_sorgu_sira::bekleyen_dosyalar(c, chrono::Local::now().date_naive()).map(|x| x.0)).await?),
+        (_, s) => s,
+    };
+    let mut gruplar: Vec<AvukatGrubu> = Vec::new();
+    let mut atlanan_satirlari: Vec<String> = Vec::new();
+    match secili {
+        Some(idler) => {
+            let k = kapsam.clone();
+            let ids = idler.clone();
+            let y = vt(move |c| av::dosyalari_yonlendir(c, &ids, &k, gonderim)).await?;
+            let gruplama = av::grupla(y);
+            if !gruplama.atlanan.is_empty() {
+                let atlanan_idler: Vec<i64> = gruplama.atlanan.iter().map(|x| x.0).collect();
+                let etiketler: HashMap<i64, String> =
+                    aranan_dosyalar(atlanan_idler).await.unwrap_or_default().into_iter().map(|a| (a.id, a.etiket())).collect();
+                atlanan_satirlari.push(format!("⏸ {} dosyaya istek atılmadı (avukat):", gruplama.atlanan.len()));
+                for (d, neden) in &gruplama.atlanan {
+                    let et = etiketler.get(d).cloned().unwrap_or_else(|| format!("dosya {d}"));
+                    t.uyari(format!("⏸ {et}: {neden} — UYAP'a istek atılmadı."));
+                    if atlanan_satirlari.len() <= 20 {
+                        atlanan_satirlari.push(format!("   {et}: {neden}"));
+                    }
+                }
+            }
+            for g in gruplama.gruplar {
+                let y = match (&g.anahtar, g.avukat_id) {
+                    (Some(a), Some(id)) => Yonlendirme::Avukat { id, anahtar: a.clone(), ad: g.ad.clone() },
+                    _ => Yonlendirme::Varsayilan,
+                };
+                let ad_yedek = format!("{} dosya", g.dosyalar.len());
+                match grup_yap(y, Some(g.dosyalar.clone())) {
+                    Ok(x) => match gruplar.iter_mut().find(|v| v.anahtar == x.anahtar) {
+                        // "Varsayılan" grubu bir avukatın grubuyla aynı oturuma düşebilir: birleştirilir.
+                        Some(v) => v.dosyalar.get_or_insert_with(Vec::new).extend(x.dosyalar.unwrap_or_default()),
+                        None => gruplar.push(x),
+                    },
+                    Err(neden) => atlanan_satirlari.push(format!("⏸ {ad_yedek}: {neden} — UYAP'a istek atılmadı.")),
+                }
+            }
+            if gruplar.is_empty() {
+                let mut g = t.inner.lock().unwrap();
+                g.rapor = atlanan_satirlari;
+                g.asama = "bitti".into();
+                return Err("Seçilen dosyaların hiçbirine istek atılamadı (avukat oturumu / yetki / imzalayan seçimi; uyarılara bakın).".into());
+            }
+        }
+        None => {
+            // Bütün liste: kapsamdaki her avukatın oturumuyla ayrı ayrı (UYAP her avukata yalnız kendi dosyalarını verir).
+            let avukatlar = vt(|c| av::avukat_bilgileri(c)).await.unwrap_or_default();
+            for (k, s) in &oturumlar {
+                let ad = s.avukat_adi.lock().clone().map(|a| av::avukat_etiketi(&a)).unwrap_or_else(|| k.clone());
+                if !kapsam.izinli_anahtar(k) {
+                    continue;
+                }
+                let durum = av::oturum_durumu(k);
+                if !durum.kullanilabilir() {
+                    atlanan_satirlari.push(format!("⏸ {ad}: oturum {} — bu avukatın dosya listesi alınmadı.", durum.etiket()));
+                    t.inner.lock().unwrap().coklu_eksik = true;
+                    continue;
+                }
+                let avukat_id = avukatlar.iter().find(|a| &a.anahtar == k).map(|a| a.id);
+                gruplar.push(AvukatGrubu { anahtar: Some(k.clone()), avukat_id, ad, dosyalar: None });
+            }
+            if gruplar.is_empty() {
+                return Err("Yetkili olduğunuz bir avukatın UYAP oturumu açık değil.".into());
+            }
+            t.inner.lock().unwrap().coklu_gorulen = Some(Vec::new());
+        }
+    }
+    let n = gruplar.len();
+    let mut birikim: Vec<String> = Vec::new();
+    let mut ilk_hata: Option<String> = None;
+    let mut basarili = 0usize;
+    let mut sonuc_iptal = None;
+    for (i, grup) in gruplar.into_iter().enumerate() {
+        if let Err(e) = t.ind.iptal_kontrol() {
+            sonuc_iptal = Some(e);
+            break;
+        }
+        let avukat_db = match grup.avukat_id {
+            Some(a) => Some(a),
+            None => avukat_db_kimligi(grup.anahtar.clone()).await,
+        };
+        let sayi = grup.dosyalar.as_ref().map(|d| format!("{} dosya", d.len())).unwrap_or_else(|| "bütün liste".into());
+        {
+            let mut g = t.inner.lock().unwrap();
+            if grup.dosyalar.is_some() {
+                g.kapsam.dosyalar = grup.dosyalar.clone();
+            }
+            g.avukat_db = avukat_db;
+            g.coklu_son_grup = i + 1 == n;
+            g.rapor.clear();
+        }
+        t.ind.avukat_ayarla(grup.anahtar.clone());
+        t.mesaj_yaz(format!("{} ile sürüyor ({sayi})…", grup.ad));
+        let sonuc = akis(t, &GercekUyap(t.ind.clone(), None)).await;
+        let rapor = std::mem::take(&mut t.inner.lock().unwrap().rapor);
+        birikim.push(format!("— {} ({sayi}):", grup.ad));
+        birikim.extend(rapor);
+        match sonuc {
+            Ok(()) => basarili += 1,
+            Err(e) if e == IPTAL_HATASI => {
+                sonuc_iptal = Some(e);
+                break;
+            }
+            Err(e) => {
+                birikim.push(format!("⚠️ {}: {}", grup.ad, e.strip_prefix(AG_ONEKI).map(|x| format!("UYAP'a ulaşılamadı ({x})")).unwrap_or_else(|| e.clone())));
+                t.inner.lock().unwrap().coklu_eksik = true;
+                ilk_hata.get_or_insert(e);
+            }
+        }
+    }
+    {
+        let mut g = t.inner.lock().unwrap();
+        g.rapor = atlanan_satirlari.into_iter().chain(birikim).collect();
+        g.asama = "bitti".into();
+    }
+    if let Some(e) = sonuc_iptal {
+        return Err(e);
+    }
+    match (basarili, ilk_hata) {
+        (0, Some(e)) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 // ── Çalıştırma ve uçlar ─────────────────────────────────────────────────────────────────────────
@@ -3035,7 +3350,7 @@ async fn calistir_ic(t: Arc<Tarama>, mod_: Mod, gid: Option<i64>) {
             Err(e) => Err(e),
             Ok(()) => {
                 t.durum_mesaj(CALISIYOR, "Başladı…");
-                akis(&t, &GercekUyap(t.ind.clone())).await
+                coklu_akis(&t).await
             }
         }
     };

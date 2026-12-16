@@ -288,6 +288,64 @@ pub fn parse_cert_summary(cert_der: &[u8]) -> Result<CertSummary, String> {
     })
 }
 
+/// Sertifika konusundan (subject) avukat kimliği için gereken alanlar (çok avukat, 13.12.2026).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SertifikaKonusu {
+    /// commonName (2.5.4.3): kart sahibinin adı.
+    pub cn: Option<String>,
+    /// serialNumber (2.5.4.5): nitelikli sertifikada TCKN.
+    pub seri_no: Option<String>,
+}
+
+fn dizgi_coz(tag: u8, val: &[u8]) -> String {
+    if tag == 0x1E {
+        // BMPString: UTF-16BE
+        let birimler: Vec<u16> = val.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&birimler);
+    }
+    String::from_utf8_lossy(val).into_owned()
+}
+
+/// Sertifika DER'inden konu (subject) alanlarını okur: CN ve serialNumber.
+pub fn sertifika_konusu(cert_der: &[u8]) -> Result<SertifikaKonusu, String> {
+    let (tag, _, cert_body, _) = read_tlv(cert_der)?;
+    if tag != 0x30 {
+        return Err("Sertifika SEQUENCE değil".to_string());
+    }
+    let (_, _, mut tbs, _) = read_tlv(cert_body)?;
+    if !tbs.is_empty() && tbs[0] == 0xA0 {
+        tbs = read_tlv(tbs)?.3;
+    }
+    // serialNumber, signature, issuer, validity → atla; sonra subject.
+    for _ in 0..4 {
+        tbs = read_tlv(tbs)?.3;
+    }
+    let (sub_tag, _, mut rdns, _) = read_tlv(tbs)?;
+    if sub_tag != 0x30 {
+        return Err("subject SEQUENCE değil".to_string());
+    }
+    let mut k = SertifikaKonusu::default();
+    while !rdns.is_empty() {
+        let (_, _, mut set, sonraki) = read_tlv(rdns)?;
+        rdns = sonraki;
+        while !set.is_empty() {
+            let (_, _, atv, s2) = read_tlv(set)?;
+            set = s2;
+            let (oid_tag, _, oid_val, deger) = read_tlv(atv)?;
+            if oid_tag != 0x06 || deger.is_empty() {
+                continue;
+            }
+            let (vt, _, vv, _) = read_tlv(deger)?;
+            match oid_val {
+                [0x55, 0x04, 0x03] => k.cn = Some(dizgi_coz(vt, vv).trim().to_string()),
+                [0x55, 0x04, 0x05] => k.seri_no = Some(dizgi_coz(vt, vv).trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    Ok(k)
+}
+
 // ----------------------------------------------------------------------------
 // SignedAttributes
 // ----------------------------------------------------------------------------
@@ -380,4 +438,36 @@ pub fn to_be_signed(
     });
     let sa = build_signed_attributes(content, cert_der, st)?;
     Ok((sa.clone(), sa, st))
+}
+
+#[cfg(test)]
+mod konu_testleri {
+    use super::*;
+
+    /// Yalnız ayrıştırıcının okuduğu alanlarla küçük bir sertifika (imza geçerli değil).
+    fn ornek_sertifika() -> Vec<u8> {
+        let ad = |o: &str, tag: u8, v: &[u8]| {
+            let atv = seq(&[&oid(o), &_tlv(tag, v)]);
+            set_of(&[&atv])
+        };
+        let issuer = seq(&[&ad("2.5.4.3", 0x0C, "Deneme SM".as_bytes())]);
+        let t = Utc::now();
+        let validity = seq(&[&utctime(t), &utctime(t)]);
+        let cn = ad("2.5.4.3", 0x0C, "AYŞE YILMAZ".as_bytes());
+        let sn = ad("2.5.4.5", 0x13, b"12345678901");
+        let subject = seq(&[&cn, &sn]);
+        let alg = algid(&oid("1.2.840.113549.1.1.11"), None);
+        let tbs = seq(&[&explicit(0, &integer(2)), &integer_be(&[0x01, 0x02]), &alg, &issuer, &validity, &subject]);
+        seq(&[&tbs, &alg, &_tlv(0x03, &[0x00, 0x01])])
+    }
+
+    #[test]
+    fn konu_cn_ve_tckn_okunur() {
+        let der = ornek_sertifika();
+        let k = sertifika_konusu(&der).unwrap();
+        assert_eq!(k.cn.as_deref(), Some("AYŞE YILMAZ"));
+        assert_eq!(k.seri_no.as_deref(), Some("12345678901"));
+        assert_eq!(parse_cert_summary(&der).unwrap().serial_decimal, "258");
+        assert!(sertifika_konusu(&[0x30, 0x00]).is_err());
+    }
 }

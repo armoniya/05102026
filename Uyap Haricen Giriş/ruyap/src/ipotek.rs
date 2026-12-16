@@ -799,8 +799,8 @@ pub mod takip {
 
     pub async fn finalize(ctx: &JobContext, state: &Value) -> Result<Value, String> {
         let log = |m: &str| ctx.log(m);
-        let gw = uyap_proxy::get_gw()
-            .ok_or_else(|| "UYAP oturumu hazır değil (gw=None).".to_string())?;
+        // İşin avukatının oturumu (çok avukatlı oturum: `params.avukat`, yoksa varsayılan; istek ve imza aynı avukatla).
+        let gw = ctx.gw()?;
 
         let taraf_list = state.get("taraf_list").cloned().unwrap_or_else(|| json!([]));
         let ilamli_list = state.get("ilamli_list").cloned().unwrap_or_else(|| json!([]));
@@ -869,14 +869,8 @@ pub mod takip {
 
         let guvenli_isim = "Takip_Talebi.udf";
         log("Takip talebi e-imzalanıyor (headless)...");
-        let cert_id = gw.cert_id.lock().clone();
-        let pin = gw.login_args.pin.clone().unwrap_or_default();
-        let signed = tokio::task::spawn_blocking(move || {
-            udf_signer::sign_document(&udf_bytes, guvenli_isim, cert_id.as_deref(), &pin)
-                .map_err(|e| e.0)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        // İşin avukatının kartıyla (`ctx.gw()`: params.avukat ya da tarayıcının avukatı; yoksa varsayılan).
+        let signed = gw.belge_imzala(udf_bytes, guvenli_isim.to_string()).await?;
         log(&format!("İmzalandı ({} bayt).", signed.len()));
 
         let vekalet = state

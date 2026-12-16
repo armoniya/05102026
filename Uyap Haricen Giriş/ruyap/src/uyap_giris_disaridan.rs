@@ -27,6 +27,10 @@ pub struct StoredCookie {
 pub struct LoginArgs {
     pub pin: String,
     pub cert_id: Option<String>,
+    /// Beklenen sertifika seri numarası (ondalık). Biliniyorsa seçilen sertifikanın serisi tutmazsa PIN gönderilmez.
+    pub sertifika_seri: Option<String>,
+    /// Beklenen TCKN (sertifika konusu serialNumber). Biliniyorsa tutmayan sertifikaya PIN gönderilmez.
+    pub tckn: Option<String>,
     pub no_verify: bool,
     pub once: bool,
     pub interval: u64,
@@ -37,6 +41,8 @@ impl Default for LoginArgs {
         Self {
             pin: std::env::var("UYAP_PIN").unwrap_or_default(),
             cert_id: None,
+            sertifika_seri: None,
+            tckn: None,
             no_verify: false,
             once: false,
             interval: 60,
@@ -262,24 +268,176 @@ fn sertifika_suresi_dolmus(cert: &serde_json::Value) -> bool {
     matches!(bitis, Some(b) if b < simdi)
 }
 
-pub fn select_certificate(
-    certs: &[serde_json::Value],
-    auto_cert_id: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    if let Some(cid) = auto_cert_id {
-        if !cid.is_empty() {
-            for cert in certs {
-                if cert.get("certificateId").and_then(|v| v.as_str()) == Some(cid) {
-                    let subj = cert.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("[+] Automatically selected certificate ID: {} ({})", cid, subj);
-                    return Ok(cert.clone());
+/// Girişte hangi sertifikanın beklendiği (çok avukat, 13.12.2026). Boş alanlar "bilinmiyor" demektir.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BeklenenSertifika {
+    /// 5975 `certificateId`.
+    pub sertifika_id: Option<String>,
+    /// Sertifika seri numarası (ondalık).
+    pub seri: Option<String>,
+    /// Konu serialNumber (TCKN).
+    pub tckn: Option<String>,
+}
+
+impl BeklenenSertifika {
+    fn bos_degil(v: &Option<String>) -> Option<&str> {
+        v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+/// 5975 sertifika kaydında sertifikanın kendisi (DER) varsa onu çıkarır. Alan adı istemci sürümüne göre değişebilir
+/// (getCertificates yanıtının tam biçimi kodda belgelenmemiş; aşama 0 ölçümü kesinleştirecek): bilinen adaylar denenir,
+/// yalnız gerçekten X.509 olarak çözülen değer kabul edilir.
+pub fn tray_sertifika_der(cert: &serde_json::Value) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    const ADAYLAR: &[&str] = &[
+        "certificate", "certificateValue", "certificateBase64", "certificateData", "base64", "encoded",
+        "cert", "der", "value", "content", "data", "pem",
+    ];
+    let obj = cert.as_object()?;
+    for k in ADAYLAR {
+        let Some(s) = obj.get(*k).and_then(|v| v.as_str()) else { continue };
+        if s.len() < 100 {
+            continue;
+        }
+        let temiz: String = s
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("-----"))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(&temiz)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&temiz));
+        if let Ok(der) = der {
+            if crate::cades::parse_cert_summary(&der).is_ok() {
+                return Some(der);
+            }
+        }
+    }
+    None
+}
+
+/// 5975 sertifika kaydından seri numarası (ondalık). Önce sertifikanın kendisinden (DER), yoksa `serialNumber` gibi
+/// alanlardan: yalnız rakamsa ondalık, harf/iki nokta içeriyorsa onaltılık sayılır.
+pub fn tray_sertifika_seri(cert: &serde_json::Value) -> Option<String> {
+    if let Some(der) = tray_sertifika_der(cert) {
+        return crate::cades::parse_cert_summary(&der).ok().map(|o| o.serial_decimal);
+    }
+    for k in ["serialNumber", "serial", "seriNo", "certificateSerialNumber"] {
+        match cert.get(k) {
+            Some(serde_json::Value::Number(n)) => return crate::udf_signer::seri_normallestir(&n.to_string()),
+            Some(serde_json::Value::String(s)) => {
+                let s = s.trim();
+                if let Some(d) = crate::udf_signer::seri_normallestir(s) {
+                    return Some(d);
+                }
+                let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                let ayrac_disi = s.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | ' ' | '-'));
+                if !hex.is_empty() && ayrac_disi {
+                    let hex = if hex.len() % 2 == 1 { format!("0{hex}") } else { hex };
+                    if let Ok(b) = hex::decode(&hex) {
+                        return Some(crate::cades::be_bytes_to_decimal(&b));
+                    }
                 }
             }
-            println!(
-                "[!] Certificate with ID '{}' not found. Falling back to selection.",
-                cid
-            );
+            _ => {}
         }
+    }
+    None
+}
+
+/// Konu dizgisinden (ör. "CN=AYŞE YILMAZ, SERIALNUMBER=12345678901, C=TR") TCKN: serialNumber (2.5.4.5) değerindeki
+/// rakamlar. "SN" soyadı olduğundan bakılmaz.
+pub fn konu_tckn(subject: &str) -> Option<String> {
+    for parca in subject.split([',', '+', ';', '/']) {
+        let Some((k, v)) = parca.split_once('=') else { continue };
+        let k = k.trim().to_ascii_uppercase();
+        if matches!(k.as_str(), "SERIALNUMBER" | "2.5.4.5" | "OID.2.5.4.5") {
+            let rakam: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+            if rakam.len() >= 10 {
+                return Some(rakam);
+            }
+        }
+    }
+    None
+}
+
+/// Sertifikanın TCKN'si: konu dizgisinden, yoksa sertifikanın kendisinden.
+pub fn tray_sertifika_tckn(cert: &serde_json::Value) -> Option<String> {
+    let subj = cert.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+    konu_tckn(subj).or_else(|| {
+        let der = tray_sertifika_der(cert)?;
+        let s = crate::cades::sertifika_konusu(&der).ok()?.seri_no?;
+        let rakam: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+        (rakam.len() >= 10).then_some(rakam)
+    })
+}
+
+/// Seçilen sertifika bilinen kimlikle çelişiyor mu (seri / TCKN biliniyor ve farklıysa hata).
+fn kimlik_tutarli(cert: &serde_json::Value, b: &BeklenenSertifika) -> Result<(), String> {
+    if let (Some(beklenen), Some(gercek)) = (
+        BeklenenSertifika::bos_degil(&b.seri).and_then(crate::udf_signer::seri_normallestir),
+        tray_sertifika_seri(cert),
+    ) {
+        if beklenen != gercek {
+            return Err(format!(
+                "Seçilen sertifikanın seri numarası ({gercek}) beklenenle ({beklenen}) uyuşmuyor; yanlış karta PIN gitmesin diye giriş yapılmadı."
+            ));
+        }
+    }
+    if let (Some(beklenen), Some(gercek)) = (BeklenenSertifika::bos_degil(&b.tckn), tray_sertifika_tckn(cert)) {
+        if !gercek.ends_with(beklenen) {
+            return Err("Seçilen sertifikanın TCKN'si beklenen avukatınkiyle uyuşmuyor; yanlış karta PIN gitmesin diye giriş yapılmadı.".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Girişte kullanılacak sertifikayı seçer. Kart güvenliği (13.12.2026): **istenen sertifika bulunamazsa başka
+/// sertifika seçilmez** (A'nın PIN'i B'nin kartına gitmesin).
+/// - `certificateId` istendiyse yalnız o; yoksa hata.
+/// - Yalnız seri / TCKN biliniyorsa onu tutan **tek** sertifika; doğrulanamazsa hata.
+/// - Hiçbiri bilinmiyorsa: tek sertifika varsa o. Birden çok sertifika aynı okuyucudaysa (aynı kart) eski davranış
+///   (süresi geçmemiş ilki); farklı okuyuculardaysa hata (komut satırı aracında kullanıcıya sorulur).
+pub fn select_certificate(
+    certs: &[serde_json::Value],
+    beklenen: &BeklenenSertifika,
+) -> Result<serde_json::Value, String> {
+    if certs.is_empty() {
+        return Err("No active certificates detected.".to_string());
+    }
+    if let Some(cid) = BeklenenSertifika::bos_degil(&beklenen.sertifika_id) {
+        let Some(cert) = certs.iter().find(|c| c.get("certificateId").and_then(|v| v.as_str()) == Some(cid)) else {
+            return Err(format!(
+                "İstenen sertifika (certificateId {cid}) e-imza istemcisinde bulunamadı; kart takılı değil olabilir. \
+                 Yanlış karta PIN gitmesin diye başka sertifika seçilmedi."
+            ));
+        };
+        kimlik_tutarli(cert, beklenen)?;
+        let subj = cert.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+        println!("[+] Automatically selected certificate ID: {} ({})", cid, subj);
+        return Ok(cert.clone());
+    }
+
+    let seri = BeklenenSertifika::bos_degil(&beklenen.seri).and_then(crate::udf_signer::seri_normallestir);
+    let tckn = BeklenenSertifika::bos_degil(&beklenen.tckn);
+    if seri.is_some() || tckn.is_some() {
+        let adaylar: Vec<&serde_json::Value> = certs
+            .iter()
+            .filter(|c| {
+                seri.as_ref().map_or(true, |s| tray_sertifika_seri(c).as_deref() == Some(s.as_str()))
+                    && tckn.map_or(true, |t| tray_sertifika_tckn(c).is_some_and(|g| g.ends_with(t)))
+            })
+            .collect();
+        return match adaylar.as_slice() {
+            [tek] => Ok((*tek).clone()),
+            [] => Err("Beklenen avukatın sertifikası e-imza istemcisinin listesinde bulunamadı (ya da doğrulanamadı); \
+                       yanlış karta PIN gitmesin diye giriş yapılmadı."
+                .to_string()),
+            _ => Err("Beklenen kimliğe uyan birden çok sertifika var; hangisi olduğu belirsiz, giriş yapılmadı.".to_string()),
+        };
     }
 
     if certs.len() == 1 {
@@ -308,6 +466,22 @@ pub fn select_certificate(
     }
 
     if !ETKILESIMLI_SECIM.load(std::sync::atomic::Ordering::SeqCst) {
+        // Kart güvenliği: sertifikalar farklı okuyuculardaysa (birden çok kart) hangi avukatın olduğu bilinemez →
+        // seçim yapılmaz. Hepsi aynı okuyucudaysa PIN zaten o tek karta gider; eski davranış sürer.
+        let mut okuyucular: Vec<&str> = certs
+            .iter()
+            .map(|c| c.get("_terminal").and_then(|v| v.as_str()).unwrap_or(""))
+            .collect();
+        okuyucular.sort();
+        okuyucular.dedup();
+        if okuyucular.len() > 1 {
+            return Err(format!(
+                "{} okuyucuda {} sertifika var ve hangi avukatın sertifikasıyla giriş yapılacağı belirtilmedi; \
+                 yanlış karta PIN gitmesin diye giriş yapılmadı. Avukatı seçerek (sertifika kimliğiyle) giriş yapın.",
+                okuyucular.len(),
+                certs.len()
+            ));
+        }
         // Süresi geçmemiş ilk sertifika (yoksa ilki). notAfter biçimi istemciye göre değişebilir;
         // karşılaştırma yapılamazsa sıra korunur.
         let secilen = certs
@@ -647,26 +821,71 @@ fn imza_sonrasi_ag_hatasi(e: &str) -> bool {
     istek_gitmedi || sunucu_hatasi
 }
 
+/// Başarılı girişte öğrenilen avukat kimliği (çok avukat, 13.12.2026).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GirisKimligi {
+    /// 5975 `certificateId`.
+    pub sertifika_id: String,
+    /// UYAP'ın `get_avukat_id.ajx` yanıtı.
+    pub uyap_avukat_id: String,
+    /// Sertifika konusu (ham).
+    pub konu: String,
+    /// Konudaki ad (CN).
+    pub ad: String,
+    /// Sertifika seri numarası (ondalık): 5975 kaydından, olmazsa karttan PIN'siz okunup eşleştirilerek. Bilinmiyorsa None.
+    pub seri: Option<String>,
+    pub tckn: Option<String>,
+}
+
+/// UYAP girişleri birer birer: iki avukatın girişi aynı anda 5975'e / kartlara gitmesin.
+fn giris_sirasi() -> &'static Mutex<()> {
+    static K: Mutex<()> = Mutex::new(());
+    &K
+}
+
 pub fn perform_login(
     args: &LoginArgs,
     verify_ssl: bool,
     cert_id: Option<&str>,
-) -> Result<(UyapSession, String), String> {
+) -> Result<(UyapSession, GirisKimligi), String> {
+    let _giris = giris_sirasi().lock().unwrap_or_else(|e| e.into_inner());
     // PIN karta gönderilmeden önceki adımlar (UYAP'a ulaşma, e-imza istemcisi, kart/sertifika) geçicidir:
     // istemci açılışta henüz hazır değilken ya da kart sonradan takılınca yeniden denenebilir.
     let gecici = |e: String| format!("{GECICI_HATA}{}", gecici_hata_turkce(&e));
     let mut session = initialize_session(verify_ssl).map_err(gecici)?;
     let certs = get_certificates().map_err(gecici)?;
 
-    let pref = cert_id.or(args.cert_id.as_deref());
-    let selected_cert = select_certificate(&certs, pref).map_err(gecici)?;
+    let beklenen = BeklenenSertifika {
+        sertifika_id: cert_id.or(args.cert_id.as_deref()).map(str::to_string),
+        seri: args.sertifika_seri.clone(),
+        tckn: args.tckn.clone(),
+    };
+    let selected_cert = select_certificate(&certs, &beklenen).map_err(gecici)?;
     let used_cert_id = selected_cert
         .get("certificateId")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let konu = selected_cert.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ad = crate::icra_dosyalar::sertifika_adi(&konu);
+    let tckn = tray_sertifika_tckn(&selected_cert).or_else(|| args.tckn.clone());
+    // Seri: 5975 kaydından; yoksa beklenen; o da yoksa karttan PIN'siz okuyup TCKN/adla eşleştirerek (en iyi çaba,
+    // PIN'li adımdan ÖNCE ve kart kilidi alınmadan: kart_sertifikalari kendi kilidini alır).
+    let seri = tray_sertifika_seri(&selected_cert)
+        .or_else(|| args.sertifika_seri.clone())
+        .or_else(|| match crate::udf_signer::kart_sertifikalari() {
+            Ok(kartlar) => crate::udf_signer::seri_eslestir(tckn.as_deref(), Some(&ad), &kartlar),
+            Err(e) => {
+                println!("[!] Kart sertifikaları okunamadı (seri numarası öğrenilemedi): {}", e.0);
+                None
+            }
+        });
 
-    let (signed_data, tx_id) = sign_payload(&used_cert_id, &args.pin)?;
+    let (signed_data, tx_id) = {
+        // Kart adımı: PKCS#11 imzalarıyla aynı sırada.
+        let _kart = crate::udf_signer::kart_sirasi().lock().unwrap_or_else(|e| e.into_inner());
+        sign_payload(&used_cert_id, &args.pin)?
+    };
     // Buradan sonra imza üretilmiştir (PIN doğru). UYAP'a ulaşılamadıysa (ağ kopması, zaman aşımı, 5xx) yeniden denemek
     // kartı kilitlemez → geçici. UYAP'ın imzayı reddetmesi gibi diğer hatalar kalıcı kalır. 01.12.2026.
     let imza_sonrasi = |e: String| {
@@ -678,10 +897,13 @@ pub fn perform_login(
     };
     submit_signature(&mut session, &signed_data, &tx_id).map_err(imza_sonrasi)?;
     confirm_login(&mut session).map_err(imza_sonrasi)?;
-    verify_login_success(&mut session).map_err(imza_sonrasi)?;
+    let uyap_avukat_id = verify_login_success(&mut session).map_err(imza_sonrasi)?;
     // Giriş yapan e-imza avukatı: Dosya Listesi "Rolüm" sütunu için büro ayarına (20.11.2026).
-    crate::icra_dosyalar::eimza_avukatini_kaydet(selected_cert.get("subject").and_then(|v| v.as_str()).unwrap_or(""));
-    Ok((session, used_cert_id))
+    crate::icra_dosyalar::eimza_avukatini_kaydet(&konu);
+    let kimlik = GirisKimligi { sertifika_id: used_cert_id, uyap_avukat_id, konu, ad, seri, tckn };
+    // Avukat kaydı (`avukat` tablosu): arka planda, hata girişi bozmaz.
+    crate::avukat_veri::giriste_kaydet(&kimlik);
+    Ok((session, kimlik))
 }
 
 pub fn run_keepalive(
@@ -702,9 +924,9 @@ pub fn run_keepalive(
         } else {
             println!("[!] Session dropped. Re-authenticating with e-imza...");
             match perform_login(args, verify_ssl, Some(&cert_id)) {
-                Ok((new_s, new_c)) => {
+                Ok((new_s, new_k)) => {
                     session = new_s;
-                    cert_id = new_c;
+                    cert_id = new_k.sertifika_id;
                     println!("[+] Session renewed.");
                 }
                 Err(e) => {
@@ -782,12 +1004,14 @@ pub fn main_cli() {
     let args = LoginArgs {
         pin,
         cert_id: cli.cert_id,
+        sertifika_seri: None,
+        tckn: None,
         no_verify: cli.no_verify,
         once: cli.once,
         interval: cli.interval,
     };
 
-    let (session, cert_id) = match perform_login(&args, verify_ssl, None) {
+    let (session, kimlik) = match perform_login(&args, verify_ssl, None) {
         Ok(res) => res,
         Err(e) => {
             println!("[!] {}", e);
@@ -806,7 +1030,7 @@ pub fn main_cli() {
         let mut s = String::new();
         let _ = io::stdin().read_line(&mut s);
     } else {
-        run_keepalive(session, cert_id, &args, verify_ssl);
+        run_keepalive(session, kimlik.sertifika_id, &args, verify_ssl);
     }
 }
 
@@ -827,5 +1051,67 @@ mod imza_sonrasi_testleri {
         assert!(!f("Failed to query lawyer ID endpoint: Unexpected response: '<html>'"));
         assert!(!f("Failed to query lawyer ID endpoint: HTTP 401 - Body: x"));
         assert!(!f("Signing failed: PIN hatalı"));
+    }
+}
+
+#[cfg(test)]
+mod sertifika_secim_testleri {
+    use super::*;
+    use serde_json::json;
+
+    fn c(id: &str, terminal: &str, subject: &str) -> serde_json::Value {
+        json!({"certificateId": id, "_terminal": terminal, "subject": subject})
+    }
+
+    fn id(s: &str) -> BeklenenSertifika {
+        BeklenenSertifika { sertifika_id: Some(s.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn istenen_kimlik_yoksa_baska_sertifika_secilmez() {
+        let certs = vec![c("A1", "Okuyucu 0", "CN=AYŞE"), c("B1", "Okuyucu 1", "CN=MEHMET")];
+        assert_eq!(select_certificate(&certs, &id("B1")).unwrap()["certificateId"], "B1");
+        let e = select_certificate(&certs, &id("C9")).unwrap_err();
+        assert!(e.contains("başka sertifika seçilmedi"), "{e}");
+        // Tek sertifika kalsa bile (istenen kart çıkarılmış) ona düşülmez.
+        assert!(select_certificate(&[c("A1", "Okuyucu 0", "CN=AYŞE")], &id("B1")).is_err());
+    }
+
+    #[test]
+    fn kimlik_istenmediyse_yalniz_tek_kart() {
+        let tek = vec![c("A1", "Okuyucu 0", "CN=AYŞE")];
+        assert_eq!(select_certificate(&tek, &BeklenenSertifika::default()).unwrap()["certificateId"], "A1");
+        let iki_kart = vec![c("A1", "Okuyucu 0", "CN=AYŞE"), c("B1", "Okuyucu 1", "CN=MEHMET")];
+        assert!(select_certificate(&iki_kart, &BeklenenSertifika::default()).is_err());
+        // Aynı okuyucuda (aynı kartta) iki sertifika: PIN yine o karta gider, eski otomatik seçim sürer.
+        let ayni_kart = vec![c("A1", "Okuyucu 0", "CN=AYŞE"), c("A2", "Okuyucu 0", "CN=AYŞE")];
+        assert!(select_certificate(&ayni_kart, &BeklenenSertifika::default()).is_ok());
+        assert!(select_certificate(&[], &BeklenenSertifika::default()).is_err());
+    }
+
+    #[test]
+    fn seri_ve_tckn_ile_secim_ve_celiski() {
+        let a = json!({"certificateId": "A1", "_terminal": "R0", "subject": "CN=AYŞE, SERIALNUMBER=11111111110", "serialNumber": "1A"});
+        let b = json!({"certificateId": "B1", "_terminal": "R1", "subject": "CN=MEHMET, SERIALNUMBER=22222222220", "serialNumber": "2B"});
+        let certs = vec![a, b];
+        let seri = BeklenenSertifika { seri: Some("43".into()), ..Default::default() }; // 0x2B = 43
+        assert_eq!(select_certificate(&certs, &seri).unwrap()["certificateId"], "B1");
+        let tckn = BeklenenSertifika { tckn: Some("11111111110".into()), ..Default::default() };
+        assert_eq!(select_certificate(&certs, &tckn).unwrap()["certificateId"], "A1");
+        // Kimlik istenen sertifika seri ile çelişiyorsa PIN gönderilmez.
+        let celiski = BeklenenSertifika { sertifika_id: Some("A1".into()), seri: Some("43".into()), tckn: None };
+        assert!(select_certificate(&certs, &celiski).unwrap_err().contains("uyuşmuyor"));
+        // Doğrulanamayan seri: hata.
+        let yok = BeklenenSertifika { seri: Some("999".into()), ..Default::default() };
+        assert!(select_certificate(&certs, &yok).is_err());
+    }
+
+    #[test]
+    fn konudan_tckn_ve_onaltilik_seri() {
+        assert_eq!(konu_tckn("CN=AYŞE YILMAZ, SERIALNUMBER=12345678901, C=TR").as_deref(), Some("12345678901"));
+        assert_eq!(konu_tckn("CN=X, SN=YILMAZ"), None);
+        assert_eq!(tray_sertifika_seri(&json!({"serialNumber": "01:00"})).as_deref(), Some("256"));
+        assert_eq!(tray_sertifika_seri(&json!({"serialNumber": "00256"})).as_deref(), Some("256"));
+        assert_eq!(tray_sertifika_seri(&json!({})), None);
     }
 }

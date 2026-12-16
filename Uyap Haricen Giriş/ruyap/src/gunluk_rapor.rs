@@ -174,6 +174,9 @@ struct KisiRaporu {
     uyap_isleri: Vec<Value>,
     elle: Vec<Value>,
     ertelemeler: Vec<Value>,
+    /// Sade rapor (15.12.2026): başkasının istediği işler (işi isteyen ya da açan, sorumludan başkası). Kapanmamış olan
+    /// her gün görünür; kapanan, kapandığı gün.
+    verilen_isler: Vec<Value>,
 }
 
 /// Onaya sunulan işin kararı: işin onaydan sonraki ilk durum olayı. `kendisi`: kararı sunan verdi (geri çekti).
@@ -348,6 +351,9 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
                    FROM gorev_olay o JOIN gorev g ON g.id = o.gorev_id LEFT JOIN kullanici k ON k.id = o.kullanici_id
                   WHERE o.tur = 'durum' AND o.ayrinti->>'yeni' IN ('tamamlandi', 'iptal')
                     AND (o.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2 AND {gizli_kosulu}
+                    -- Soranın kendi iptal ettiği soru işi rapora girmez (geri çekilen soru gibi; 15.12.2026).
+                    AND NOT (o.ayrinti->>'yeni' = 'iptal' AND o.kullanici_id IS NOT DISTINCT FROM g.olusturan_id
+                             AND EXISTS (SELECT 1 FROM gorev_soru s WHERE s.gorev_id = g.id))
                   ORDER BY o.olusturulma, o.id"
             ),
             &[&k.bas, &k.son, &bakan],
@@ -382,6 +388,8 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         }));
     }
     // ── Onaya sunulanlar: işler ve belgeler (kararı işin bir sonraki durum olayından) ──
+    // Dönemden önce sunulup dönem başında hâlâ kararı bekleyenler de her gün raporda yer alır ("devreden"; kullanıcı
+    // 14.12.2026: "açık olan soruların da her gün raporda yer alması gerekiyordu").
     for r in c
         .query(
             &format!(
@@ -396,7 +404,10 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
                                        WHERE o2.gorev_id = o.gorev_id AND o2.tur = 'durum' AND o2.id > o.id ORDER BY o2.id LIMIT 1) x ON true
                    LEFT JOIN kullanici kx ON kx.id = x.kullanici_id
                   WHERE o.tur = 'durum' AND o.ayrinti->>'yeni' = 'onayda'
-                    AND (o.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2 AND {gizli_kosulu}
+                    AND ((o.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2
+                         OR ((o.olusturulma AT TIME ZONE 'Europe/Istanbul')::date < $1
+                             AND (x.olusturulma IS NULL OR (x.olusturulma AT TIME ZONE 'Europe/Istanbul')::date >= $1)))
+                    AND {gizli_kosulu}
                   ORDER BY o.olusturulma, o.id"
             ),
             &[&k.bas, &k.son, &bakan],
@@ -413,7 +424,16 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         let karar: Option<Value> = r.get(11);
         let karar_zamani: Option<NaiveDateTime> = r.get(12);
         let kendisi: Option<bool> = r.get(14);
+        // Dönemden sonra verilen karar bu raporda yok sayılır (geçmiş gün raporu o günkü hâli gösterir).
+        let karar_sonra = karar_zamani.is_some_and(|z| z.date() > k.son);
+        let (karar, karar_zamani) = if karar_sonra { (None, None) } else { (karar, karar_zamani) };
+        let devreden = zaman.date() < k.bas;
         let (sonuc, sonuc_etiket) = onay_sonucu(karar.as_ref().and_then(|x| x["yeni"].as_str()), kendisi.unwrap_or(false));
+        // Soran kendi sunduğunu geri çektiyse ya da kendisi iptal ettiyse rapora girmez (kullanıcı 15.12.2026: "geri
+        // çektiğim soru hâlâ günlük iş raporunda görüntüleniyor"). Onaylayıcının geri göndermesi yazılmaya devam eder.
+        if sonuc == "geri_cekildi" || (sonuc == "iptal" && kendisi.unwrap_or(false)) {
+            continue;
+        }
         let mut notu = a["not"].as_str().unwrap_or("").trim().to_string();
         if notu.is_empty() {
             notu = r.get::<_, String>(9).trim().to_string();
@@ -432,7 +452,7 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
             "tur": tur, "tur_etiket": tur_etiket, "sorular": sorular,
             "gorev": gorev, "baslik": r.get::<_, String>(4), "belgeler": belgeler, "dosya": dosya, "birim": r.get::<_, String>(6),
             "dosya_no": r.get::<_, String>(7), "taraf": r.get::<_, String>(8), "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(),
-            "not": sade(&notu), "onaylayici": r.get::<_, String>(15),
+            "not": sade(&notu), "onaylayici": r.get::<_, String>(15), "devreden": devreden,
             "sonuc": sonuc, "sonuc_etiket": sonuc_etiket,
             "karar_veren": if sonuc == "bekliyor" { String::new() } else { r.get::<_, String>(13) },
             "karar_zamani": karar_zamani.map(|z| z.format("%d.%m.%Y %H:%M").to_string()),
@@ -449,7 +469,10 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
                         to_char(e.karar_zamani AT TIME ZONE 'Europe/Istanbul', 'DD.MM.YYYY HH24:MI')
                    FROM gorev_erteleme e JOIN gorev g ON g.id = e.gorev_id LEFT JOIN kullanici k ON k.id = e.isteyen_id
                    LEFT JOIN kullanici kv ON kv.id = e.karar_veren_id
-                  WHERE (e.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2 AND {gizli_kosulu}
+                  WHERE ((e.olusturulma AT TIME ZONE 'Europe/Istanbul')::date BETWEEN $1 AND $2
+                         OR ((e.olusturulma AT TIME ZONE 'Europe/Istanbul')::date < $1
+                             AND (e.durum = 'bekliyor' OR (e.karar_zamani AT TIME ZONE 'Europe/Istanbul')::date >= $1)))
+                    AND {gizli_kosulu}
                   ORDER BY e.olusturulma, e.id"
             ),
             &[&k.bas, &k.son, &bakan],
@@ -465,6 +488,11 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         let dosya: Option<i64> = r.get(10);
         dosyalar.extend(dosya);
         let onayli: bool = r.get(14);
+        // Önceki günden devreden erteleme yalnız onay isteyense (bekleyen ya da bu dönemde karara bağlanan) gelir.
+        let devreden = zaman.date() < k.bas;
+        if devreden && !onayli {
+            continue;
+        }
         let (eski, yeni): (NaiveDate, NaiveDate) = (r.get(2), r.get(3));
         let gerekce = r.get::<_, String>(4).trim().to_string();
         let karar_notu = r.get::<_, String>(6).trim().to_string();
@@ -481,7 +509,7 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
                 "dosya": dosya, "birim": r.get::<_, String>(11), "dosya_no": r.get::<_, String>(12), "taraf": r.get::<_, String>(13),
                 "zaman": zaman.format("%d.%m.%Y %H:%M").to_string(),
                 "not": format!("Son gün {} → {}{}", gun_metni(eski), gun_metni(yeni), if gerekce.is_empty() { String::new() } else { format!(". {gerekce}") }),
-                "onaylayici": "", "sonuc": sonuc, "sonuc_etiket": sonuc_etiket,
+                "onaylayici": "", "sonuc": sonuc, "sonuc_etiket": sonuc_etiket, "devreden": devreden,
                 "karar_veren": r.get::<_, String>(7), "karar_zamani": r.get::<_, Option<String>>(15), "karar_notu": karar_notu,
             }));
             continue;
@@ -656,6 +684,61 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
         }));
     }
 
+    // ── Verilen işler (sade rapor "Patronun talepleri"): başkasının istediği, bu kişinin sorumlu olduğu işler ──
+    // Soru sorulan onay işleri "Sorularım"da (onaylar) olduğu için burada yok. Rapor gününden sonra kapanan iş o gün
+    // açıktı: "Yapılmadı" görünür.
+    for r in c
+        .query(
+            "SELECT coalesce(ks.hesap_adi, ''), g.id, g.baslik, g.dosya_id, g.birim_adi, g.dosya_no, g.taraf_adi, g.durum,
+                    g.son_tarih, to_char(g.son_saat, 'HH24:MI'), g.sonuc, g.sonuc_notu,
+                    coalesce(nullif(kt.ad, ''), kt.hesap_adi, ''), g.talep_eden_id IS NOT NULL,
+                    to_char(g.olusturulma AT TIME ZONE 'Europe/Istanbul', 'DD.MM.YYYY HH24:MI'),
+                    (CASE WHEN g.durum = 'iptal' THEN g.guncelleme ELSE g.tamamlanma END AT TIME ZONE 'Europe/Istanbul')
+               FROM gorev g
+               JOIN kullanici ks ON ks.id = g.sorumlu_id
+               JOIN kullanici kt ON kt.id = coalesce(g.talep_eden_id, g.olusturan_id)
+              WHERE kt.id <> g.sorumlu_id AND g.ust_gorev_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM gorev_soru s WHERE s.gorev_id = g.id)
+                AND (g.olusturulma AT TIME ZONE 'Europe/Istanbul')::date <= $2
+                AND (g.durum IN ('acik', 'devam', 'onayda')
+                     OR (CASE WHEN g.durum = 'iptal' THEN g.guncelleme ELSE g.tamamlanma END AT TIME ZONE 'Europe/Istanbul')::date >= $1)
+                AND (NOT g.gizli OR ks.hesap_adi = $3)
+              ORDER BY g.son_tarih, g.id",
+            &[&k.bas, &k.son, &bakan],
+        )
+        .map_err(hata)?
+    {
+        let hesap: String = r.get(0);
+        if !k.kisi(&hesap) {
+            continue;
+        }
+        let dosya: Option<i64> = r.get(3);
+        dosyalar.extend(dosya);
+        let mut durum: String = r.get(7);
+        let kapanis: Option<NaiveDateTime> = r.get(15);
+        // Rapor gününden sonra kapanan iş o gün açıktı.
+        if kapanis.is_some_and(|z| z.date() > k.son) {
+            durum = "acik".into();
+        }
+        let son_tarih: NaiveDate = r.get(8);
+        let acik = matches!(durum.as_str(), "acik" | "devam");
+        let (yapildi, etiket) = match durum.as_str() {
+            "tamamlandi" => ("evet", "Yapıldı"),
+            "onayda" => ("onayda", "Yapıldı, onay bekliyor"),
+            "iptal" => ("iptal", "İptal edildi"),
+            _ => ("hayir", "Yapılmadı"),
+        };
+        kisiler.entry(hesap).or_default().verilen_isler.push(json!({
+            "gorev": r.get::<_, i64>(1), "baslik": r.get::<_, String>(2), "dosya": dosya, "birim": r.get::<_, String>(4),
+            "dosya_no": r.get::<_, String>(5), "taraf": r.get::<_, String>(6), "durum": durum, "yapildi": yapildi, "etiket": etiket,
+            "son_tarih": gun_metni(son_tarih), "son_saat": r.get::<_, Option<String>>(9),
+            "gecikme_gun": if acik && son_tarih < k.son { (k.son - son_tarih).num_days() } else { 0 },
+            "sonuc": r.get::<_, String>(10), "not": sade(&r.get::<_, String>(11)), "isteyen": r.get::<_, String>(12),
+            "elle": r.get::<_, bool>(13), "verilis": r.get::<_, String>(14),
+            "kapanis": kapanis.filter(|z| z.date() <= k.son).map(|z| z.format("%d.%m.%Y %H:%M").to_string()),
+        }));
+    }
+
     // ── Dosyalar (künye ve UYAP kartı) ──
     let mut dosya_bilgi = serde_json::Map::new();
     if !dosyalar.is_empty() {
@@ -698,15 +781,53 @@ pub fn rapor<C: GenericClient>(c: &mut C, k: &Kapsam, bugun: NaiveDate) -> Resul
             "takipler": kr.takipler,
             "talepler": kr.talepler.iter().map(RaporTalebi::json).collect::<Vec<_>>(),
             "gorusmeler": kr.gorusmeler, "onaylar": kr.onaylar, "isler": kr.isler, "uyap_isleri": kr.uyap_isleri, "elle": kr.elle,
-            "ertelemeler": kr.ertelemeler,
+            "ertelemeler": kr.ertelemeler, "verilen_isler": kr.verilen_isler,
         }));
     }
-    Ok(json!({
+    let mut v = json!({
         "bas": k.bas.to_string(), "son": k.son.to_string(), "bas_metin": gun_metni(k.bas), "son_metin": gun_metni(k.son),
         "personel": k.personel, "personel_ad": k.personel.as_deref().map(ad),
         "olusturma": chrono::Local::now().format("%d.%m.%Y %H:%M").to_string(),
         "ozet": genel.json(), "kisiler": liste, "dosyalar": dosya_bilgi, "eksik": eksik,
-    }))
+    });
+    avukat_kapsami_uygula(c, &mut v, crate::avukat_veri::istek_kapsami().as_ref())?;
+    Ok(v)
+}
+
+/// Kişi kaydındaki dosyalı bölümler (avukat kapsamıyla süzülür).
+const DOSYALI_BOLUMLER: [&str; 9] = ["takipler", "talepler", "gorusmeler", "onaylar", "isler", "uyap_isleri", "elle", "ertelemeler", "verilen_isler"];
+
+/// Çok avukatlı oturum (14.12.2026): `dosyalar`daki her dosyaya avukat çipleri (`avukatlar`) ve büroda birden çok avukat
+/// varsa adları (`avukat`, PDF'te dosya hücresinde) yazılır. `kapsam` verilmişse (yetkisi kısıtlı çalışan) göremeyeceği
+/// avukatların dosyalarına ait satırlar rapordan çıkar ve özet yeniden sayılır; hiçbir avukata bağlı olmayan dosyalar
+/// ve dosyasız satırlar kalır. Arşivden açılan rapora da uygulanır.
+pub fn avukat_kapsami_uygula<C: GenericClient>(c: &mut C, v: &mut Value, kapsam: Option<&crate::avukat_veri::AvukatKapsami>) -> Result<(), String> {
+    let la = crate::avukat_veri::ListeAvukatlari::oku(c)?;
+    let gorunur = |id: i64| kapsam.is_none_or(|k| crate::avukat_veri::satir_kapsamda(k, &la.dosyanin(id)));
+    if let Some(d) = v["dosyalar"].as_object_mut() {
+        d.retain(|id, _| id.parse::<i64>().map_or(true, gorunur));
+        for (id, x) in d.iter_mut() {
+            let idler = id.parse::<i64>().map(|i| la.dosyanin(i)).unwrap_or_default();
+            x["avukatlar"] = Value::Array(idler.iter().filter_map(|a| la.cipler.get(a).cloned()).collect());
+            x["avukat"] = json!(if la.coklu() { la.adlar(&idler) } else { String::new() });
+        }
+    }
+    if kapsam.is_some_and(|k| !k.hepsi) {
+        if let Some(l) = v["kisiler"].as_array_mut() {
+            for k in l.iter_mut() {
+                for b in DOSYALI_BOLUMLER {
+                    if let Some(a) = k[b].as_array_mut() {
+                        a.retain(|x| x["dosya"].as_i64().map_or(true, gorunur));
+                    }
+                }
+            }
+        }
+        if let Some(e) = v["eksik"].as_array_mut() {
+            e.retain(|x| x["dosya"].as_i64().map_or(true, gorunur));
+        }
+        ozet_yeniden(v);
+    }
+    Ok(())
 }
 
 fn durum_etiketi(d: &str) -> &'static str {
@@ -987,7 +1108,11 @@ pub fn pdf_modeli(v: &Value, kok: &str, bolumler: &HashSet<&'static str>) -> Val
             Some(d) if d.is_object() => (m(&d["birim"]), m(&d["dosya_no"])),
             _ => (birim.to_string(), no.to_string()),
         };
-        let metin = if b.is_empty() { n } else { format!("{n}\n{b}") };
+        let mut metin = if b.is_empty() { n } else { format!("{n}\n{b}") };
+        // Çok avukatlı oturum: dosyanın avukatı (yalnız birden çok avukat varken yazılır).
+        if let Some(av) = id.as_i64().and_then(|i| dosyalar[i.to_string()]["avukat"].as_str()).filter(|a| !a.is_empty()) {
+            metin = format!("{metin}\n{av}");
+        }
         match id.as_i64().filter(|_| kok_ok) {
             Some(i) => json!({"m": metin, "l": dosya_baglantisi(kok, i)}),
             None => json!(metin),
@@ -1133,6 +1258,7 @@ pub fn pdf_modeli(v: &Value, kok: &str, bolumler: &HashSet<&'static str>) -> Val
                         (t, b) if b.is_empty() => format!("{}{}", if t.is_empty() { String::new() } else { format!("{t}: ") }, m(&x["baslik"])),
                         (t, b) => format!("{t}: {b}"),
                     };
+                    let ne = if x["devreden"].as_bool() == Some(true) { format!("{ne}\n(önceki günden)") } else { ne };
                     let sonuc = m(&x["sonuc_etiket"]);
                     let sonuc = if sonuc.is_empty() { "Onaya gönderildi".to_string() } else { sonuc };
                     let karar = [m(&x["karar_veren"]), m(&x["karar_zamani"]), m(&x["karar_notu"])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
@@ -1274,6 +1400,192 @@ pub fn pdf_modeli(v: &Value, kok: &str, bolumler: &HashSet<&'static str>) -> Val
 /// Raporun PDF'i.
 pub fn pdf(v: &Value, kok: &str, bolumler: &HashSet<&'static str>) -> Result<Vec<u8>, String> {
     crate::dosya_pdf::uret(&pdf_modeli(v, kok, bolumler))
+}
+
+// ── Sade rapor (15.12.2026) ─────────────────────────────────────────────────────────────────────
+// Kullanıcının patronu: "Çok karışık bu liste. Olması gereken: 1) Kaç dosya aradın 2) Benim taleplerim, yapıldı
+// yapılmadı 3) Senin taleplerin (sorular), yapıldı yapılmadı … Dosya alacaklısı borçlusu yazman gerekiyor." Her
+// satırda alacaklı ve borçlu yazar; terim ve kod yok. Veri ayrıntılı raporla aynıdır (`rapor`).
+
+/// Sade raporun bir kişi için üç bölümü: (aranan görüşmeler dosyaya göre, verilen işler, sorular / onaya sunulanlar).
+/// Verilen işler arasında olan onay işi "Sorularım"da tekrar yazılmaz.
+pub fn sade_bolumler(k: &Value) -> (Vec<(Value, Vec<Value>)>, Vec<Value>, Vec<Value>) {
+    let dizi = |a: &str| k[a].as_array().cloned().unwrap_or_default();
+    let mut aramalar: Vec<(Value, Vec<Value>)> = Vec::new();
+    for g in dizi("gorusmeler") {
+        match aramalar.iter_mut().find(|(d, _)| *d == g["dosya"]) {
+            Some((_, l)) => l.push(g),
+            None => aramalar.push((g["dosya"].clone(), vec![g])),
+        }
+    }
+    let verilen = dizi("verilen_isler");
+    let isler: HashSet<i64> = verilen.iter().filter_map(|x| x["gorev"].as_i64()).collect();
+    let sorular: Vec<Value> = dizi("onaylar").into_iter().filter(|o| o["gorev"].as_i64().is_none_or(|g| !isler.contains(&g))).collect();
+    (aramalar, verilen, sorular)
+}
+
+/// Bir görüşmenin sade cümlesi: "Telefon · Ahmet Yılmaz: … Ödeme sözü 20.12.2026, 5.000,00 TL".
+pub fn gorusme_cumlesi(g: &Value) -> String {
+    let m = |x: &Value| x.as_str().unwrap_or("").trim().to_string();
+    let mut s = m(&g["sekil_etiket"]);
+    let kim = m(&g["gorusulen"]);
+    if !kim.is_empty() {
+        s = format!("{s} · {kim}");
+    }
+    let metin = m(&g["metin"]);
+    if !metin.is_empty() {
+        s = format!("{s}: {metin}");
+    }
+    if g["odeme"].is_object() {
+        let mut o = "Ödeme sözü".to_string();
+        if let Some(t) = g["odeme"]["tarih"].as_str() {
+            o = format!("{o} {t}");
+        }
+        if let Some(t) = g["odeme"]["tutar"].as_f64() {
+            o = format!("{o}, {}", tl(t));
+        }
+        s = format!("{s}. {o}");
+    }
+    s
+}
+
+/// Sade raporun PDF modeli.
+pub fn sade_pdf_modeli(v: &Value, kok: &str) -> Value {
+    let kok_ok = kok_gecerli(kok);
+    let dosyalar = &v["dosyalar"];
+    let m = |x: &Value| x.as_str().unwrap_or("").trim().to_string();
+    // Dosya: alacaklı, borçlu, altında birim ve esas no (bağlantı).
+    let dosya_hucresi = |id: &Value, birim: &str, no: &str, yedek_taraf: &str| -> Value {
+        let d = id.as_i64().map(|i| &dosyalar[i.to_string()]).filter(|d| d.is_object());
+        let (b, n, a, br) = match d {
+            Some(d) => (m(&d["birim"]), m(&d["dosya_no"]), m(&d["alacakli"]), m(&d["borclu"])),
+            None => (birim.to_string(), no.to_string(), String::new(), String::new()),
+        };
+        let mut satir: Vec<String> = Vec::new();
+        if !a.is_empty() {
+            satir.push(format!("Alacaklı: {a}"));
+        }
+        if !br.is_empty() {
+            satir.push(format!("Borçlu: {br}"));
+        }
+        if satir.is_empty() && !yedek_taraf.is_empty() {
+            satir.push(yedek_taraf.to_string());
+        }
+        let kunye = [b, n].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        if !kunye.is_empty() {
+            satir.push(kunye);
+        }
+        if satir.is_empty() {
+            satir.push("Dosyasız".into());
+        }
+        match id.as_i64().filter(|_| kok_ok) {
+            Some(i) => json!({"m": satir.join("\n"), "l": dosya_baglantisi(kok, i)}),
+            None => json!(satir.join("\n")),
+        }
+    };
+    let tarih = if v["bas"] == v["son"] { m(&v["bas_metin"]) } else { format!("{} – {}", m(&v["bas_metin"]), m(&v["son_metin"])) };
+    let kim = v["personel_ad"].as_str().map(str::to_string).unwrap_or_else(|| "Bütün personel".into());
+    let mut bloklar: Vec<Value> = Vec::new();
+    let kisiler = v["kisiler"].as_array().cloned().unwrap_or_default();
+    let mut yazilan = 0;
+    for k in &kisiler {
+        let (aramalar, verilen, sorular) = sade_bolumler(k);
+        if aramalar.is_empty() && verilen.is_empty() && sorular.is_empty() {
+            continue;
+        }
+        yazilan += 1;
+        let gorusme: usize = aramalar.iter().map(|(_, l)| l.len()).sum();
+        let yapildi = verilen.iter().filter(|x| x["yapildi"] == "evet" || x["yapildi"] == "onayda").count();
+        let yapilmadi = verilen.iter().filter(|x| x["yapildi"] == "hayir").count();
+        let yanitli = sorular.iter().filter(|x| x["sonuc"] != "bekliyor").count();
+        bloklar.push(json!({"t": "h1", "m": m(&k["ad"])}));
+        bloklar.push(json!({"t": "kartlar", "s": [
+            [aramalar.len().to_string(), "Aranan dosya"],
+            [yapildi.to_string(), "Yapılan iş"],
+            [yapilmadi.to_string(), "Yapılmayan iş"],
+            [(sorular.len() - yanitli).to_string(), "Yanıt bekleyen"],
+        ]}));
+        // 1) Aranan dosyalar
+        bloklar.push(json!({"t": "h2", "m": format!("1) Aranan dosyalar: {} dosya, {} görüşme", aramalar.len(), gorusme)}));
+        if aramalar.is_empty() {
+            bloklar.push(json!({"t": "p", "m": "Görüşme yok."}));
+        } else {
+            let s: Vec<Value> = aramalar
+                .iter()
+                .map(|(d, l)| {
+                    let ilk = &l[0];
+                    let ne: Vec<String> = l.iter().map(|g| format!("{} {}", m(&g["zaman"]).split(' ').nth(1).unwrap_or(""), gorusme_cumlesi(g)).trim().to_string()).collect();
+                    json!([dosya_hucresi(d, "", "", ""), ne.join("\n"), m(&ilk["gorusen"])])
+                })
+                .collect();
+            bloklar.push(json!({"t": "tablo", "b": ["Dosya", "Görüşme", "Görüşen"], "o": [26, 52, 10], "boyut": 7.5, "s": s}));
+        }
+        // 2) Patronun talepleri
+        bloklar.push(json!({"t": "h2", "m": format!("2) Verilen işler: {yapildi} yapıldı, {yapilmadi} yapılmadı")}));
+        if verilen.is_empty() {
+            bloklar.push(json!({"t": "p", "m": "Verilen iş yok."}));
+        } else {
+            let s: Vec<Value> = verilen
+                .iter()
+                .map(|x| {
+                    let kod = match x["yapildi"].as_str() { Some("evet") => "tamamlandi", Some("onayda") => "calisiyor", Some("iptal") => "iptal", _ => "ret" };
+                    let mut ayrinti = format!("İsteyen: {} · Son gün: {}", m(&x["isteyen"]), m(&x["son_tarih"]));
+                    if let Some(g) = x["gecikme_gun"].as_i64().filter(|g| *g > 0) {
+                        ayrinti = format!("{ayrinti} ({g} gün gecikti)");
+                    }
+                    if !m(&x["not"]).is_empty() {
+                        ayrinti = format!("{ayrinti}\nNot: {}", m(&x["not"]));
+                    }
+                    json!([dosya_hucresi(&x["dosya"], &m(&x["birim"]), &m(&x["dosya_no"]), &m(&x["taraf"])), m(&x["baslik"]), renkli(m(&x["etiket"]), kod), ayrinti])
+                })
+                .collect();
+            bloklar.push(json!({"t": "tablo", "b": ["Dosya", "İş", "Durum", "Ayrıntı"], "o": [24, 24, 12, 28], "boyut": 7.5, "s": s}));
+        }
+        // 3) Sorularım
+        bloklar.push(json!({"t": "h2", "m": format!("3) Sorularım / onaya sunduklarım: {yanitli} yanıtlandı, {} bekliyor", sorular.len() - yanitli)}));
+        if sorular.is_empty() {
+            bloklar.push(json!({"t": "p", "m": "Soru yok."}));
+        } else {
+            let s: Vec<Value> = sorular
+                .iter()
+                .map(|o| {
+                    let mut soru = m(&o["baslik"]);
+                    let mut yanit: Vec<String> = Vec::new();
+                    for q in o["sorular"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                        soru = format!("{soru}\n• {}", m(&q["soru"]));
+                        if !m(&q["cevap"]).is_empty() {
+                            yanit.push(format!("• {}", m(&q["cevap"])));
+                        }
+                    }
+                    if !m(&o["karar_notu"]).is_empty() {
+                        yanit.push(m(&o["karar_notu"]));
+                    }
+                    let mut durum = m(&o["sonuc_etiket"]);
+                    if o["devreden"] == json!(true) {
+                        durum = format!("{durum}\n(soruldu: {})", m(&o["zaman"]).split(' ').next().unwrap_or(""));
+                    }
+                    json!([dosya_hucresi(&o["dosya"], &m(&o["birim"]), &m(&o["dosya_no"]), &m(&o["taraf"])), soru, renkli(durum, &m(&o["sonuc"])), yanit.join("\n")])
+                })
+                .collect();
+            bloklar.push(json!({"t": "tablo", "b": ["Dosya", "Soru", "Durum", "Yanıt"], "o": [24, 28, 12, 24], "boyut": 7.5, "s": s}));
+        }
+    }
+    if yazilan == 0 {
+        bloklar.push(json!({"t": "p", "m": "Bu aralıkta rapora girecek görüşme, verilen iş ya da soru yok."}));
+    }
+    json!({
+        "ust": "Çoklu UYAP · Günlük Rapor (sade)",
+        "baslik": format!("Günlük Rapor · {tarih}"),
+        "alt": format!("{kim} · Hazırlanma: {}{}", m(&v["olusturma"]), if v["arsiv"] == json!(true) { " (gün sonu arşivi)" } else { "" }),
+        "dosya_adi": format!("Gunluk_Rapor_Sade_{}", m(&v["bas"])),
+        "sayfa_alti": format!("Günlük Rapor (sade) {tarih}"),
+        "bloklar": bloklar,
+    })
+}
+
+/// Sade raporun PDF'i.
+pub fn sade_pdf(v: &Value, kok: &str) -> Result<Vec<u8>, String> {
+    crate::dosya_pdf::uret(&sade_pdf_modeli(v, kok))
 }
 
 // ── Elle yazılan iş kaydı ───────────────────────────────────────────────────────────────────────
@@ -1496,6 +1808,22 @@ mod tests {
 
     /// PDF: özet, kişi başlığı, tablolar; dosya numarası bağlantı (PDF'te /Link). Kök geçersizse bağlantı yok.
     #[test]
+    fn pdfte_dosyanin_avukati() {
+        // Çok avukatlı oturum: `dosyalar.<id>.avukat` doluysa dosya hücresinde avukat adı da yazılır.
+        let v = json!({
+            "bas": "2026-12-14", "son": "2026-12-14", "bas_metin": "14.12.2026", "son_metin": "14.12.2026", "personel_ad": null,
+            "olusturma": "14.12.2026 18:30", "ozet": {"tamamlanan": 1},
+            "dosyalar": {"7": {"birim": "Ankara 1. İcra Dairesi", "dosya_no": "2026/5", "borclu": "", "alacakli": "", "avukat": "Av. Banu Er"}},
+            "kisiler": [{"hesap": "a@b", "ad": "Ayşe", "ozet": {"tamamlanan": 1}, "takipler": [], "talepler": [], "gorusmeler": [], "onaylar": [],
+                "isler": [{"dosya": 7, "baslik": "Banka cevabı", "zaman": "14.12.2026 10:00", "durum": "tamamlandi", "durum_etiket": "Tamamlandı", "not": ""}],
+                "uyap_isleri": [], "elle": [], "ertelemeler": []}],
+            "eksik": [],
+        });
+        let m = pdf_modeli(&v, "", &bolum_secimi(None)).to_string();
+        assert!(m.contains("2026/5\\nAnkara 1. İcra Dairesi\\nAv. Banu Er"), "{m}");
+    }
+
+    #[test]
     fn rapordan_pdf() {
         let v = json!({
             "bas": "2026-12-09", "son": "2026-12-09", "bas_metin": "09.12.2026", "son_metin": "09.12.2026", "personel_ad": null,
@@ -1595,6 +1923,17 @@ mod tests {
         std::fs::write(c, pdf(&v, BAGLANTI_KOKU, &bolum_secimi(None)).unwrap()).unwrap();
     }
 
+    /// Elle: kaydedilmiş rapor JSON'undan sade PDF (15.12.2026).
+    /// `CU_RAPOR_JSON=rapor.json CU_RAPOR_PDF=cikti.pdf cargo test --lib ornek_sade_pdf -- --ignored`
+    #[test]
+    #[ignore]
+    fn ornek_sade_pdf() {
+        let (Ok(g), Ok(c)) = (std::env::var("CU_RAPOR_JSON"), std::env::var("CU_RAPOR_PDF")) else { return };
+        let j: Value = serde_json::from_str(&std::fs::read_to_string(g).unwrap()).unwrap();
+        let v = if j["veri"].is_object() { j["veri"].clone() } else { j };
+        std::fs::write(c, sade_pdf(&v, BAGLANTI_KOKU).unwrap()).unwrap();
+    }
+
     /// Eski arşivlerde onaya gönderilen işler `isler`in içindeydi: PDF onları "Onaya sunulanlar"da gösterir.
     #[test]
     fn eski_arsiv_pdf() {
@@ -1605,6 +1944,22 @@ mod tests {
                 "talepler": [], "ertelemeler": []}]});
         let m = pdf_modeli(&v, "", &bolum_secimi(None)).to_string();
         assert!(m.contains("Onaya sunulanlar") && m.contains("Dilekçe") && m.contains("İptal edilen işler") && m.contains("Eski iptal"), "{m}");
+    }
+
+    /// Sade rapor: görüşmeler dosyaya göre gruplanır; verilen işler arasındaki onay işi "Sorularım"da tekrar yazılmaz.
+    #[test]
+    fn sade_bolumler_gruplar() {
+        let k = json!({"gorusmeler": [{"dosya": 5, "sekil_etiket": "Telefon", "gorusulen": "Ali", "metin": "Açmadı"},
+                                      {"dosya": 5, "sekil_etiket": "Telefon", "metin": "Ödeyecek", "odeme": {"tarih": "20.12.2026", "tutar": 5000.0}},
+                                      {"dosya": 7, "sekil_etiket": "WhatsApp"}],
+                       "verilen_isler": [{"gorev": 11, "yapildi": "onayda"}],
+                       "onaylar": [{"gorev": 11, "sonuc": "bekliyor"}, {"gorev": 12, "sonuc": "onaylandi"}]});
+        let (a, v, s) = sade_bolumler(&k);
+        assert_eq!((a.len(), a[0].1.len(), v.len(), s.len()), (2, 2, 1, 1));
+        assert_eq!(s[0]["gorev"], 12);
+        assert_eq!(gorusme_cumlesi(&a[0].1[1]), "Telefon: Ödeyecek. Ödeme sözü 20.12.2026, 5.000,00 TL");
+        let bos = sade_pdf_modeli(&json!({"bas": "2026-12-15", "son": "2026-12-15", "bas_metin": "15.12.2026", "kisiler": []}), "").to_string();
+        assert!(bos.contains("rapora girecek görüşme, verilen iş ya da soru yok"), "{bos}");
     }
 
     #[test]
@@ -1699,10 +2054,14 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     // Onaya sunulan iş: yönetici onayladı; ikinci iş onay bekliyor; onay isteyen erteleme bekliyor.
     let g4 = gorev(c, "Dilekçe taslağı", false);
     let g5 = gorev(c, "Haciz müzekkeresi", false);
+    // Soran kendi geri çektiği iş rapora hiç girmez (15.12.2026).
+    let g7 = gorev(c, "Geri çekilen soru", false);
     for (g, kim, a, z) in [
         (g4, uye, json!({"eski": "acik", "yeni": "onayda", "not": "Kontrol eder misiniz?"}), saat("11:00")),
         (g4, yon, json!({"eski": "onayda", "yeni": "tamamlandi", "sonuc": "olumlu", "not": "Uygun"}), saat("11:30")),
         (g5, uye, json!({"eski": "acik", "yeni": "onayda", "not": ""}), saat("12:00")),
+        (g7, uye, json!({"eski": "acik", "yeni": "onayda", "not": "Yanlış soru"}), saat("12:05")),
+        (g7, uye, json!({"eski": "onayda", "yeni": "acik", "not": ""}), saat("12:10")),
     ] {
         c.execute("INSERT INTO gorev_olay (gorev_id, kullanici_id, tur, ayrinti, olusturulma) VALUES ($1, $2, 'durum', $3, $4::text::timestamptz)", &[&g, &kim, &a, &z]).unwrap();
     }
@@ -1754,6 +2113,7 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     // Onaylar: iki iş (biri onaylandı, biri bekliyor) ve onay bekleyen erteleme; erteleme "Ertelenen işler"e girmez.
     let onay = ki["onaylar"].as_array().unwrap();
     assert_eq!(onay.len(), 3, "{}", ki["onaylar"]);
+    assert!(onay.iter().all(|o| o["gorev"] != g7), "geri çekilen iş raporda: {}", ki["onaylar"]);
     let o4 = onay.iter().find(|o| o["gorev"] == g4).unwrap();
     assert_eq!((&o4["sonuc"], &o4["karar_veren"], &o4["karar_notu"], &o4["not"]), (&json!("onaylandi"), &json!("Patron"), &json!("Uygun"), &json!("Kontrol eder misiniz?")));
     assert_eq!(onay.iter().find(|o| o["gorev"] == g5).unwrap()["sonuc"], "bekliyor");
@@ -1829,4 +2189,57 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     assert!(!gunler.contains(&bugun) && gunler.contains(&(bugun - chrono::Duration::days(1))));
     assert_eq!(arsiv_saati_yaz(c, "19:05").unwrap()["arsiv_saati"], "19:05");
     assert!(arsiv_saati_yaz(c, "25:00").is_err());
+
+    // ── Sade rapor (15.12.2026): verilen işler ve alacaklı / borçlu ──
+    let ku = crate::is_veri::Kisi { id: uye, yonetici: false };
+    let ky = crate::is_veri::Kisi { id: yon, yonetici: true };
+    // Üyenin elle yazdığı, patronun sözlü verdiği iş (açık, dosyalı).
+    let v1 = crate::is_veri::gorev_ac(c, Some(&ku), &crate::is_veri::YeniGorev { baslik: "Borçluyu ara".into(), son_tarih: Some(bugun),
+        dosya_id: Some(dosya), talep_eden_id: Some(yon), ..Default::default() }, bugun).unwrap();
+    // Patronun İş Listesi'nden verdiği iş: tamamlandı.
+    let v2 = crate::is_veri::gorev_ac(c, Some(&ky), &crate::is_veri::YeniGorev { baslik: "Müvekkile rapor yaz".into(), son_tarih: Some(bugun),
+        sorumlu_id: Some(uye), ..Default::default() }, bugun).unwrap();
+    crate::is_veri::durum_degistir(c, &ku, v2, "tamamlandi", "olumlu", "Yazıldı, gönderildi", bugun).unwrap();
+    // Dünden kalan, günü geçmiş verilen iş: bugün de "Yapılmadı" görünür.
+    let v3 = crate::is_veri::gorev_ac(c, Some(&ky), &crate::is_veri::YeniGorev { baslik: "Dosyayı incele".into(),
+        son_tarih: Some(bugun - chrono::Duration::days(1)), sorumlu_id: Some(uye), ..Default::default() }, bugun).unwrap();
+    c.execute("UPDATE gorev SET olusturulma = now() - interval '1 day' WHERE id = $1", &[&v3]).unwrap();
+    // Üyenin kendi işi verilen iş değildir.
+    let v4 = crate::is_veri::gorev_ac(c, Some(&ku), &crate::is_veri::YeniGorev { baslik: "Kendi işim".into(), son_tarih: Some(bugun), ..Default::default() }, bugun).unwrap();
+    let v = rapor(c, &k(Some("rapor-uye@buro"), Some("rapor-uye@buro")), bugun).unwrap();
+    let vi = v["kisiler"][0]["verilen_isler"].as_array().unwrap().clone();
+    let bul = |g: i64| vi.iter().find(|x| x["gorev"] == g).cloned();
+    assert!(bul(v4).is_none(), "kendi işi verilen iş değil: {vi:?}");
+    let (b1, b2, b3) = (bul(v1).unwrap(), bul(v2).unwrap(), bul(v3).unwrap());
+    assert_eq!((&b1["yapildi"], &b1["isteyen"], &b1["elle"]), (&json!("hayir"), &json!("Patron"), &json!(true)));
+    assert_eq!((&b2["yapildi"], &b2["not"], &b2["elle"]), (&json!("evet"), &json!("Yazıldı, gönderildi"), &json!(false)));
+    assert_eq!((&b3["yapildi"], &b3["gecikme_gun"]), (&json!("hayir"), &json!(1)));
+    // Dosya bilgisi alacaklı / borçlu; İş Listesi de aynı adları yazar.
+    assert_eq!(v["dosyalar"][dosya.to_string()]["alacakli"], "RAPOR BANKASI A.Ş.");
+    let g1j = crate::is_veri::gorev_ayrinti(c, &ku, v1, bugun).unwrap().unwrap();
+    assert_eq!((&g1j["alacakli"], &g1j["borclu"], &g1j["talep_eden_adi"]), (&json!("RAPOR BANKASI A.Ş."), &json!("RAPOR BORÇLUSU"), &json!("Patron")));
+    // Sade PDF: üç bölüm, taraf adları ve sayılar.
+    let m = sade_pdf_modeli(&v, BAGLANTI_KOKU).to_string();
+    assert!(m.contains("1) Aranan dosyalar") && m.contains("2) Verilen işler: 1 yapıldı, 2 yapılmadı") && m.contains("3) Sorularım"), "{m}");
+    assert!(m.contains("Alacaklı: RAPOR BANKASI A.Ş.") && m.contains("Borçlu: RAPOR BORÇLUSU") && m.contains("Borçluyu ara"), "{m}");
+    sade_pdf(&v, BAGLANTI_KOKU).unwrap();
+    // Yarın kapanan iş, bugünün raporunda açıktı (geçmiş gün raporu o günkü hâli gösterir).
+    let dun = Kapsam { bas: bugun - chrono::Duration::days(1), son: bugun - chrono::Duration::days(1), personel: Some("rapor-uye@buro".into()), bakan: None };
+    let vd = rapor(c, &dun, bugun).unwrap();
+    let dl = vd["kisiler"].as_array().unwrap().iter().flat_map(|x| x["verilen_isler"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    assert!(dl.iter().any(|x| x["gorev"] == v3 && x["yapildi"] == "hayir") && !dl.iter().any(|x| x["gorev"] == v1), "{dl:?}");
+    // Verildiği gün (15.12.2026): dün verilmiş ve dün yapılmış iş bugün girilir; dünün raporunda "Yapıldı", bugününkünde yok.
+    let dun_gun = bugun - chrono::Duration::days(1);
+    assert!(crate::is_veri::verilis_gunu_coz(&json!({"verilis_gunu": (bugun + chrono::Duration::days(1)).to_string()}), bugun).is_err(), "ileri gün");
+    assert!(crate::is_veri::verilis_gunu_coz(&json!({"verilis_gunu": (bugun - chrono::Duration::days(8)).to_string()}), bugun).is_err(), "8 gün geri");
+    assert_eq!(crate::is_veri::verilis_gunu_coz(&json!({}), bugun).unwrap(), None);
+    let gun = crate::is_veri::verilis_gunu_coz(&json!({"verilis_gunu": dun_gun.to_string()}), bugun).unwrap().unwrap();
+    let v5 = crate::is_veri::gorev_ac(c, Some(&ku), &crate::is_veri::YeniGorev { baslik: "Arabulucu ile görüşüldü".into(), son_tarih: Some(dun_gun),
+        talep_eden_id: Some(yon), ..Default::default() }, bugun).unwrap();
+    crate::is_veri::verilis_gunu_uygula(c, &ku, v5, gun, true, "Dönüş bekleniyor", bugun).unwrap();
+    let vd = rapor(c, &dun, bugun).unwrap();
+    let b5 = vd["kisiler"].as_array().unwrap().iter().flat_map(|x| x["verilen_isler"].as_array().cloned().unwrap_or_default()).find(|x| x["gorev"] == v5).unwrap();
+    assert_eq!((&b5["yapildi"], &b5["not"]), (&json!("evet"), &json!("Dönüş bekleniyor")), "{b5}");
+    let vb = rapor(c, &k(Some("rapor-uye@buro"), Some("rapor-uye@buro")), bugun).unwrap();
+    assert!(!vb["kisiler"][0]["verilen_isler"].as_array().unwrap().iter().any(|x| x["gorev"] == v5), "dün kapanan iş bugün yok");
 }

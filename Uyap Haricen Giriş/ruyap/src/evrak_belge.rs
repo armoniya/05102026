@@ -421,16 +421,16 @@ pub(crate) fn taze_sil(dosya: i64) {
 /// Dosyanın kayıtlı evrak listesi ("Belgeler" bölümü; `/__cu__/veri/evrak_listesi?dosya=`). UYAP'a gitmez.
 pub fn dosya_evraklari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Value, String> {
     // yas_dk: liste kaç dakika önce UYAP'tan alındı (alınmadıysa null). Arayüz eskiyse listeyi kendiliğinden tazeler.
-    let (alim, yas_dk): (Option<String>, Option<i64>) = c
+    let (alim, yas_dk, dosya_no, yargi): (Option<String>, Option<i64>, String, Option<i16>) = c
         .query_opt(
             "SELECT to_char(evrak_listesi_zamani, 'DD.MM.YYYY HH24:MI'),
-                    (EXTRACT(EPOCH FROM (now() - evrak_listesi_zamani)) / 60)::bigint
+                    (EXTRACT(EPOCH FROM (now() - evrak_listesi_zamani)) / 60)::bigint, dosya_no, yargi_turu
                FROM dosya WHERE id = $1",
             &[&dosya],
         )
         .map_err(hata)?
-        .map(|s| (s.get(0), s.get(1)))
-        .unwrap_or((None, None));
+        .map(|s| (s.get(0), s.get(1), s.get(2), s.get(3)))
+        .unwrap_or((None, None, String::new(), None));
     let satirlar = c
         .query(
             "SELECT e.birim_evrak_no, e.evrak_turu, e.aciklama, to_char(e.evrak_tarihi, 'DD.MM.YYYY HH24:MI'), to_char(e.evrak_tarihi, 'YYYY-MM-DD HH24:MI'),
@@ -439,7 +439,8 @@ pub fn dosya_evraklari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Value,
                     COALESCE((SELECT jsonb_agg(x ->> 'ad' ORDER BY i) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.ekler) = 'array' THEN e.ekler END)
                                                                         WITH ORDINALITY AS a(x, i)), '[]'::jsonb),
                     COALESCE((SELECT array_agg(k.ek_sira) FROM evrak_belge k WHERE k.dosya_id = e.dosya_id AND k.birim_evrak_no = e.birim_evrak_no AND k.ek_sira > 0),
-                             '{}'::smallint[])
+                             '{}'::smallint[]),
+                    e.evrak_tip, e.dosya_grubu
                FROM evrak e LEFT JOIN evrak_belge b ON b.dosya_id = e.dosya_id AND b.birim_evrak_no = e.birim_evrak_no AND b.ek_sira = 0
               WHERE e.dosya_id = $1 ORDER BY e.evrak_tarihi DESC NULLS LAST, e.birim_evrak_no DESC",
             &[&dosya],
@@ -467,10 +468,52 @@ pub fn dosya_evraklari<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Value,
                 "no": s.get::<_, i32>(0), "tur": s.get::<_, String>(1), "aciklama": s.get::<_, String>(2), "tarih": s.get::<_, Option<String>>(3),
                 "sira": s.get::<_, Option<String>>(4), "gonderen": s.get::<_, String>(5), "ek": s.get::<_, i32>(6), "kayitli": s.get::<_, bool>(7),
                 "ekler": ekler,
+                // GLN gelen / GDN giden / DOSYA (dava penceresi dilekçeleri gelen-giden ayırır; 15.12.2026).
+                "tip": s.get::<_, String>(10),
+                "grup": s.get::<_, String>(11),
             })
         })
         .collect();
+    // Yalnız dava dosyası: icra penceresi (talimat dosyasının grupları dahil) eskisi gibi tek liste gösterir.
+    let dava = yargi.is_some_and(|y| y != crate::icra_veri::YargiTuru::Icra.kod());
+    let kendi = kendi_grubu(&dosya_no, evraklar.iter().map(|e| e["grup"].as_str().unwrap_or("")));
+    let evraklar: Vec<Value> = evraklar
+        .into_iter()
+        .map(|mut e| {
+            // Başka dosyanın evrakı (görevsizlikle gelen önceki dosya, tevzi): grup adı; dosyanın kendisininki boş.
+            let g = e["grup"].as_str().unwrap_or("").trim().to_string();
+            e["diger_dosya"] = if !dava || g.is_empty() || Some(g.as_str()) == kendi.as_deref() { Value::Null } else { Value::String(grup_etiketi(&g)) };
+            e
+        })
+        .collect();
     Ok(json!({"alim": alim, "yas_dk": yas_dk, "evraklar": evraklar}))
+}
+
+/// UYAP evrak listesindeki gruplardan dosyanın kendisininki ("<no>(<tür>)"): numarası dosya numarasıyla aynı olan,
+/// tevzi grubu olmayan; bulunamazsa en çok evrakı olan grup. Grup yoksa `None`.
+fn kendi_grubu<'a>(dosya_no: &str, gruplar: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut sayim: Vec<(String, usize)> = Vec::new();
+    for g in gruplar.map(str::trim).filter(|g| !g.is_empty()) {
+        match sayim.iter_mut().find(|(a, _)| a == g) {
+            Some((_, n)) => *n += 1,
+            None => sayim.push((g.to_string(), 1)),
+        }
+    }
+    let no = |g: &str| g.split('(').next().unwrap_or("").trim().to_string();
+    let tevzi = |g: &str| crate::icra_tebligat::tr_kucuk(g).contains("tevzi");
+    sayim
+        .iter()
+        .find(|(g, _)| !tevzi(g) && no(g) == dosya_no.trim())
+        .or_else(|| sayim.iter().filter(|(g, _)| !tevzi(g)).max_by_key(|(_, n)| *n))
+        .map(|(g, _)| g.clone())
+}
+
+/// "2022/123(Hukuk Dava Dosyası)" → "2022/123 (Hukuk Dava Dosyası)".
+fn grup_etiketi(g: &str) -> String {
+    match g.split_once('(') {
+        Some((no, tur)) => format!("{} ({}", no.trim(), tur.trim()),
+        None => g.to_string(),
+    }
 }
 
 /// Belgeyi UYAP'tan indirir. Dış hata: ağ / iptal; iç hata: UYAP vermedi.
@@ -777,6 +820,21 @@ mod tests {
         assert_eq!(pdf_yap(&p).unwrap(), p);
         assert_eq!(bicim(b"<html>oturum</html>"), "diger");
         assert!(pdf_yap(b"<html>oturum</html>").is_err());
+    }
+
+    #[test]
+    fn evrak_dosya_grubu() {
+        // Keşif (15.12.2026): dosyanın kendisi, görevsizlikle gelen önceki dosya, iki tevzi dosyası.
+        let g = ["2023/41(Hukuk Dava Dosyası)", "2022/7(Hukuk Dava Dosyası)", "2022/900(Hukuk Tevzi Dosyası)", "2023/41(Hukuk Dava Dosyası)"];
+        assert_eq!(kendi_grubu("2023/41", g.iter().copied()).as_deref(), Some("2023/41(Hukuk Dava Dosyası)"));
+        // Numara tutmazsa en çok evrakı olan grup (tevzi sayılmaz).
+        assert_eq!(kendi_grubu("2023/41 E.", ["a(X)", "b(X)", "b(X)", "t(Hukuk Tevzi Dosyası)", "t(Hukuk Tevzi Dosyası)", "t(Hukuk Tevzi Dosyası)"].into_iter()).as_deref(), Some("b(X)"));
+        assert_eq!(kendi_grubu("2023/41", ["", " "].into_iter()), None);
+        assert_eq!(grup_etiketi("2022/7(Hukuk Dava Dosyası)"), "2022/7 (Hukuk Dava Dosyası)");
+        // Düzleştirme grup adını evraka yazar.
+        let v = json!({"tumEvraklar": {"2022/7(Hukuk Dava Dosyası)": [{"birimEvrakNo": 3}], "2023/41(Hukuk Dava Dosyası)": [{"birimEvrakNo": 4}]}});
+        let duz = crate::icra_tebligat::evraklari_duzle(&v);
+        assert!(duz.iter().any(|e| e["birimEvrakNo"] == 3 && e["_grup"] == "2022/7(Hukuk Dava Dosyası)"), "{duz:?}");
     }
 }
 

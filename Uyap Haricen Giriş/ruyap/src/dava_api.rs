@@ -49,6 +49,45 @@ fn yargi_adi(y: i16) -> &'static str {
 }
 
 /// Dosyaların künye özeti (liste satırlarına eklenir): mahkeme, esas no, yargı, taraflar.
+/// UYAP'tan alınan dava ayrıntısı (dava dosya penceresi "Nedir"; `icra_kayit::dosya_ayrinti_kaydet`). Hukukta
+/// `hukuk_dava_detay`, cezada `ceza_dava_detay.ayrinti`ten bilinen adlar; alınmadıysa null.
+fn dava_detay<C: GenericClient>(c: &mut C, id: i64) -> Result<Value, String> {
+    let z = |r: &postgres::Row, i: usize| r.get::<_, Option<chrono::NaiveDateTime>>(i).map(|t| t.format("%Y-%m-%d %H:%M").to_string());
+    if let Some(r) = c
+        .query_opt(
+            "SELECT dava_acilis_turu, dava_turleri, ilgili_dosya_listesi, ilgili_dava_listesi, ilgili_seri_dava_listesi, birlesen_dosya_listesi,
+                    (durusma_tarihi AT TIME ZONE 'Europe/Istanbul'), (basvuruya_birakilma_tarihi AT TIME ZONE 'Europe/Istanbul'),
+                    (guncelleme AT TIME ZONE 'Europe/Istanbul')
+               FROM hukuk_dava_detay WHERE dosya_id = $1",
+            &[&id],
+        )
+        .map_err(hata)?
+    {
+        let m = |i: usize| r.get::<_, String>(i);
+        return Ok(json!({
+            "acilis_turu": m(0), "dava_turleri": m(1), "ilgili_dosyalar": m(2), "ilgili_davalar": m(3), "ilgili_seri_davalar": m(4),
+            // Elle eklenen dosyada da satır var (konu için): açılış türünü yalnız UYAP ayrıntısı doldurur.
+            "birlesen_dosyalar": m(5), "sonraki_durusma": z(&r, 6), "basvuruya_birakilma": z(&r, 7),
+            "alinma": if m(0).trim().is_empty() { None } else { z(&r, 8) },
+        }));
+    }
+    if let Some(r) = c
+        .query_opt("SELECT ayrinti, (guncelleme AT TIME ZONE 'Europe/Istanbul') FROM ceza_dava_detay WHERE dosya_id = $1", &[&id])
+        .map_err(hata)?
+    {
+        let a: Value = r.get(0);
+        let m = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let sonraki = a.get("durusmaTarihi").and_then(crate::icra_veri::tarih::coz).map(|t| t.format("%Y-%m-%d %H:%M").to_string());
+        return Ok(json!({
+            "acilis_turu": m("davaAcilisTuruStr"), "dava_turleri": m("davaTurleriStr"), "ilgili_dosyalar": m("ilgiliDosyaListesiStr"),
+            "ilgili_davalar": m("ilgiliDavaListesiStr"), "ilgili_seri_davalar": "", "birlesen_dosyalar": m("birlesenDosyaListStr"),
+            "sonraki_durusma": sonraki, "basvuruya_birakilma": null,
+            "alinma": if a.as_object().is_none_or(|o| o.is_empty()) { None } else { z(&r, 1) },
+        }));
+    }
+    Ok(Value::Null)
+}
+
 fn dosya_kunyeleri<C: GenericClient>(c: &mut C, idler: &[i64]) -> Result<HashMap<i64, Value>, String> {
     let mut taraflar: HashMap<i64, Vec<Value>> = HashMap::new();
     if idler.is_empty() {
@@ -90,7 +129,11 @@ fn dosya_kunyeleri<C: GenericClient>(c: &mut C, idler: &[i64]) -> Result<HashMap
     Ok(out)
 }
 
-fn dava_dosyalari<C: GenericClient>(c: &mut C, yargi: Option<i16>, bugun: NaiveDate) -> Result<Value, String> {
+/// Dava dosyaları. Çok avukatlı oturum (14.12.2026): her satırda `avukatlar` (dosyada vekil avukatlarımızın çipleri:
+/// id, kisa, renk, etiket); çalışanın göremeyeceği avukatların dosyaları listede yok (avukatı bilinmeyen görünür).
+fn dava_dosyalari<C: GenericClient>(c: &mut C, k: &Kisi, yargi: Option<i16>, bugun: NaiveDate) -> Result<Value, String> {
+    let kapsam = crate::avukat_veri::kisi_kapsami(c, k.id, k.yonetici)?;
+    let la = crate::avukat_veri::ListeAvukatlari::oku(c)?;
     let rows = c
         .query(
             "SELECT d.id,
@@ -103,12 +146,15 @@ fn dava_dosyalari<C: GenericClient>(c: &mut C, yargi: Option<i16>, bugun: NaiveD
             &[&yargi, &bugun, &dv::DAVA_YARGI_TURLERI.iter().map(|(k, _)| *k).collect::<Vec<i16>>()],
         )
         .map_err(hata)?;
+    let rows: Vec<_> = rows.into_iter().filter(|r| crate::avukat_veri::satir_kapsamda(&kapsam, &la.dosyanin(r.get(0)))).collect();
     let idler: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
     let mut kunye = dosya_kunyeleri(c, &idler)?;
     Ok(Value::Array(
         rows.iter()
             .filter_map(|r| {
-                let mut v = kunye.remove(&r.get::<_, i64>(0))?;
+                let id: i64 = r.get(0);
+                let mut v = kunye.remove(&id)?;
+                v["avukatlar"] = Value::Array(la.dosyanin(id).iter().filter_map(|a| la.cipler.get(a).cloned()).collect());
                 v["sonraki_durusma"] = json!(r.get::<_, Option<NaiveDate>>(1).map(|d| d.to_string()));
                 v["en_yakin_sure"] = json!(r.get::<_, Option<NaiveDate>>(2).map(|d| d.to_string()));
                 v["oneri"] = json!(r.get::<_, i64>(3));
@@ -133,7 +179,7 @@ fn kunye_ekle<C: GenericClient>(c: &mut C, mut satirlar: Vec<Value>) -> Result<V
 fn durusmalar<C: GenericClient>(c: &mut C, ilk: Option<NaiveDate>, son: Option<NaiveDate>) -> Result<Value, String> {
     let l: Vec<Value> = c
         .query(
-            "SELECT id, dosya_id, tarih, to_char(saat, 'HH24:MI'), yer, tur, durum, sonuc, kaynak FROM durusma
+            "SELECT id, dosya_id, tarih, to_char(saat, 'HH24:MI'), yer, tur, durum, sonuc, kaynak, uyap_sonuc, uyap_gorunmuyor IS NOT NULL FROM durusma
               WHERE ($1::date IS NULL OR tarih >= $1) AND ($2::date IS NULL OR tarih <= $2) ORDER BY tarih, saat NULLS LAST, id",
             &[&ilk, &son],
         )
@@ -144,7 +190,8 @@ fn durusmalar<C: GenericClient>(c: &mut C, ilk: Option<NaiveDate>, son: Option<N
             json!({"id": r.get::<_, i64>(0), "dosya": r.get::<_, i64>(1), "tarih": r.get::<_, NaiveDate>(2).to_string(),
                    "saat": r.get::<_, Option<String>>(3), "yer": r.get::<_, String>(4), "tur": tur.clone(),
                    "tur_etiket": etiket(dv::DURUSMA_TURLERI, &tur), "durum": durum.clone(), "durum_etiket": etiket(dv::DURUSMA_DURUMLARI, &durum),
-                   "sonuc": r.get::<_, String>(7), "kaynak": r.get::<_, String>(8)})
+                   "sonuc": r.get::<_, String>(7), "kaynak": r.get::<_, String>(8),
+                   "uyap_sonuc": r.get::<_, String>(9), "uyap_gorunmuyor": r.get::<_, bool>(10)})
         })
         .collect();
     kunye_ekle(c, l)
@@ -284,11 +331,12 @@ pub fn dagit<C: GenericClient>(
             "durusma_turleri": liste(dv::DURUSMA_TURLERI), "durusma_durumlari": liste(dv::DURUSMA_DURUMLARI),
             "sure_durumlari": liste(dv::SURE_DURUMLARI), "roller": liste(DAVA_ROLLERI), "bugun": bugun.to_string(),
         }),
-        ("GET", "dosyalar") => dava_dosyalari(c, q.get("yargi").and_then(|s| s.trim().parse::<i16>().ok()), bugun)?,
+        ("GET", "dosyalar") => dava_dosyalari(c, k, q.get("yargi").and_then(|s| s.trim().parse::<i16>().ok()), bugun)?,
         ("GET", "dosya") => {
             let id = q.get("id").and_then(|s| s.trim().parse::<i64>().ok()).ok_or("id eksik.")?;
             let mut v = dv::dosya_dava_bilgisi(c, id)?;
             v["kunye"] = dosya_kunyeleri(c, &[id])?.remove(&id).unwrap_or(Value::Null);
+            v["detay"] = dava_detay(c, id)?;
             v
         }
         ("POST", "elle_dosya") => json!({"id": elle_dosya(c, k, g)?}),
@@ -393,4 +441,41 @@ pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {
     assert!(cagir(c, "GET", "yok_boyle", &bos, json!({})).unwrap().is_none());
     let dd = cagir(c, "GET", "dosya", &HashMap::from([("id".to_string(), id.to_string())]), json!({})).unwrap().unwrap();
     assert_eq!((dd["durusmalar"].as_array().unwrap().len(), &dd["kunye"]["konu"]), (1, &json!("Dolandırıcılık")));
+    // Elle dosyanın ayrıntı satırı "UYAP'tan alındı" sayılmaz.
+    assert_eq!(dd["detay"]["alinma"], Value::Null, "{}", dd["detay"]);
+
+    // Dava dosya penceresi (15.12.2026): UYAP ayrıntısı (dosyaAyrintiBilgileri_brd) hukukta bütün sütunlara yazılır;
+    // sıradaki duruşma Duruşmalar'a bir kez girer, aynı gün ikinci kez yazılmaz.
+    let hk = cagir(c, "POST", "elle_dosya", &bos, json!({"yargi_turu": 1, "mahkeme": "Dava Denemesi 3. Asliye Hukuk Mahkemesi", "dosya_no": "2026/88",
+                                                         "dava_turu": "Alacak"})).unwrap().unwrap()["id"].as_i64().unwrap();
+    let ayr = json!({"davaAcilisTuru": "1", "davaAcilisTuruStr": "Normal Dava", "davaTurleriStr": "Alacak (İtirazın İptali)",
+                     "ilgiliDosyaListesiStr": "İstanbul 5. İcra Dairesi 2026/1234 Esas", "birlesenDosyaListStr": "",
+                     "durusmaTarihiStr": "22/06/2099 10:30", "basvuruyaBirakilmaTarihiStr": ""});
+    assert_eq!(crate::icra_kayit::dosya_ayrinti_kaydet(c, hk, &ayr).unwrap(), Some("hukuk"));
+    assert_eq!(crate::icra_kayit::dosya_ayrinti_kaydet(c, hk, &ayr).unwrap(), Some("hukuk"));
+    let hd = cagir(c, "GET", "dosya", &HashMap::from([("id".to_string(), hk.to_string())]), json!({})).unwrap().unwrap();
+    let det = &hd["detay"];
+    assert_eq!((&det["acilis_turu"], &det["dava_turleri"], &det["ilgili_dosyalar"], &det["sonraki_durusma"]),
+               (&json!("Normal Dava"), &json!("Alacak (İtirazın İptali)"), &json!("İstanbul 5. İcra Dairesi 2026/1234 Esas"), &json!("2099-06-22 10:30")), "{det}");
+    assert!(det["alinma"].is_string(), "{det}");
+    let du = hd["durusmalar"].as_array().unwrap();
+    assert_eq!(du.len(), 1, "{}", hd["durusmalar"]);
+    assert_eq!((&du[0]["tarih"], &du[0]["saat"], &du[0]["kaynak"], &du[0]["uyap_gorunmuyor"]), (&json!("2099-06-22"), &json!("10:30"), &json!("uyap"), &json!(false)));
+    // Evrak grupları (şema 0058): görevsizlikle gelen önceki dosyanın ve tevzi dosyasının evrakı ayrı işaretlenir;
+    // grup bilgisi gelmeyen sonraki kayıt (eski biçim) grubu silmez.
+    let liste = json!({"tumEvraklar": {
+        "2026/88(Hukuk Dava Dosyası)": [{"birimEvrakNo": 40, "tur": "Duruşma Zaptı", "tip": "DOSYA", "onaylandigiTarih": "01/12/2026 10:00"}],
+        "2025/9(Hukuk Dava Dosyası)": [{"birimEvrakNo": 5, "tur": "Görevsizlik Kararı", "tip": "DOSYA", "onaylandigiTarih": "01/03/2026 10:00"}],
+        "2025/700(Hukuk Tevzi Dosyası)": [{"birimEvrakNo": 2, "tur": "Dava Dilekçesi", "tip": "GLN", "onaylandigiTarih": "01/01/2025 10:00"}]}});
+    crate::icra_kayit::evrak_listesi_kaydet(c, hk, &crate::icra_tebligat::evraklari_duzle(&liste)).unwrap();
+    crate::icra_kayit::evrak_listesi_kaydet(c, hk, &[json!({"birimEvrakNo": 5, "tur": "Görevsizlik Kararı", "tip": "DOSYA"})]).unwrap();
+    let ev = crate::evrak_belge::dosya_evraklari(c, hk).unwrap();
+    let diger: HashMap<i64, Value> = ev["evraklar"].as_array().unwrap().iter().map(|e| (e["no"].as_i64().unwrap(), e["diger_dosya"].clone())).collect();
+    assert_eq!((&diger[&40], &diger[&5], &diger[&2]),
+               (&Value::Null, &json!("2025/9 (Hukuk Dava Dosyası)"), &json!("2025/700 (Hukuk Tevzi Dosyası)")), "{ev}");
+    // Ceza: yanıt saklanır, pencere bilinen adları gösterir.
+    assert_eq!(crate::icra_kayit::dosya_ayrinti_kaydet(c, id, &json!({"davaTurleriStr": "Dolandırıcılık (TCK 157)"})).unwrap(), Some("ceza"));
+    let cd = cagir(c, "GET", "dosya", &HashMap::from([("id".to_string(), id.to_string())]), json!({})).unwrap().unwrap();
+    assert_eq!(cd["detay"]["dava_turleri"], "Dolandırıcılık (TCK 157)");
+    assert!(cd["detay"]["alinma"].is_string());
 }

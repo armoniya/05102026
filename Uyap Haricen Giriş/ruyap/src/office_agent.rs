@@ -272,8 +272,10 @@ async fn _fetch_uyap(
     proxy_base: &str,
     store: bool,
     hesap: Option<String>,
+    avukat: Option<String>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
-    let gw = uyap_proxy::get_gw().ok_or_else(|| "UYAP oturumu hazır değil (gw=None)".to_string())?;
+    // Çok avukatlı oturum: isteğin avukatının oturumu (tek avukatlı büroda None → varsayılan).
+    let gw = uyap_proxy::gw_sec(avukat.as_deref()).ok_or_else(|| "UYAP oturumu hazır değil (gw=None)".to_string())?;
     let mut target = format!("{}/{}", uyap_proxy::UYAP_BASE, path);
     if !query.is_empty() {
         target.push('?');
@@ -340,7 +342,7 @@ async fn _background_refresh(
         }
         set.insert(path.clone());
     }
-    let _ = _fetch_uyap(&method, &path, &query, &body, &fwd_headers, &proxy_base, true, None).await;
+    let _ = _fetch_uyap(&method, &path, &query, &body, &fwd_headers, &proxy_base, true, None, None).await;
     REFRESHING.lock().remove(&path);
 }
 
@@ -461,8 +463,25 @@ pub async fn handle_uyap_request(
         return uyap_proxy::handle_gecit_proxy(&method, &path, &query, &body, &req_headers).await;
     }
 
+    // Çok avukatlı oturum (aşama 4–5): isteğin avukatı — X-CU-Avukat başlığı, cu_avukat çerezi, varsayılan (yetkiye göre).
+    let avukat_baslik = header_ci(&req_headers, crate::avukat_veri::AVUKAT_BASLIGI).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let avukat_cerez = header_ci(&req_headers, "cookie").and_then(|c| {
+        c.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| k.trim() == crate::avukat_veri::AVUKAT_CEREZI).map(|(_, v)| v.trim().trim_matches('"').to_string())
+    });
+    let acik_istenen = avukat_baslik.is_some();
+    let avukat_sec = uyap_proxy::istek_avukati_coz_metin(avukat_baslik, avukat_cerez, hesap.clone()).await;
+    let istek_avukati = match avukat_sec {
+        Ok(a) => a,
+        Err(e) if acik_istenen || !jobs::is_control_path(&path) => {
+            let mut h = HashMap::new();
+            h.insert("content-type".to_string(), "application/json; charset=utf-8".to_string());
+            return (403, h, serde_json::json!({"ok": false, "error": e, "detail": e}).to_string().into_bytes());
+        }
+        Err(_) => None,
+    };
+
     if jobs::is_control_path(&path) {
-        return jobs::handle_control(&method, &path, &query, &body, Some(kaynak), hesap.as_deref()).await;
+        return jobs::handle_control(&method, &path, &query, &body, Some(kaynak), hesap.as_deref(), istek_avukati.as_deref()).await;
     }
 
     // DİKKAT: `path` baştaki "/" atılmış hâlde (yukarıda trim_start_matches).
@@ -483,7 +502,8 @@ pub async fn handle_uyap_request(
     }
 
     let fwd_headers = _build_forward_headers(&req_headers);
-    let cacheable = should_cache(&method, &path);
+    // Önbellek yola göre tutulur: çok avukatlı büroda bir avukatın yanıtı öbürüne gitmesin diye kullanılmaz.
+    let cacheable = should_cache(&method, &path) && !crate::avukat_veri::coklu_mu();
     let mut notify_guard: Option<Arc<Notify>> = None;
 
     if cacheable {
@@ -545,9 +565,9 @@ pub async fn handle_uyap_request(
 
     let result = if is_write_method(&method) {
         let _w = interactive_write().await;
-        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable, hesap.clone())).await
+        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable, hesap.clone(), istek_avukati.clone())).await
     } else {
-        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable, hesap.clone())).await
+        Box::pin(_fetch_uyap(&method, &path, &query, body, &fwd_headers, &proxy_base, cacheable, hesap.clone(), istek_avukati.clone())).await
     };
 
     if let Some(n) = notify_guard {

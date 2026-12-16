@@ -39,12 +39,14 @@ pub fn liste_dosyalari<C: GenericClient>(c: &mut C, liste: i64) -> Result<HashSe
 }
 
 /// Satırları listeyle süzer (liste seçilmemişse dokunmaz). `dosya`: satırın dosya kimliği.
+/// Çok avukatlı oturum (14.12.2026): isteği yapan çalışanın göremeyeceği avukatların dosyaları da burada düşer
+/// (`avukat_veri::kapsamla_suz`; bütün dosya sekmeleri buradan geçer).
 pub fn suz<C: GenericClient, T>(mut satirlar: Vec<T>, c: &mut C, liste: Option<i64>, dosya: impl Fn(&T) -> i64) -> Result<Vec<T>, String> {
     if let Some(l) = liste {
         let uyeler = liste_dosyalari(c, l)?;
         satirlar.retain(|s| uyeler.contains(&dosya(s)));
     }
-    Ok(satirlar)
+    crate::avukat_veri::kapsamla_suz(satirlar, c, dosya)
 }
 
 pub fn listeler<C: GenericClient>(c: &mut C) -> Result<Value, String> {

@@ -108,7 +108,8 @@ pub fn tur_sutunlari(tur: &str) -> Option<&'static [Sutun]> {
 }
 
 /// Ortak süzgeç sütunları: (anahtar, kodlu, sınırlı seçenek).
-const ORTAK: [(&str, bool, bool); 10] = [
+const ORTAK: [(&str, bool, bool); 11] = [
+    ("avukat", true, false),
     ("birim", false, false),
     ("dosya_no", false, true),
     ("alacakli", false, true),
@@ -178,6 +179,9 @@ pub struct Satir {
     pub alan: Vec<Alan>,
     /// Borçlunun kayıtları içindeki sırası (aynı borçlunun satırları bu sırayla kalır).
     kayit_sirasi: usize,
+    /// Dosyada vekil olan avukatlarımız (çok avukatlı oturum) ve görünen adları.
+    pub avukatlar: Vec<i64>,
+    pub avukat_ad: String,
 }
 
 fn grup_etiketi(kod: &str) -> &'static str {
@@ -668,6 +672,8 @@ fn satirlari_kur(kapsam: Vec<crate::icra_sorgu_liste::Satir>, tur: &'static str,
                 sirada: s.sirada.get(tur).cloned(),
                 alan,
                 kayit_sirasi: i,
+                avukatlar: s.avukatlar.clone(),
+                avukat_ad: s.avukat_ad.clone(),
             });
         }
     }
@@ -684,6 +690,7 @@ impl Satir {
             "borclu" => bir(&self.borclu),
             "kume" => bir(self.kume),
             "grup" => bir(self.grup),
+            "avukat" => crate::avukat_veri::avukat_degerleri(&self.avukatlar),
             "yas" => bir(match (self.grup, self.eski) {
                 ("var" | "yok", true) => "eski",
                 ("var" | "yok", false) => "taze",
@@ -706,6 +713,7 @@ impl Satir {
             "borclu": self.borclu, "kume": self.kume, "grup": self.grup, "grup_etiket": grup_etiketi(self.grup), "gun": self.gun,
             "zaman": self.zaman, "eski": self.eski, "hata": self.hata, "sirada": self.sirada.is_some(), "sira_neden": self.sirada,
             "alan": self.alan.iter().map(|a| json!({"m": a.metin, "ek": a.ek})).collect::<Vec<_>>(),
+            "avukatlar": self.avukatlar,
         })
     }
 }
@@ -813,6 +821,7 @@ fn sirala_anahtari(s: &Satir, alan: &str, sutunlar: &[Sutun]) -> Option<Anahtar>
         "grup" => GRUPLAR.iter().position(|g| g.0 == s.grup).map(|i| Anahtar::Sayi(i as i64, 0)),
         // Artan = eskiden yeniye (en eski sorgu önce).
         "sorgu" => s.gun.map(|g| Anahtar::Sayi(-g, 0)),
+        "avukat" => metin(&s.avukat_ad),
         _ => {
             let i = sutunlar.iter().position(|c| c.k == alan)?;
             let a = s.alan.get(i)?;
@@ -961,14 +970,16 @@ pub fn tur_listesi<C: GenericClient>(c: &mut C, q: &HashMap<String, String>, bug
         secenekler.insert(a.to_string(), Value::Array(liste));
     }
     let sira_bekleyen: i64 = c.query_one("SELECT count(*) FROM sorgu_sirasi WHERE durum = 'bekliyor'", &[]).map_err(hata)?.get(0);
-    Ok(json!({
+    let mut yanit = json!({
         "tur": tur, "tur_adi": tur_adi, "toplam": toplam, "dosya_sayisi": dosya_sayisi, "borclu_sayisi": borclu_sayisi, "sayfa": sayfa, "boyut": boyut,
         "satirlar": dilim, "secenekler": secenekler, "secenek_siniri": SECENEK_SINIRI, "genel_toplam": genel_toplam,
         "sutunlar": sutunlar.iter().map(|s| json!({"k": s.k, "ad": s.ad, "kodlu": s.kodlu, "sayi": s.sayi, "tarih": s.tarih, "genis": s.genis})).collect::<Vec<_>>(),
         "gruplar": GRUPLAR.iter().map(|(kod, ad)| json!({"kod": kod, "etiket": ad})).collect::<Vec<_>>(),
         "kumeler": KUMELER.iter().map(|(kod, ad)| json!({"kod": kod, "etiket": ad})).collect::<Vec<_>>(),
         "sekmeler": sekmeler, "tazelik_gun": tazelik_gun, "sira_bekleyen": sira_bekleyen, "bugun": bugun.to_string(),
-    }))
+    });
+    crate::avukat_veri::ListeAvukatlari::oku(c)?.yanit_ekle(&mut yanit);
+    Ok(yanit)
 }
 
 // ── Testler ─────────────────────────────────────────────────────────────────────────────────────

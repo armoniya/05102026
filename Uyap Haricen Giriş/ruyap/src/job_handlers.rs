@@ -30,8 +30,8 @@ pub mod teblig_212 {
         adres: &str,
         aciklama: &str,
     ) -> Result<Value, String> {
-        let gw = uyap_proxy::get_gw()
-            .ok_or_else(|| "UYAP oturumu hazır değil (gw=None).".to_string())?;
+        // İşin avukatının oturumu (çok avukatlı oturum: `params.avukat`, yoksa varsayılan; istek ve imza aynı avukatla).
+        let gw = ctx.gw()?;
 
         ctx.log(&format!("21/2 tebligat talebi hazırlanıyor (dosyaId={}, tarafId={})...", dosya_id, taraf_id));
         let talep_resp = ctx
@@ -69,15 +69,9 @@ pub mod teblig_212 {
             ));
         }
 
-        let cert_id = gw.cert_id.lock().clone();
-        let pin = gw.login_args.pin.clone().unwrap_or_default();
         let udf_bytes = udf_resp.body;
-        let signed = tokio::task::spawn_blocking(move || {
-            udf_signer::sign_document(&udf_bytes, "Tebligat_212.udf", cert_id.as_deref(), &pin)
-                .map_err(|e| e.0)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        // İşin avukatının kartıyla (`ctx.gw()`: params.avukat ya da tarayıcının avukatı; yoksa varsayılan).
+        let signed = gw.belge_imzala(udf_bytes, "Tebligat_212.udf".to_string()).await?;
 
         let fields = vec![
             (
@@ -213,8 +207,8 @@ pub mod xml_takip {
         dosya: &Value,
         params: &Value,
     ) -> Result<Value, String> {
-        let gw = uyap_proxy::get_gw()
-            .ok_or_else(|| "UYAP oturumu hazır değil (gw=None).".to_string())?;
+        // İşin avukatının oturumu (çok avukatlı oturum: `params.avukat`, yoksa varsayılan; istek ve imza aynı avukatla).
+        let gw = ctx.gw()?;
         let vekalet = params
             .get("vekalet")
             .and_then(ipotek::takip::_belge_coz)
@@ -279,15 +273,9 @@ pub mod xml_takip {
         }
 
         let guvenli_isim = "Takip_Talebi.udf";
-        let cert_id = gw.cert_id.lock().clone();
-        let pin = gw.login_args.pin.clone().unwrap_or_default();
         let udf_bytes = resp.body;
-        let signed = tokio::task::spawn_blocking(move || {
-            udf_signer::sign_document(&udf_bytes, guvenli_isim, cert_id.as_deref(), &pin)
-                .map_err(|e| e.0)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        // İşin avukatının kartıyla (`ctx.gw()`: params.avukat ya da tarayıcının avukatı; yoksa varsayılan).
+        let signed = gw.belge_imzala(udf_bytes, guvenli_isim.to_string()).await?;
 
         let mut evraklar = vec![
             (
@@ -617,6 +605,7 @@ async fn handle_dosya_sorgula_indir(ctx: JobContext, params: Value) -> Result<Va
         crate::evrak_toplu::CIKTI_IKISI,
         crate::evrak_toplu::KAPSAM_TUM,
         None,
+        ctx.avukat().as_deref(),
     )
     .map_err(JobError::Failed)?;
     Ok(ind.sozluk())

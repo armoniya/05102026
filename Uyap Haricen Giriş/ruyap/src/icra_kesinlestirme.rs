@@ -841,7 +841,9 @@ fn mazbata_etiketi(kod: &str) -> &'static str {
 }
 
 /// Süzgeç sütunları: (anahtar, kodlu = yalnız listeden seçilir, sınırlı seçenek).
-const SUTUNLAR: [(&str, bool, bool); 15] = [
+const SUTUNLAR: [(&str, bool, bool); 16] = [
+    // Dosyada vekil olan avukatlarımız (çok avukatlı oturum, 14.12.2026): değer `avukat.id`, "" = bilinmiyor.
+    ("avukat", true, false),
     ("birim", false, false),
     ("dosya_no", false, true),
     ("alacakli", false, true),
@@ -913,6 +915,9 @@ pub struct Satir {
     /// Kesinleşmenin dolaylı kanıtı: "sorgu" (borçluya kesinleşme isteyen UYAP sorgusu yapılmış), "haciz" (tek borçlulu
     /// dosyada haciz kabul / yazı / cevap) ya da "".
     pub fiili: &'static str,
+    /// Dosyada vekil olan avukatlarımız (`avukat.id`) ve görünen adları (sıralama).
+    pub avukatlar: Vec<i64>,
+    pub avukat_ad: String,
 }
 
 /// "Yeniden Tebliğ" sütunu: son talep varsa onun sonucu, yoksa Mernis kıyası, yoksa ödeme emri iade ise "sorgulanmadı".
@@ -1015,6 +1020,7 @@ impl Satir {
             "talep" => bir(self.talep.as_ref().map(|t| t.sonuc.as_str()).unwrap_or("")),
             "yeniden" => bir(self.yeniden),
             "yil" => vec![if self.yil > 0 { self.yil.to_string() } else { String::new() }],
+            "avukat" => crate::avukat_veri::avukat_degerleri(&self.avukatlar),
             "acilis_yil" => yil(self.acilis),
             "acilis_ay" => ay(self.acilis),
             "kesinlesme_ay" => ay(self.kesinlesme_tarihi),
@@ -1043,6 +1049,7 @@ impl Satir {
                 "kategori": self.mernis_kategori, "etiket": crate::icra_mernis::kategori_etiketi(&self.mernis_kategori),
                 "adres": self.mernis_adresi, "teblig_adresi": self.teblig_adresi, "aciklama": self.mernis_aciklama, "zaman": self.mernis_zamani})),
             "yeniden_talep": self.yt.as_ref().map(|t| json!({"sonuc": t.sonuc, "zaman": t.zaman, "mesaj": t.mesaj})),
+            "avukatlar": self.avukatlar,
         })
     }
 }
@@ -1192,11 +1199,18 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
             }),
             yeniden: "",
             fiili: if s.get::<_, bool>(37) { "sorgu" } else if s.get::<_, bool>(38) { "haciz" } else { "" },
+            avukatlar: Vec::new(),
+            avukat_ad: String::new(),
         };
         satir.grup = grup_bul(&satir, bugun);
         satir.yeniden = yeniden_kodu(&satir);
         satir.kalan_gun = (satir.grup == "sure_isliyor").then(|| satir.kesinlesme_tarihi.map(|t| (t - bugun).num_days())).flatten();
         out.satirlar.push(satir);
+    }
+    let la = crate::avukat_veri::ListeAvukatlari::oku(c)?;
+    for s in &mut out.satirlar {
+        s.avukatlar = la.dosyanin(s.dosya);
+        s.avukat_ad = la.adlar(&s.avukatlar);
     }
     Ok(out)
 }
@@ -1315,12 +1329,13 @@ fn sirala_anahtari(s: &Satir, alan: &str) -> Option<Anahtar> {
         "talep" => s.talep.as_ref().map(|t| Anahtar::Metin(tr_sira_anahtari(&t.zaman))),
         "yeniden" => sira(&["uygun", "farkli", "hata", "sorgulanmadi", "elle", "gonderildi", "zaten"], s.yeniden),
         "acilis" => s.acilis.map(Anahtar::Tarih),
+        "avukat" => metin(&s.avukat_ad),
         _ => None,
     }
 }
 
-const SIRALANAN: [&str; 13] =
-    ["birim", "dosya_no", "alacakli", "borclu", "takip_yolu", "asama", "mazbata", "grup", "kesinlesme", "uyap", "talep", "yeniden", "acilis"];
+const SIRALANAN: [&str; 14] =
+    ["birim", "dosya_no", "alacakli", "borclu", "takip_yolu", "asama", "mazbata", "grup", "kesinlesme", "uyap", "talep", "yeniden", "acilis", "avukat"];
 
 /// Seçilen sütuna göre (boşlar sonda); eşitlikte daire, dosya no, borçlu. Varsayılan: kesinleşme günü (en eski önce).
 fn sirala(satirlar: &mut [Satir], alan: &str, azalan: bool) {
@@ -1389,9 +1404,11 @@ pub fn kesinlestirme_listesi<C: GenericClient>(c: &mut C, f: &Filtre, bugun: Nai
         secenekler.insert(a.to_string(), Value::Array(liste));
     }
     let gruplar: Vec<Value> = GRUPLAR.iter().map(|(k, e)| json!({"kod": k, "etiket": e})).collect();
-    Ok(json!({"toplam": toplam, "sayfa": sayfa, "boyut": boyut, "satirlar": dilim, "secenekler": secenekler,
+    let mut yanit = json!({"toplam": toplam, "sayfa": sayfa, "boyut": boyut, "satirlar": dilim, "secenekler": secenekler,
               "secenek_siniri": SECENEK_SINIRI, "genel_toplam": genel_toplam, "gruplar": gruplar,
-              "rol_bilinmiyor": k.rol_bilinmiyor, "avukat_bilinmiyor": k.avukat_bilinmiyor, "bugun": bugun.to_string()}))
+              "rol_bilinmiyor": k.rol_bilinmiyor, "avukat_bilinmiyor": k.avukat_bilinmiyor, "bugun": bugun.to_string()});
+    crate::avukat_veri::ListeAvukatlari::oku(c)?.yanit_ekle(&mut yanit);
+    Ok(yanit)
 }
 
 /// Bir işin istek atacağı satırlar: talep → kesinleştirilebilir ya da talebi sonuçsuz kalan borçlular; kesinlesme →
@@ -1767,6 +1784,7 @@ mod tests {
             elle_tarih: None, uyap: None, uyap_zamani: None, uyap_gunu: None, talep: None, mazbata: "", barkod: String::new(),
             grup: "", kalan_gun: None, mernis_kategori: String::new(), mernis_adresi: String::new(), teblig_adresi: String::new(),
             mernis_aciklama: String::new(), mernis_zamani: None, yt: None, yeniden: "", fiili: "",
+            avukatlar: vec![], avukat_ad: String::new(),
         }
     }
 

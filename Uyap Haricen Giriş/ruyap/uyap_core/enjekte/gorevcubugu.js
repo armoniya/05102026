@@ -120,7 +120,11 @@
             'body.cu-gorev #av-sidebar-wrapper .sidebar-top-part > ul:first-child{margin-top:4px!important}',
             'body.cu-gorev #av-sidebar-wrapper .favorite-menu-list{padding-bottom:4px!important}',
             'body.cu-gorev #av-sidebar-wrapper .favorite-menu-list > ul.menu-list{margin-bottom:8px!important}',
-            'body.cu-gorev #av-sidebar-wrapper > div > ul.menu-list{flex:1 1 auto!important;min-height:0!important;max-height:none!important;height:auto!important;overflow-y:auto!important;overflow-x:hidden!important;scrollbar-width:thin}',
+            // Menü tek parça kayar (kullanıcı 14.12.2026: bizim bağlantılar ve Sık Kullanılanlar uzayınca UYAP menüleri
+            // sıkışıp görünmüyordu): UYAP listesi doğal boyunda, kaydırma bütün menü kutusunda.
+            'body.cu-gorev #av-sidebar-wrapper > div.sidebar-heading{height:auto!important;flex:1 1 auto!important;min-height:0!important;overflow-y:auto!important;overflow-x:hidden!important;scrollbar-width:thin}',
+            'body.cu-gorev #av-sidebar-wrapper > div.sidebar-heading > .sidebar-top{flex:none!important}',
+            'body.cu-gorev #av-sidebar-wrapper > div > ul.menu-list{flex:none!important;min-height:0!important;max-height:none!important;height:auto!important;overflow:visible!important}',
             'body.cu-gorev #page-content-wrapper{margin-left:0!important;transition:none!important}',
             // Açık: menü yerinde, sayfa itilir; UYAP dosya kartının (z 1503) da üstünde (kart kartlar.js'te yana yerleşir)
             'body.cu-gorev.cu-solacik #av-sidebar-wrapper{transform:none;z-index:1600!important}',
@@ -344,7 +348,196 @@
         } else if (ipucu) ipucu.remove();
     }
 
-    setInterval(ciz, 1000);       // UYAP girişten çıktı / giriş yaptı: görünürlük güncellensin
+    // ── Avukat çipi (çok avukatlı oturum, aşama 5; 14.12.2026, plan: coklu-avukat-oturumu.md) ──
+    // Tarayıcıdaki UYAP ekranı hangi avukatın oturumuyla açık: `cu_avukat` çerezi (vekil sunucu her isteği bu avukatın
+    // oturumuna yollar; yalnız çalışanın yetkili olduğu avukatlar). Çip görev çubuğunun sağında durur (yeni sabit düğme
+    // değil), yalnız birden çok avukat varken görünür. Tıklayınca yetkili avukatlar ve oturum durumları; seçince çerez
+    // yazılır, sayfa yenilenir. Başka betikler `window.CU.avukat` ile kullanır (icra.js / dava.js "UYAP'ta aç",
+    // yazi.js imza ve gönderim, X-CU-Avukat başlığı).
+    const AV_CEREZ = 'cu_avukat';
+    let avVeri = null, avZaman = 0, avIstek = null, avCip = null, avMenu = null;
+    function avCerez() {
+        const m = document.cookie.match(/(?:^|;\s*)cu_avukat=([^;]*)/);
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+    function avCerezYaz(k) {
+        document.cookie = AV_CEREZ + '=' + encodeURIComponent(k || '') + '; path=/; SameSite=Lax' + (k ? '; max-age=31536000' : '; max-age=0');
+    }
+    async function avListe(taze) {
+        if (avVeri && !taze && Date.now() - avZaman < 20000) return avVeri;
+        if (avIstek) return avIstek;
+        avIstek = fetch('/__cu__/veri/avukatlar', { credentials: 'include', cache: 'no-store' })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(j) { avVeri = j && j.ok ? j.veri : null; avZaman = Date.now(); return avVeri; })
+            .catch(function() { return null; })
+            .finally(function() { avIstek = null; });
+        return avIstek;
+    }
+    function avAktif() {
+        const v = avVeri, c = avCerez();
+        const l = (v && v.avukatlar) || [];
+        if (c && l.some(function(a) { return a.uyap === c; })) return c;
+        if (v && v.varsayilan && l.some(function(a) { return a.uyap === v.varsayilan; })) return v.varsayilan;
+        return l.length ? l[0].uyap : '';
+    }
+    function avBul(k) { return ((avVeri && avVeri.avukatlar) || []).find(function(a) { return a.uyap === k; }) || null; }
+    // Renkli kısaltma rozeti (liste sütunlarında da kullanılır).
+    function avRozet(a) {
+        const r = el('span', 'cu-av-rozet', (a && a.kisa) || '?');
+        r.style.background = (a && a.renk) || '#777';
+        r.title = (a && (a.etiket || a.ad)) || '';
+        return r;
+    }
+    function avMenuKapat() { if (avMenu) { avMenu.remove(); avMenu = null; } }
+    function avDurumMetni(a) { return a.durum === 'acik' ? '' : ' · ' + (a.durum_etiket || a.durum); }
+    // Küçük seçim kutusu (görev çubuğunun üstünde ya da ortada): Promise<anahtar | null>.
+    function avSec(adaylar, baslik, aciklama) {
+        return new Promise(function(coz) {
+            avMenuKapat();
+            const kat = el('div', 'cu-av-katman');
+            const kutu = el('div', 'cu-av-kutu');
+            kutu.setAttribute('role', 'dialog');
+            kutu.appendChild(el('b', null, baslik || 'Avukat seçin'));
+            if (aciklama) kutu.appendChild(el('div', 'cu-av-acik', aciklama));
+            function bitir(k) { kat.remove(); document.removeEventListener('keydown', tus, true); coz(k); }
+            function tus(e) { if (e.key === 'Escape') { e.stopPropagation(); bitir(null); } }
+            adaylar.forEach(function(a) {
+                const b = el('button', 'cu-av-satir');
+                b.type = 'button';
+                b.disabled = a.izinli === false || a.durum === 'yok' || a.durum === 'kilitli';
+                b.append(avRozet(a), el('span', null, (a.etiket || a.ad || a.uyap) + avDurumMetni(a)));
+                b.addEventListener('click', function() { bitir(a.uyap); });
+                kutu.appendChild(b);
+            });
+            const vazgec = el('button', 'cu-av-vazgec', 'Vazgeç');
+            vazgec.type = 'button';
+            vazgec.addEventListener('click', function() { bitir(null); });
+            kutu.appendChild(vazgec);
+            kat.appendChild(kutu);
+            kat.addEventListener('pointerdown', function(e) { if (e.target === kat) bitir(null); });
+            document.addEventListener('keydown', tus, true);
+            document.body.appendChild(kat);
+            const ilk = kutu.querySelector('.cu-av-satir:not([disabled])');
+            if (ilk) ilk.focus();
+        });
+    }
+    // Avukata geç: çerez yazılır; `yenile` ise sayfa yenilenir (UYAP ekranı yeni oturumla baştan açılsın).
+    function avGec(k, yenile) {
+        if (!k || k === avCerez()) { avCipCiz(); return false; }
+        avCerezYaz(k);
+        avCipCiz();
+        if (yenile) location.reload();
+        return true;
+    }
+    function avMenuAc() {
+        if (avMenu) { avMenuKapat(); return; }
+        const l = (avVeri && avVeri.avukatlar) || [];
+        avMenu = el('div', 'cu-av-menu');
+        avMenu.appendChild(el('b', null, 'UYAP ekranı hangi avukatla açılsın?'));
+        const aktif = avAktif();
+        l.forEach(function(a) {
+            const b = el('button', 'cu-av-satir' + (a.uyap === aktif ? ' secili' : ''));
+            b.type = 'button';
+            b.disabled = a.durum === 'yok' || a.durum === 'kilitli';
+            b.append(avRozet(a), el('span', null, (a.etiket || a.ad || a.uyap) + avDurumMetni(a)));
+            b.addEventListener('click', function() { avMenuKapat(); if (a.uyap !== aktif) avGec(a.uyap, true); });
+            avMenu.appendChild(b);
+        });
+        avMenu.appendChild(el('div', 'cu-av-acik', 'Seçince sayfa yenilenir. Listelerden açılan dosya kendi avukatıyla açılır.'));
+        document.body.appendChild(avMenu);
+        setTimeout(function() {
+            document.addEventListener('pointerdown', function dis(e) {
+                if (avMenu && !avMenu.contains(e.target) && !(avCip && avCip.contains(e.target))) avMenuKapat();
+                if (!avMenu) document.removeEventListener('pointerdown', dis, true);
+            }, true);
+        }, 0);
+    }
+    function avCipCiz() {
+        if (!avCip) return;
+        const l = (avVeri && avVeri.avukatlar) || [];
+        avCip.hidden = l.length < 2;
+        if (avCip.hidden) return;
+        const a = avBul(avAktif());
+        avCip.replaceChildren(avRozet(a), el('span', 'ad', a ? (a.etiket || a.ad) : 'Avukat'));
+        avCip.title = 'UYAP ekranı ' + (a ? (a.etiket || a.ad) : '') + ' oturumuyla açık' + (a ? avDurumMetni(a) : '') + ' — değiştirmek için tıklayın';
+        avCip.classList.toggle('uyari', !!a && a.durum !== 'acik');
+    }
+    function avukatCipYerlestir() {
+        if (!cubuk) return;
+        if (!avCip) {
+            avCip = el('button', 'cu-av-cip');
+            avCip.type = 'button';
+            avCip.hidden = true;
+            avCip.addEventListener('click', function(e) { e.stopPropagation(); avMenuAc(); });
+        }
+        if (!avCip.isConnected) cubuk.appendChild(avCip);
+        if (Date.now() - avZaman > 30000) avListe(true).then(avCipCiz);
+    }
+    function avStilKur() {
+        if (document.getElementById('cu-av-stil')) return;
+        const s = document.createElement('style');
+        s.id = 'cu-av-stil';
+        s.textContent = [
+            '.cu-av-rozet{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:18px;padding:0 4px;border-radius:9px;color:#fff;font:600 11px/1 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:.02em;box-sizing:border-box}',
+            '#uyap-gorev-cubugu .cu-av-cip{flex:none;display:flex;align-items:center;gap:6px;margin:6px 8px 6px 0;padding:0 10px;border:1px solid var(--cu-cubuk-vurgu);border-radius:14px;background:transparent;color:var(--cu-cubuk-yazi);font:inherit;cursor:pointer;max-width:220px}',
+            '#uyap-gorev-cubugu .cu-av-cip[hidden]{display:none}',
+            '#uyap-gorev-cubugu .cu-av-cip .ad{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+            '#uyap-gorev-cubugu .cu-av-cip.uyari{border-style:dashed}',
+            '#uyap-gorev-cubugu .cu-av-cip:active,.cu-av-satir:active{transform:scale(.97);transition:transform 120ms var(--cu-ease-out)}',
+            '.cu-av-menu,.cu-av-kutu{background:var(--cu-zemin,#FBFCF6);color:var(--cu-yazi,#1F2A24);border:1px solid var(--cu-cizgi,rgba(0,0,0,.15));border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.22);padding:10px;display:flex;flex-direction:column;gap:4px;font:13px/1.35 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;animation:cu-av-bel 200ms var(--cu-ease-out)}',
+            '.cu-av-menu{position:fixed;right:8px;bottom:calc(' + YUK + ' + 6px);z-index:1600;min-width:240px;max-width:340px}',
+            '.cu-av-katman{position:fixed;inset:0;z-index:1700;background:rgba(0,0,0,.25);display:flex;align-items:center;justify-content:center}',
+            '.cu-av-kutu{min-width:280px;max-width:420px}',
+            '.cu-av-menu b,.cu-av-kutu b{margin-bottom:4px}',
+            '.cu-av-acik{font-size:12px;opacity:.75;margin-top:2px}',
+            '.cu-av-satir,.cu-av-vazgec{display:flex;align-items:center;gap:8px;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}',
+            '.cu-av-satir.secili{font-weight:600;background:rgba(125,154,125,.18)}',
+            '.cu-av-satir[disabled]{opacity:.5;cursor:default}',
+            '.cu-av-vazgec{justify-content:center;margin-top:4px;opacity:.8}',
+            '@media (hover: hover) and (pointer: fine){.cu-av-satir:not([disabled]):hover,.cu-av-vazgec:hover{background:rgba(125,154,125,.14)}}',
+            '@keyframes cu-av-bel{from{opacity:0;transform:translateY(4px) scale(.97)}to{opacity:1;transform:none}}',
+            '@media (prefers-reduced-motion: reduce){.cu-av-menu,.cu-av-kutu{animation:none}}',
+        ].join('\n');
+        document.head.appendChild(s);
+    }
+    // Dosyanın avukatı (UYAP'ta aç, imza): dosyaya tek avukatımız bağlıysa / imzalayan seçiliyse o; birden çoksa sorulur
+    // (`gonderim`: seçim dosyanın imzalayanı olarak da kaydedilir); bağ yoksa o anki avukat. Döner: anahtar ya da
+    // null (vazgeçildi / yetkili avukat yok). Tek avukatlı büroda hemen o anki avukat ('' olabilir: varsayılan).
+    async function avDosyaIcin(sorgu, gonderim) {
+        const v = await avListe();
+        const l = (v && v.avukatlar) || [];
+        if (l.length < 2) return avAktif();
+        const q = new URLSearchParams();
+        if (sorgu.dosya) q.set('dosya', sorgu.dosya);
+        if (sorgu.birim_id) q.set('birim_id', sorgu.birim_id);
+        if (sorgu.dosya_no) q.set('dosya_no', sorgu.dosya_no);
+        let b = null;
+        try {
+            const r = await fetch('/__cu__/veri/dosya_avukat?' + q, { credentials: 'include', cache: 'no-store' });
+            const j = await r.json();
+            b = j && j.ok ? j.veri : null;
+        } catch (x) {}
+        if (!b || !b.dosya || !b.bagli || !b.bagli.length) return avAktif();
+        if (b.imzalayan_anahtar) return b.imzalayan_anahtar;
+        const izinli = b.bagli.filter(function(a) { return a.izinli !== false && a.uyap; });
+        if (b.bagli.length === 1 && izinli.length === 1) return izinli[0].uyap;
+        // Yalnız açmak için: o anki avukat dosyada vekilse sormadan onunla.
+        if (!gonderim && izinli.some(function(a) { return a.uyap === avAktif(); })) return avAktif();
+        const adaylar = b.bagli.map(function(a) { return Object.assign({}, avBul(a.uyap) || {}, a); });
+        const k = await avSec(adaylar, gonderim ? 'İmzalayan avukatı seçin' : 'Hangi avukatla açılsın?',
+            'Bu dosyada birden çok avukatımız vekil.' + (gonderim ? ' Seçim dosyaya kaydedilir; sonraki gönderimler de bu avukatla.' : ''));
+        if (k && gonderim) {
+            const a = adaylar.find(function(x) { return x.uyap === k; });
+            if (a && a.id) {
+                await fetch('/__cu__/veri/imzalayan', { method: 'POST', credentials: 'include', cache: 'no-store',
+                    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dosya: b.dosya, avukat: a.id }) }).catch(function() {});
+            }
+        }
+        return k;
+    }
+    avStilKur();
+
+    setInterval(function() { ciz(); avukatCipYerlestir(); }, 1000);       // UYAP girişten çıktı / giriş yaptı: görünürlük güncellensin
     // Kip değişti (telefon çevrildi, pencere daraldı): menü ölçüleri yeniden alınsın.
     if (window.__cuKipDegisince) window.__cuKipDegisince(function() { if (solAcik) solMenu(true); else ciz(); });
 
@@ -352,6 +545,9 @@
     // kendi listesini bütünüyle yeniler. Çubukta sıra: önce sayfalar ('icra'), sonra dosya kartları.
     const kaynaklar = {}, KAYNAK_SIRA = ['guncelleme', 'isler', 'icra', 'yazi', 'kart'];
     window.CU = {
+        // Çok avukatlı oturum (yukarıda): liste(), aktif(), cerez(), gec(anahtar, yenile), sec(adaylar, başlık),
+        // dosyaIcin({dosya} | {birim_id, dosya_no}, gonderim), rozet(avukat).
+        avukat: { liste: avListe, aktif: avAktif, cerez: avCerez, gec: avGec, sec: avSec, dosyaIcin: avDosyaIcin, rozet: avRozet, bul: avBul },
         gorev: { ayarla: function(liste, kaynak) {
             kaynaklar[kaynak || 'kart'] = liste || [];
             const adlar = Object.keys(kaynaklar).sort(function(x, y) {

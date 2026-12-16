@@ -140,6 +140,7 @@
             '#cu-isler .is .is-dp{all:unset;cursor:pointer;margin-left:8px;color:var(--i-vurgu-koyu,var(--i-yazi));text-decoration:underline;font-size:12px}',
             '#cu-isler .is .is-dp:focus-visible{outline:2px solid var(--i-vurgu)}',
             '#cu-isler .is .alt,#cu-isler .alt{color:var(--i-soluk);font-size:12.5px}',
+            '#cu-isler .alt.taraflar{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}',
             '#cu-isler .is .sag{text-align:right;white-space:nowrap;font-size:12.5px;color:var(--i-soluk)}',
             '#cu-isler .oncelik{width:4px;align-self:stretch;border-radius:2px;background:var(--i-kenar)}',
             '#cu-isler .oncelik.p2{background:#b84444}#cu-isler .oncelik.p0{background:transparent}',
@@ -653,6 +654,14 @@
         return kutu;
     }
 
+    // Dosyanın alacaklısı ve borçlusu (15.12.2026, kullanıcı: "iş listesinde onaya sunduklarımda/sorularımda da taraflar
+    // yazsın"). Sunucu `alacakli` / `borclu` alanlarını dosya bağlı işte doldurur (dosya_taraf_adlari, şema 56).
+    function tarafSatiri(g) {
+        const l = [];
+        if (g.alacakli) l.push('Alacaklı: ' + g.alacakli);
+        if (g.borclu) l.push('Borçlu: ' + g.borclu);
+        return l.length ? e('div', { sinif: 'alt taraflar', title: l.join('\n'), metin: l.join(' · ') }) : null;
+    }
     function isSatiri(g) {
         const gec = g.gecikti ? e('span', { sinif: 'gec', metin: g.gecikme_gun + ' gün gecikti' }) : null;
         const chipler = [];
@@ -668,7 +677,8 @@
             e('div', { sinif: 'oncelik p' + g.oncelik, title: ['Düşük', 'Normal', 'Yüksek'][g.oncelik] + ' öncelik' }),
             e('div', { sinif: 'ic' }, [
                 e('div', { sinif: 'bs', metin: g.baslik }),
-                dosya || g.taraf_adi ? e('div', { sinif: 'alt' }, [[dosya, g.taraf_adi].filter(Boolean).join(' · '),
+                tarafSatiri(g),
+                dosya || g.taraf_adi ? e('div', { sinif: 'alt' }, [[dosya, g.alacakli || g.borclu ? '' : g.taraf_adi].filter(Boolean).join(' · '),
                     g.dosya_id && window.__cuDosyaPenceresi ? e('button', { sinif: 'is-dp', type: 'button', metin: 'Dosya penceresi', title: 'Dosyanın kendi penceremizi aç (UYAP\'a istek atmaz)',
                         onclick: function(ev) { ev.stopPropagation(); window.__cuDosyaPenceresi(g.dosya_id); } }) : null]) : null,
                 chipler.length ? e('div', {}, chipler) : null,
@@ -1312,7 +1322,8 @@
                 e('div', { sinif: 'ic' }, [
                     e('div', { sinif: 'bs', metin: o.baslik }),
                     dosya ? e('div', { sinif: 'alt' }, [dosya, k.konu ? ' · ' + k.konu : '',
-                        o.dosya && window.__cuDavaAc ? e('button', { sinif: 'is-dp', type: 'button', metin: 'Dava sayfasında aç', onclick: function(ev) { ev.stopPropagation(); window.__cuDavaAc(o.dosya); } }) : null]) : null,
+                        o.dosya && (window.__cuDosyaPenceresi || window.__cuDavaAc) ? e('button', { sinif: 'is-dp', type: 'button', metin: window.__cuDosyaPenceresi ? 'Dosya penceresi' : 'Dava sayfasında aç',
+                            onclick: function(ev) { ev.stopPropagation(); if (window.__cuDosyaPenceresi) window.__cuDosyaPenceresi(o.dosya); else window.__cuDavaAc(o.dosya); } }) : null]) : null,
                     o.aciklama && o.aciklama !== o.baslik ? e('div', { sinif: 'alt', metin: o.aciklama }) : null,
                     e('div', { sinif: 'eylem', stil: 'display:flex;gap:6px;flex-wrap:wrap;margin-top:6px' }, [tarih, saat, sorumlu,
                         e('button', { sinif: 'i-d ana kucuk', type: 'button', metin: 'Onayla', onclick: async function() {
@@ -1347,7 +1358,7 @@
             const dosya = [g.birim_adi, g.dosya_no].filter(Boolean).join(' ');
             ana.appendChild(e('div', { sinif: 'is' + (d.secili === g.id ? ' sec' : ''), onclick: function() { isAc(g.id); } }, [
                 e('div', { sinif: 'oncelik p1' }),
-                e('div', { sinif: 'ic' }, [e('div', { sinif: 'bs', metin: g.baslik }), dosya ? e('div', { sinif: 'alt', metin: dosya }) : null, e('div', {}, chipler)]),
+                e('div', { sinif: 'ic' }, [e('div', { sinif: 'bs', metin: g.baslik }), tarafSatiri(g), dosya ? e('div', { sinif: 'alt', metin: dosya }) : null, e('div', {}, chipler)]),
                 e('div', { sinif: 'sag' }, [e('div', { metin: yon === 'bana' ? 'Soran: ' + g.soran : 'Onaylayacak: ' + (g.onaylayan || '—') }),
                     e('div', { metin: g.son_yanit ? 'Son yanıt ' + g.son_yanit : g.zaman })])
             ]));
@@ -1406,7 +1417,10 @@
             e('div', { sinif: 'sat' }, [e('span', { metin: 'Sorumlu' }), e('b', { metin: g.sorumlu_adi || '—' })]),
             e('div', { sinif: 'sat' }, [e('span', { metin: 'Açan' }), e('b', { metin: (g.olusturan_adi || '—') + (g.olusturulma ? ' · ' + gunMetni(g.olusturulma) : '') })]),
             dosya ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Dosya' }), e('b', { metin: dosya })]) : null,
-            g.taraf_adi ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Taraf' }), e('b', { metin: g.taraf_adi })]) : null,
+            g.alacakli ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Alacaklı' }), e('b', { metin: g.alacakli })]) : null,
+            g.borclu ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Borçlu' }), e('b', { metin: g.borclu })]) : null,
+            g.taraf_adi && !g.alacakli && !g.borclu ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Taraf' }), e('b', { metin: g.taraf_adi })]) : null,
+            g.talep_eden_adi && g.talep_eden_id !== g.sorumlu_id ? e('div', { sinif: 'sat' }, [e('span', { metin: 'İsteyen' }), e('b', { metin: g.talep_eden_adi })]) : null,
             g.evrak_adi ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Belge' }), e('b', { metin: g.evrak_adi })]) : null,
             g.barkod ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Barkod' }), e('b', { metin: g.barkod })]) : null,
             g.yer ? e('div', { sinif: 'sat' }, [e('span', { metin: 'Yer' }), e('b', { metin: g.yer })]) : null,

@@ -589,7 +589,7 @@ pub fn dosya_ayrintisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Option
                     i.takibin_turu, i.takibin_yolu, i.takibin_sekli, i.alacak_kalemi_toplam::text, i.vekalet_ucreti::text,
                     i.tahsil_harci::text, b.birim_id, b.turu3, d.tur_kod,
                     i.takibin_turu_aciklama, i.takibin_yolu_aciklama, i.takibin_sekli_aciklama, i.ornek_no,
-                    to_char(i.ayrinti_zamani, 'YYYY-MM-DD HH24:MI'), {mts}
+                    to_char(i.ayrinti_zamani, 'YYYY-MM-DD HH24:MI'), {mts}, b.turu2
                FROM dosya d JOIN birim b ON b.id = d.birim_id LEFT JOIN icra_takip_detay i ON i.dosya_id = d.id
               WHERE d.id = $1",
             mts = MTS_KAYNAKLI_SQL
@@ -605,10 +605,13 @@ pub fn dosya_ayrintisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Option
     let talimat = durum::talimat_mi(d.get(19), &d.get::<_, String>(4));
     let kural = veri::kesinlesme_kurali_sec(&kurallar, &kod(11), &kod(12), &kod(13)).filter(|_| !talimat);
     let islem: String = d.get(7);
-    let kunye = json!({
+    let yargi_kod: i16 = d.get(6);
+    let mut kunye = json!({
         "id": dosya, "birim": d.get::<_, String>(0), "dosya_no": d.get::<_, String>(1), "durum": d.get::<_, String>(2),
         "acik": d.get::<_, i32>(3) == 0, "tur": d.get::<_, String>(4), "acilis_tarihi": d.get::<_, Option<String>>(5),
         "yargi_turu": veri::YargiTuru::coz(d.get(6)).map(|y| y.etiket()),
+        // Sayısal yargı türü: dosya penceresi 2 (icra) dışında dava kipinde açılır (15.12.2026).
+        "yargi_kod": yargi_kod,
         "islem_durumu": islem, "islem_durumu_etiket": IslemDurumu::etiket_bul(&islem),
         "islem_durumu_notu": d.get::<_, String>(8), "bekleme_bitis": gun(d.get(9)), "son_guncelleme": d.get::<_, String>(10),
         "talimat": talimat, "mts_kaynakli": d.get::<_, bool>(25),
@@ -616,6 +619,12 @@ pub fn dosya_ayrintisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Option
         "uyap": uyap_karti(&d.get::<_, String>(17), &d.get::<_, String>(0), &d.get::<_, String>(1), d.get(19),
                            &d.get::<_, String>(4), &d.get::<_, String>(18), &d.get::<_, String>(2), d.get(3)),
     });
+    // Dava dosyasında UYAP kartı kendi mahkeme türü koduyla aranır (tazeKart önce `birimTuru2`yi dener).
+    if yargi_kod != veri::YargiTuru::Icra.kod() {
+        if let Some(kod) = crate::dava_veri::mahkeme_turu_kodu(&d.get::<_, String>(26), &d.get::<_, String>(0)) {
+            kunye["uyap"]["birimTuru2"] = json!(kod);
+        }
+    }
     let adlar = TakipAdlari::oku(c)?;
     let ad = |i: usize, kademe: i16| {
         let kayitli = kod(i);
@@ -2031,7 +2040,9 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
     if !crate::veritabani::hazir() {
         return yanit(503, json!({"ok": false, "kod": "E-402", "error": "Büro veritabanı hazır değil."}));
     }
-    let q: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+    let mut q: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+    // Çalışanın avukat kapsamı sunucuda eklenir (aşağıda); istemciden gelen değer yok sayılır.
+    q.remove(AVUKAT_KAPSAMI);
     // Dosya penceresinden PDF (dosya_pdf.rs): gövde = belge modeli; yanıt PDF (veritabanı kullanılmaz).
     if yontem == "POST" && uc == "dosya_pdf" {
         let model: Value = match serde_json::from_slice(body) {
@@ -2082,9 +2093,12 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
     }
     // Taleplerim Excel'i (personel raporu dahil): ikili yanıt; süzgeç haciz_listesi ile aynı sorgu.
     if yontem == "GET" && uc == "taleplerim_excel" {
+        let hesap = hesap.map(str::to_string);
         let sonuc = tokio::task::spawn_blocking(move || {
             let mut c = crate::veritabani::baglanti()?;
             let c: &mut postgres::Client = &mut c;
+            // Çok avukatlı oturum: Excel'de de yalnız çalışanın görebileceği avukatların dosyaları.
+            let _kapsam = crate::avukat_veri::istek_kapsami_kur(Some(crate::avukat_veri::kullanici_kapsami(c, hesap.as_deref())?));
             crate::icra_haciz_liste::talep_excel(c, &q, chrono::Local::now().date_naive())
         })
         .await;
@@ -2121,6 +2135,9 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
             let c: &mut postgres::Client = &mut c;
             let (ben, yonetici) = rapor_yetkisi(c, hesap.as_deref())?;
             let bugun = chrono::Local::now().date_naive();
+            // Çok avukatlı oturum: PDF'te de yalnız çalışanın görebileceği avukatların dosyaları.
+            let _kapsam_koruyucu = crate::avukat_veri::istek_kapsami_kur(Some(crate::avukat_veri::kullanici_kapsami(c, hesap.as_deref())?));
+            let kapsam = crate::avukat_veri::istek_kapsami();
             if govde.is_object() {
                 let mut v = govde["rapor"].clone();
                 if !v["kisiler"].is_array() {
@@ -2129,9 +2146,14 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
                 if !yonetici {
                     v = crate::gunluk_rapor::suz(v, Some(&ben));
                 }
+                crate::gunluk_rapor::avukat_kapsami_uygula(c, &mut v, kapsam.as_ref())?;
                 v["duzenleme"] = json!({"cikan": govde["duzen"]["cikan"].as_u64().unwrap_or(0), "degisen": govde["duzen"]["degisen"].as_u64().unwrap_or(0)});
                 // Çıkarılan satırlar özet sayılarından da düşer.
                 crate::gunluk_rapor::ozet_yeniden(&mut v);
+                if govde["sade"] == json!(true) {
+                    let ad = format!("Gunluk_Rapor_Sade_{}.pdf", v["bas"].as_str().unwrap_or(""));
+                    return Ok((crate::gunluk_rapor::sade_pdf(&v, crate::gunluk_rapor::BAGLANTI_KOKU)?, ad));
+                }
                 let ad = format!("Gunluk_Is_Raporu_{}.pdf", v["bas"].as_str().unwrap_or(""));
                 let bolumler = crate::gunluk_rapor::bolum_secimi(govde["bolumler"].as_str());
                 return Ok((crate::gunluk_rapor::pdf(&v, crate::gunluk_rapor::BAGLANTI_KOKU, &bolumler)?, ad));
@@ -2141,7 +2163,9 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
                     let gun = crate::icra_veri::tarih::gun_coz(g).ok_or("Gün anlaşılamadı.")?;
                     let goren = if yonetici { q.get("personel").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) } else { Some(ben.clone()) };
                     let v = crate::gunluk_rapor::arsiv_oku(c, gun, None)?.ok_or("Bu günün arşivi yok.")?;
-                    crate::gunluk_rapor::suz(v, goren.as_deref())
+                    let mut v = crate::gunluk_rapor::suz(v, goren.as_deref());
+                    crate::gunluk_rapor::avukat_kapsami_uygula(c, &mut v, kapsam.as_ref())?;
+                    v
                 }
                 None => {
                     let mut k = crate::gunluk_rapor::Kapsam::oku(&q, bugun)?;
@@ -2152,6 +2176,11 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
                     crate::gunluk_rapor::rapor(c, &k, bugun)?
                 }
             };
+            // Sade rapor (15.12.2026): `sade=1`.
+            if q.get("sade").map(String::as_str) == Some("1") {
+                let ad = format!("Gunluk_Rapor_Sade_{}.pdf", v["bas"].as_str().unwrap_or(""));
+                return Ok((crate::gunluk_rapor::sade_pdf(&v, crate::gunluk_rapor::BAGLANTI_KOKU)?, ad));
+            }
             let ad = format!("Gunluk_Is_Raporu_{}.pdf", v["bas"].as_str().unwrap_or(""));
             // Bağlantılar her zaman cokluuyap.com'a (12.12.2026; eskiden istemcinin adresiydi, ofiste 127.0.0.1 açılıyordu).
             let bolumler = crate::gunluk_rapor::bolum_secimi(q.get("bolumler").map(String::as_str));
@@ -2172,9 +2201,11 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
     }
     // Excel: ikili yanıt (JSON zarfı yok); dosya istemcinin tarayıcısında indirilir.
     if yontem == "GET" && uc == "tebligatlar_excel" {
+        let hesap = hesap.map(str::to_string);
         let sonuc = tokio::task::spawn_blocking(move || {
             let mut c = crate::veritabani::baglanti()?;
             let c: &mut postgres::Client = &mut c;
+            let _kapsam = crate::avukat_veri::istek_kapsami_kur(Some(crate::avukat_veri::kullanici_kapsami(c, hesap.as_deref())?));
             teb_liste::tebligat_excel(c, &teb_liste::Filtre::oku(&q))
         })
         .await;
@@ -2201,12 +2232,27 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
     };
     let hesap = hesap.map(str::to_string);
     let sonuc = tokio::task::spawn_blocking(move || {
+        let mut q = q;
         let mut c = crate::veritabani::baglanti()?;
+        // Çok avukatlı oturum (aşama 6–7, 14.12.2026): avukat uçları; listeler çalışanın avukat kapsamıyla süzülür.
+        if let Some(v) = avukat_ucu(&mut *c, &yontem, &uc, &q, &g, hesap.as_deref())? {
+            return Ok(Some(v));
+        }
+        let kapsam = crate::avukat_veri::kullanici_kapsami(&mut *c, hesap.as_deref())?;
+        if !kapsam.hepsi {
+            q.insert(AVUKAT_KAPSAMI.to_string(), kapsam.idler.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        }
+        // Bütün listeler (icra_listeler::suz, Günlük Rapor) bu isteğin kapsamıyla süzülür; istek bitince silinir.
+        let _kapsam_koruyucu = crate::avukat_veri::istek_kapsami_kur(Some(kapsam));
         // İletişim notları (`icra_iletisim`): notu yazan oturumdan alınır; ekleme ve okuma var, silme / düzeltme yok.
         match (yontem.as_str(), uc.as_str()) {
             ("GET", "iletisim_notlari") => return crate::icra_iletisim::oku(&mut *c, sorgu_tam(&q, "dosya")?, hesap.as_deref()).map(Some),
             ("POST", "iletisim_notu") => return crate::icra_iletisim::ekle(&mut *c, &g, hesap.as_deref()).map(Some),
             // Taraf telefonları (`taraf_telefon`): ekleyen / işaretleyen oturumdaki kişi.
+            ("POST", "taraf_telefon_duzenle") => {
+                let id = g.get("id").and_then(Value::as_i64).ok_or("Numara kimliği geçersiz.")?;
+                return crate::taraf_telefon::duzenle(&mut *c, id, &teb::metin(&g, "numara"), &teb::metin(&g, "aciklama")).map(Some);
+            }
             ("POST", "taraf_telefon") | ("POST", "taraf_telefon_durum") => {
                 let kim = crate::icra_iletisim::ben(&mut *c, hesap.as_deref())?.map(|k| k.1).unwrap_or_default();
                 return if uc == "taraf_telefon" {
@@ -2242,6 +2288,7 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
                         if let Some(p) = q.get("personel").filter(|p| yonetici && !p.trim().is_empty()) {
                             v = crate::gunluk_rapor::suz(v, Some(p.trim()));
                         }
+                        crate::gunluk_rapor::avukat_kapsami_uygula(&mut *c, &mut v, crate::avukat_veri::istek_kapsami().as_ref())?;
                         v
                     }
                     None => crate::gunluk_rapor::arsiv_listesi(&mut *c, goren)?,
@@ -2286,6 +2333,125 @@ pub async fn handle(method: &str, path: &str, query: &str, body: &[u8], capraz_s
         }
         Err(e) => yanit(500, json!({"ok": false, "error": format!("İşlem tamamlanamadı: {e}")})),
     }
+}
+
+// ── Çok avukatlı oturum uçları (aşama 4–7, 14.12.2026) ──────────────────────────────────────────
+
+/// Sorgu parametrelerine sunucunun eklediği avukat kapsamı (virgüllü `avukat.id`; yoksa bütün avukatlar). Listeler
+/// (`icra_dosyalar::Filtre`, …) satırları buna göre süzer. İstemciden gelen aynı adlı değer `handle`'da silinir.
+pub const AVUKAT_KAPSAMI: &str = "__avukat_kapsami";
+
+/// Sorgudaki avukat kapsamı: None = bütün avukatlar.
+pub fn avukat_kapsami_oku(q: &HashMap<String, String>) -> Option<crate::avukat_veri::AvukatKapsami> {
+    let v = q.get(AVUKAT_KAPSAMI)?;
+    let idler: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    Some(crate::avukat_veri::AvukatKapsami { hepsi: false, idler, uyap: Vec::new() })
+}
+
+/// UYAP dosya kartından (birimId + dosyaNo; Armonia Yazı'nın bağlı dosyası) büro dosyası.
+fn karttan_dosya<C: GenericClient>(c: &mut C, birim_id: &str, dosya_no: &str) -> Result<Option<i64>, String> {
+    Ok(c
+        .query_opt(
+            "SELECT d.id FROM dosya d JOIN birim b ON b.id = d.birim_id WHERE b.birim_id = $1 AND d.dosya_no = $2 ORDER BY d.id LIMIT 1",
+            &[&birim_id.trim(), &dosya_no.trim()],
+        )
+        .map_err(hata)?
+        .map(|s| s.get(0)))
+}
+
+/// Dosyanın avukat bilgisi (dosya penceresi "İmzalayan avukat" seçicisi, Armonia Yazı, 121 talebi): bağlı avukatlar
+/// (çip), seçili imzalayan, çözüm (`avukat`: imzalayan belli; `sor`: kullanıcıya sorulmalı) ve çalışanın seçebilecekleri.
+fn dosya_avukat_json<C: GenericClient>(c: &mut C, dosya: i64, kapsam: &crate::avukat_veri::AvukatKapsami) -> Result<Value, String> {
+    use crate::avukat_veri as av;
+    let cipler = av::cipler(c)?;
+    let bagli = av::dosya_avukatlari(c, dosya)?;
+    let secili: Option<i64> =
+        c.query_opt("SELECT imzalayan_avukat_id FROM dosya WHERE id = $1", &[&dosya]).map_err(hata)?.and_then(|s| s.get(0));
+    let cozum = av::imzalayani_coz(c, dosya)?;
+    let bilgiler = av::avukat_bilgileri(c)?;
+    let cip_anahtarli = |id: i64| -> Option<Value> {
+        let mut v = cipler.get(&id)?.clone();
+        v["uyap"] = json!(bilgiler.iter().find(|a| a.id == id).map(|a| a.anahtar.clone()));
+        v["izinli"] = json!(kapsam.izinli(id));
+        Some(v)
+    };
+    let bagli_cip: Vec<Value> = bagli.iter().filter_map(|i| cip_anahtarli(*i)).collect();
+    Ok(json!({"dosya": dosya, "bagli": bagli_cip, "imzalayan": secili, "cozum": cozum, "coklu": av::coklu_mu(),
+              "imzalayan_anahtar": match &cozum { av::Imzalayan::Avukat(a) => cip_anahtarli(*a).and_then(|v| v.get("uyap").cloned()), _ => None }}))
+}
+
+/// Avukat uçları; uç bu değilse None.
+///   GET  avukatlar                   — çip menüsü: kapsamdaki avukatlar + oturum durumları
+///   GET  dosya_avukat ?dosya= | ?birim_id=&dosya_no=   — dosyanın avukat bilgisi
+///   POST imzalayan {dosya, avukat|null}                 — ortak dosyada imzalayan seçimi (kapsamdaki, dosyaya bağlı avukat)
+///   POST avukat_dagilimi {dosyalar, gonderim}           — toplu iş plan kutusu: "12 dosya Av. A, 5 dosya Av. B ile"
+///   GET  avukat_yetkileri / POST avukat_yetkileri {kullanici, avukatlar} / POST avukat_renk {avukat, renk} — yönetici
+fn avukat_ucu<C: GenericClient>(c: &mut C, yontem: &str, uc: &str, q: &HashMap<String, String>, g: &Value, hesap: Option<&str>) -> Result<Option<Value>, String> {
+    use crate::avukat_veri as av;
+    let yonetici_mi = |c: &mut C| -> Result<(), String> {
+        let (_, y) = rapor_yetkisi(c, hesap)?;
+        if y { Ok(()) } else { Err("Bu ayarı yalnız yönetici değiştirebilir.".into()) }
+    };
+    Ok(Some(match (yontem, uc) {
+        ("GET", "avukatlar") => {
+            let kapsam = av::kullanici_kapsami(c, hesap)?;
+            let yonetici = rapor_yetkisi(c, hesap).map(|x| x.1).unwrap_or(false);
+            json!({"avukatlar": av::avukat_ozetleri(c, &kapsam)?, "coklu": av::coklu_mu(), "yonetici": yonetici,
+                   "varsayilan": crate::uyap_proxy::varsayilan_avukat_anahtari(), "cerez": av::AVUKAT_CEREZI})
+        }
+        ("GET", "dosya_avukat") => {
+            let kapsam = av::kullanici_kapsami(c, hesap)?;
+            let dosya = match q.get("dosya").and_then(|d| d.trim().parse::<i64>().ok()) {
+                Some(d) => Some(d),
+                None => karttan_dosya(c, q.get("birim_id").map(String::as_str).unwrap_or(""), q.get("dosya_no").map(String::as_str).unwrap_or(""))?,
+            };
+            match dosya {
+                Some(d) => dosya_avukat_json(c, d, &kapsam)?,
+                None => json!({"dosya": Value::Null, "bagli": [], "imzalayan": Value::Null, "coklu": av::coklu_mu()}),
+            }
+        }
+        ("POST", "imzalayan") => {
+            let dosya = g.get("dosya").and_then(Value::as_i64).filter(|d| *d > 0).ok_or("Dosya kimliği geçersiz.")?;
+            let avukat = g.get("avukat").and_then(Value::as_i64);
+            let kapsam = av::kullanici_kapsami(c, hesap)?;
+            if let Some(a) = avukat {
+                if !kapsam.izinli(a) {
+                    return Err("Bu avukatla iş yapma yetkiniz yok.".into());
+                }
+                let bagli = av::dosya_avukatlari(c, dosya)?;
+                if !bagli.is_empty() && !bagli.contains(&a) {
+                    return Err("Bu avukat dosyada vekil görünmüyor (dosya listesini UYAP'tan alın).".into());
+                }
+            }
+            av::imzalayan_ayarla(c, dosya, avukat)?;
+            dosya_avukat_json(c, dosya, &kapsam)?
+        }
+        ("POST", "avukat_dagilimi") => {
+            let dosyalar: Vec<i64> = g.get("dosyalar").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+            let gonderim = g.get("gonderim").and_then(Value::as_bool).unwrap_or(false);
+            let kapsam = av::kullanici_kapsami(c, hesap)?;
+            av::dagilim(c, &dosyalar, &kapsam, gonderim)?
+        }
+        ("GET", "avukat_yetkileri") => {
+            yonetici_mi(c)?;
+            av::yetki_matrisi(c)?
+        }
+        ("POST", "avukat_yetkileri") => {
+            yonetici_mi(c)?;
+            let kullanici = g.get("kullanici").and_then(Value::as_i64).ok_or("Çalışan kimliği geçersiz.")?;
+            let avukatlar: Vec<i64> = g.get("avukatlar").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+            av::kullanici_avukatlarini_ayarla(c, kullanici, &avukatlar)?;
+            av::kapsam_onbellegini_temizle();
+            av::yetki_matrisi(c)?
+        }
+        ("POST", "avukat_renk") => {
+            yonetici_mi(c)?;
+            let avukat = g.get("avukat").and_then(Value::as_i64).ok_or("Avukat kimliği geçersiz.")?;
+            av::renk_ayarla(c, avukat, g.get("renk").and_then(Value::as_str).unwrap_or(""))?;
+            av::yetki_matrisi(c)?
+        }
+        _ => return Ok(None),
+    }))
 }
 
 // ── Testler ─────────────────────────────────────────────────────────────────────────────────────
@@ -2848,9 +3014,27 @@ mod onizleme {
         println!("rol / bağ geri doldurma: {}", crate::icra_bag::gerekirse_geri_doldur(&mut c).unwrap().is_some());
         let kapi: u16 = std::env::var("CU_ONIZLEME_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8899);
         let sure: u64 = std::env::var("CU_ONIZLEME_SN").ok().and_then(|p| p.parse().ok()).unwrap_or(900);
+        sun(&mut c, kapi, sure, None);
+    }
+
+    fn yaz_ham(akis: &mut std::net::TcpStream, kod: u16, tur: &str, govde: &[u8]) {
+        let bas = format!(
+            "HTTP/1.1 {kod} OK\r\nContent-Type: {tur}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            govde.len()
+        );
+        let _ = akis.write_all(bas.as_bytes());
+        let _ = akis.write_all(govde);
+        let _ = akis.flush();
+    }
+
+    /// İstek döngüsü. `hesap` verilirse sayfa da sunulur (`/` → `araclar/dava_onizleme.html`, `/e/<ad>` → enjekte
+    /// dosyası), İş Listesi ve dava uçları (`/__cu__/veri/is/…`) bu hesapla yanıtlanır, UYAP'a giden uçlar
+    /// (`/__uyap_agent__/…`) hiçbir şey başlatmaz.
+    fn sun(c: &mut postgres::Client, kapi: u16, sure: u64, hesap: Option<&str>) {
         let dinleyici = std::net::TcpListener::bind(("127.0.0.1", kapi)).unwrap();
         dinleyici.set_nonblocking(true).unwrap();
         let bitis = Instant::now() + Duration::from_secs(sure);
+        let kok = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         println!("önizleme sunucusu hazır: 127.0.0.1:{kapi}");
         while Instant::now() < bitis {
             let mut akis = match dinleyici.accept() {
@@ -2897,19 +3081,124 @@ mod onizleme {
                 yaz(&mut akis, 200, &json!({"ok": true}));
                 break;
             }
+            if let Some(h) = hesap {
+                if yol == "/" {
+                    let sayfa = std::fs::read(kok.join("araclar").join("dava_onizleme.html")).unwrap_or_default();
+                    yaz_ham(&mut akis, 200, "text/html; charset=utf-8", &sayfa);
+                    continue;
+                }
+                if let Some(ad) = yol.strip_prefix("/e/").filter(|a| !a.contains("..") && !a.contains('/') && (a.ends_with(".js") || a.ends_with(".css"))) {
+                    let tur = if ad.ends_with(".js") { "text/javascript; charset=utf-8" } else { "text/css; charset=utf-8" };
+                    match std::fs::read(kok.join("uyap_core").join("enjekte").join(ad)) {
+                        Ok(b) => yaz_ham(&mut akis, 200, tur, &b),
+                        Err(_) => yaz_ham(&mut akis, 404, "text/plain", b"yok"),
+                    }
+                    continue;
+                }
+                if let Some(uc) = yol.strip_prefix("/__uyap_agent__/") {
+                    println!("UYAP ucu istendi (yanıt: başlatılmaz): {yontem} {uc}");
+                    if yontem == "GET" && uc == "icra_guncelle" {
+                        yaz(&mut akis, 200, &json!({"tarama": null}));
+                    } else {
+                        yaz(&mut akis, 409, &json!({"ok": false, "error": "Önizleme: UYAP'a istek atılmaz."}));
+                    }
+                    continue;
+                }
+                if let Some(uc) = yol.strip_prefix("/__cu__/veri/is/") {
+                    let q: HashMap<String, String> = url::form_urlencoded::parse(sorgu.as_bytes()).into_owned().collect();
+                    let g: Value = if govde.is_empty() { json!({}) } else { serde_json::from_slice(govde).unwrap_or_else(|_| json!({})) };
+                    let (kod, v) = match crate::is_api::onizleme_dagit(c, h, &yontem, uc, &q, &g) {
+                        Ok(Some(veri)) => (200, json!({"ok": true, "veri": veri})),
+                        Ok(None) => (404, json!({"ok": false, "error": "Böyle bir uç yok."})),
+                        Err(e) => (400, json!({"ok": false, "error": e})),
+                    };
+                    yaz(&mut akis, kod, &v);
+                    continue;
+                }
+            }
             let Some(uc) = yol.strip_prefix("/__cu__/veri/") else {
                 yaz(&mut akis, 404, &json!({"ok": false, "error": "Böyle bir uç yok."}));
                 continue;
             };
             let q: HashMap<String, String> = url::form_urlencoded::parse(sorgu.as_bytes()).into_owned().collect();
             let g: Value = if govde.is_empty() { json!({}) } else { serde_json::from_slice(govde).unwrap_or_else(|_| json!({})) };
-            let (kod, v) = match dagit(&mut c, &yontem, uc, &q, &g) {
+            let (kod, v) = match dagit(c, &yontem, uc, &q, &g) {
                 Ok(Some(veri)) => (200, json!({"ok": true, "veri": veri})),
-                Ok(None) => (404, json!({"ok": false, "error": "Böyle bir uç yok."})),
+                Ok(None) => {
+                    println!("bilinmeyen uç: {yontem} {uc}");
+                    (404, json!({"ok": false, "error": "Böyle bir uç yok."}))
+                }
                 Err(e) => (400, json!({"ok": false, "error": e})),
             };
             yaz(&mut akis, kod, &v);
         }
         println!("önizleme sunucusu kapandı");
+    }
+
+    const HESAP: &str = "onizleme@buro";
+
+    /// Dava dosya penceresinin önizlemesi (15.12.2026): UYDURMA veriyle geçici bir veritabanı kurar (kişisel veri yok,
+    /// canlıya ve UYAP'a dokunmaz), bir dava ve bir icra dosyası yazar, sayfayı `araclar/dava_onizleme.html` ile sunar.
+    ///   `cargo test --lib icra_api::onizleme::dava_penceresi -- --ignored --nocapture`
+    /// Sonra: http://127.0.0.1:8899/?id=<dava>&sekme=oldu&ac=belgeler&tema=koyu (kimlikler çıktıda yazar).
+    #[test]
+    #[ignore]
+    fn dava_penceresi() {
+        let kok = std::env::temp_dir().join(format!("cu-onizleme-dava-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&kok);
+        std::fs::create_dir_all(&kok).unwrap();
+        std::env::set_var("LOCALAPPDATA", &kok);
+        crate::veritabani::baslat(std::sync::Arc::new(|m: &str| println!("{m}"))).expect("geçici veritabanı");
+        let mut c = crate::veritabani::baglanti().unwrap();
+        let (dava, icra) = tohumla(&mut c);
+        println!("dava dosyası: {dava} · icra dosyası: {icra}");
+        let kapi: u16 = std::env::var("CU_ONIZLEME_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8899);
+        let sure: u64 = std::env::var("CU_ONIZLEME_SN").ok().and_then(|p| p.parse().ok()).unwrap_or(900);
+        sun(&mut c, kapi, sure, Some(HESAP));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&kok);
+    }
+
+    fn tohumla(c: &mut postgres::Client) -> (i64, i64) {
+        let k = crate::is_api::kisi_getir(c, HESAP).unwrap();
+        c.execute("UPDATE kullanici SET ad = 'Av. Önizleme' WHERE id = $1", &[&k.id]).unwrap();
+        let bugun = chrono::Local::now().date_naive();
+        let gun = |n: i64| (bugun + chrono::Duration::days(n)).format("%Y-%m-%d").to_string();
+        let gs = |n: i64| (bugun + chrono::Duration::days(n)).format("%d/%m/%Y").to_string();
+        let bos = HashMap::new();
+        let cagir = |c: &mut postgres::Client, uc: &str, g: Value| crate::dava_api::dagit(c, &k, "POST", uc, &bos, &g, bugun).unwrap().unwrap();
+        let dava = cagir(c, "elle_dosya", json!({"yargi_turu": 1, "mahkeme": "Önizleme 3. Asliye Hukuk Mahkemesi", "dosya_no": "2026/88", "dava_turu": "Alacak"}))["id"]
+            .as_i64()
+            .unwrap();
+        // UYAP'tan alınmış gibi: elle dosya işareti kalkar ("Dosyayı UYAP'tan al" düğmesi etkin).
+        c.execute("UPDATE birim SET birim_id = '9990001', turu2 = '0920' WHERE id = (SELECT birim_id FROM dosya WHERE id = $1)", &[&dava]).unwrap();
+        let taraf = |ad: &str, rol: &str| json!({"adi": ad, "rol": rol, "kisiKurum": "Kişi"});
+        crate::icra_kayit::dosya_taraf_kaydet(c, dava, &[taraf("ÖRNEK MÜVEKKİL ANONİM ŞİRKETİ", "Davacı"), taraf("KARŞI TARAF LİMİTED ŞİRKETİ", "Davalı"),
+            taraf("ÜÇÜNCÜ KİŞİ", "Dahili Davalı")], &|_: &str| {}).unwrap();
+        crate::icra_kayit::dosya_ayrinti_kaydet(c, dava, &json!({"davaAcilisTuru": "0", "davaAcilisTuruStr": "Normal Dava", "davaTurleriStr": "Alacak (İtirazın İptali)",
+            "ilgiliDosyaListesiStr": "Önizleme 5. İcra Dairesi 2025/1234 Esas", "birlesenDosyaListStr": "", "durusmaTarihiStr": format!("{} 10:30", gs(20)),
+            "basvuruyaBirakilmaTarihiStr": ""})).unwrap();
+        let ev = |no: i32, tur: &str, tip: &str, gun_once: i64| json!({"birimEvrakNo": no, "evrakId": format!("o{no}"), "tur": tur, "tip": tip,
+            "onaylandigiTarih": format!("{} 10:00", gs(-gun_once)), "gonderenYerKisi": "Önizleme Mahkemesi", "ekEvrakListesi": []});
+        let liste = json!({"tumEvraklar": {
+            "2026/88(Hukuk Dava Dosyası)": [ev(60, "Duruşma Zaptı", "DOSYA", 5), ev(58, "Ön İnceleme Zaptı", "DOSYA", 60), ev(57, "Cevaba Cevap Dilekçesi", "GLN", 70),
+                ev(55, "Cevap Dilekçesi", "GLN", 90), ev(54, "Bilirkişi Raporu", "GLN", 20), ev(53, "Kapalı Tebligat", "DOSYA", 95), ev(52, "Tahsilat Makbuzu", "DOSYA", 100),
+                ev(51, "Tensip Zaptı", "DOSYA", 110)],
+            "2025/9(Hukuk Dava Dosyası)": [ev(31, "Görevsizlik Kararı", "DOSYA", 130), ev(30, "Dava Dilekçesi", "GLN", 300)],
+            "2025/700(Hukuk Tevzi Dosyası)": [ev(3, "Tevzi Formu", "DOSYA", 301)]}});
+        crate::icra_kayit::evrak_listesi_kaydet(c, dava, &crate::icra_tebligat::evraklari_duzle(&liste)).unwrap();
+        let sf = |tur: &str, ac: &str, gun_once: i64| json!({"islemYapanBirim": "Önizleme 3. Asliye Hukuk Mahkemesi", "safahatTarihiSTR": format!("{} 09:00", gs(-gun_once)),
+            "safahatTuruAciklama": tur, "aciklama": ac, "safahatStatuKodAciklama": "Onaylandı", "personel": "Zabıt Kâtibi"});
+        crate::icra_mali::safahat_kaydet(c, dava, &json!({"safahatlar": [sf("Duruşma Yapıldı", "Ara karar kuruldu.", 5), sf("Harç Hesaplama", "Gider avansı hesaplandı.", 6),
+            sf("Masraf Hesaplama", "Bilirkişi ücreti hesaplandı.", 21), sf("Bilirkişi Raporu Geldi", "", 20), sf("Cevap Dilekçesi", "", 90), sf("Tensip", "", 110)]})).unwrap();
+        cagir(c, "durusma", json!({"dosya": dava, "tarih": gun(-5), "saat": "11:00", "tur": "durusma", "durum": "yapildi", "sonuc": "Ertelendi", "ara_karar": "Bilirkişi raporuna karşı beyan için 2 hafta süre."}));
+        cagir(c, "sure", json!({"dosya": dava, "baslangic": gun(-3), "elle_son_gun": gun(11), "ad": "Bilirkişi raporuna karşı beyan"}));
+        // İcra dosyası (karşılaştırma): evrakı iki grupta gelse de pencere eskisi gibi tek liste gösterir.
+        let kunye = json!({"dosyaId": "onz-icra", "dosyaNo": "2026/981", "dosyaDurumKod": 0, "dosyaDurum": "Açık", "dosyaTurKod": 35, "dosyaTur": "İcra Dosyası",
+                           "birimAdi": "Önizleme 9. İcra Dairesi", "birimId": 99461, "dosyaAcilisTarihi": gs(-200).replace('/', ".")});
+        let (icra, _) = crate::icra_veri::dosya_kunyesi_kaydet(c, &kunye, Some(crate::icra_veri::YargiTuru::Icra.kod())).unwrap();
+        let il = json!({"tumEvraklar": {"2026/981(İcra Dosyası)": [ev(9, "Ödeme Emri", "DOSYA", 150)], "2026/11(Talimat Dosyası)": [ev(2, "Talimat Yazısı", "GDN", 140)]}});
+        crate::icra_kayit::evrak_listesi_kaydet(c, icra, &crate::icra_tebligat::evraklari_duzle(&il)).unwrap();
+        (dava, icra)
     }
 }

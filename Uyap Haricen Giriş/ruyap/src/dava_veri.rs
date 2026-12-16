@@ -26,6 +26,39 @@ fn hata(e: postgres::Error) -> String {
 /// Dava sayılan yargı türleri (`dosya.yargi_turu`): ceza, hukuk, idari; 13.12.2026'dan CBS (soruşturma) ve arabuluculuk.
 pub const DAVA_YARGI_TURLERI: &[(i16, &str)] = &[(1, "Hukuk"), (6, "İdari Yargı"), (0, "Ceza"), (3, "CBS"), (25, "Arabuluculuk")];
 
+/// UYAP aramasındaki mahkeme türü kodu (`birimTuru2`; `yargiBirimleriSorgula_brd` `tablo` kodu). Birimde kayıtlı kod
+/// dört haneliyse o (duruşma listesi ve dava listesi doğru kodu yazar); "099x" yargı grubu kodudur, aramada tutmaz
+/// (15.12.2026 keşfi). Yoksa mahkeme adından: canlıda görülen kodlar (hukuk listesi ve duruşma listesindeki ceza
+/// mahkemeleri). Bilinmiyorsa `None` (arama yapılmaz, kullanıcıya söylenir).
+pub fn mahkeme_turu_kodu(kayitli: &str, mahkeme: &str) -> Option<String> {
+    const BILINEN: &[&str] = &["0926", "0920", "0902", "7710", "7703", "0913", "0925", "0908", "0907", "0906", "0904", "0912", "0901", "0921", "0924", "7702"];
+    let k = kayitli.trim();
+    // Bilinen ya da geçerli görünen kod: aramada denenir (yanlışsa "dosya bulunamadı" der; dosyaya dokunulmaz).
+    if BILINEN.contains(&k) || (k.len() == 4 && k.bytes().all(|b| b.is_ascii_digit()) && !k.starts_with("099")) {
+        return Some(k.to_string());
+    }
+    // Türkçe büyük İ / I önce çevrilir (Rust "İ"yi "i̇" yapar); karşılaştırma noktasız: ı → i.
+    let a = mahkeme.replace('İ', "i").replace('I', "ı").to_lowercase().replace('ı', "i");
+    let var = |x: &str| a.contains(x);
+    Some(String::from(match () {
+        _ if var("bölge adliye") && var("hukuk dairesi") => "7703",
+        _ if var("bölge adliye") && var("ceza dairesi") => "7702",
+        _ if var("ağir ceza") => "0901",
+        _ if var("asliye ceza") => "0921",
+        _ if var("icra ceza") => "0924",
+        _ if var("asliye ticaret") => "0902",
+        _ if var("asliye hukuk") => "0920",
+        _ if var("aile mahkemesi") => "0926",
+        _ if var("sulh hukuk") => "0904",
+        _ if var("iş mahkemesi") => "0908",
+        _ if var("tüketici") => "0912",
+        _ if var("icra hukuk") => "0925",
+        _ if var("kadastro") => "0907",
+        _ if var("fikri ve sinai") => "0913",
+        _ => return None,
+    }))
+}
+
 pub const DURUSMA_TURLERI: &[(&str, &str)] = &[
     ("durusma", "Duruşma"),
     ("on_inceleme", "Ön inceleme"),
@@ -284,7 +317,7 @@ fn bekleyenleri_sil<C: GenericClient>(c: &mut C, onek: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn durusma_onerileri<C: GenericClient>(c: &mut C, id: i64) -> Result<(), String> {
+pub(crate) fn durusma_onerileri<C: GenericClient>(c: &mut C, id: i64) -> Result<(), String> {
     let r = c
         .query_one(
             "SELECT u.dosya_id, u.tarih, u.saat, u.yer, u.tur, u.durum, coalesce(d.sorumlu_id, u.giren_id)
@@ -649,8 +682,13 @@ pub fn dosya_dava_bilgisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Val
     let (yargi, sorumlu) = dava_dosyasi(c, dosya)?;
     let durusmalar: Vec<Value> = c
         .query(
-            "SELECT id, tarih, to_char(saat, 'HH24:MI'), yer, tur, durum, sonuc, ara_karar, kaynak FROM durusma WHERE dosya_id = $1
-              ORDER BY tarih DESC, saat DESC NULLS LAST, id DESC",
+            // UYAP duruşma listesindeki karşılığı (dava_durusma): UYAP'ın yazdığı sonuç ve son alımda listede olmaması.
+            "SELECT d.id, d.tarih, to_char(d.saat, 'HH24:MI'), d.yer, d.tur, d.durum, d.sonuc, d.ara_karar, d.kaynak,
+                    COALESCE(u.islem_sonucu_aciklama, ''), (u.gorunmuyor IS NOT NULL)
+               FROM durusma d
+               LEFT JOIN LATERAL (SELECT islem_sonucu_aciklama, gorunmuyor FROM uyap_durusma WHERE durusma_id = d.id ORDER BY son_gorulme DESC LIMIT 1) u ON true
+              WHERE d.dosya_id = $1
+              ORDER BY d.tarih DESC, d.saat DESC NULLS LAST, d.id DESC",
             &[&dosya],
         )
         .map_err(hata)?
@@ -660,7 +698,7 @@ pub fn dosya_dava_bilgisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Val
             json!({"id": r.get::<_, i64>(0), "tarih": r.get::<_, NaiveDate>(1).to_string(), "saat": r.get::<_, Option<String>>(2),
                    "yer": r.get::<_, String>(3), "tur": tur, "tur_etiket": etiket(DURUSMA_TURLERI, &tur), "durum": durum,
                    "durum_etiket": etiket(DURUSMA_DURUMLARI, &durum), "sonuc": r.get::<_, String>(6), "ara_karar": r.get::<_, String>(7),
-                   "kaynak": r.get::<_, String>(8)})
+                   "kaynak": r.get::<_, String>(8), "uyap_sonuc": r.get::<_, String>(9), "uyap_gorunmuyor": r.get::<_, bool>(10)})
         })
         .collect();
     let sureler: Vec<Value> = c
@@ -702,6 +740,21 @@ pub fn dosya_dava_bilgisi<C: GenericClient>(c: &mut C, dosya: i64) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mahkeme_turu_kodu_bulunur() {
+        let k = |kayitli: &str, ad: &str| mahkeme_turu_kodu(kayitli, ad);
+        assert_eq!(k("0920", "").as_deref(), Some("0920"), "kayıtlı kod önce");
+        assert_eq!(k("0992", "İzmir 5. Asliye Hukuk Mahkemesi").as_deref(), Some("0920"), "099x aramada tutmaz: addan");
+        assert_eq!(k("", "İZMİR 8. AĞIR CEZA MAHKEMESİ").as_deref(), Some("0901"));
+        assert_eq!(k("", "Kemalpaşa 3. Asliye Ceza Mahkemesi").as_deref(), Some("0921"));
+        assert_eq!(k("", "İzmir 12. İcra Ceza Mahkemesi").as_deref(), Some("0924"));
+        assert_eq!(k("", "İzmir 3. İcra Hukuk Mahkemesi").as_deref(), Some("0925"));
+        assert_eq!(k("", "İzmir Bölge Adliye Mahkemesi 11. Ceza Dairesi").as_deref(), Some("7702"));
+        assert_eq!(k("", "İzmir 2. İş Mahkemesi").as_deref(), Some("0908"));
+        assert_eq!(k("", "İzmir 4. Fikri ve Sınai Haklar Hukuk Mahkemesi").as_deref(), Some("0913"));
+        assert_eq!(k("", "İzmir 1. Sulh Ceza Hakimliği"), None, "bilinmeyen tür aranmaz");
+    }
 
     fn g(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()

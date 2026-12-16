@@ -234,7 +234,14 @@ fn dagit<C: GenericClient>(
                     .map_err(hata)?
                     .map(|r| r.get(0));
             }
-            json!({"id": iv::gorev_ac(c, Some(&k), &y, bugun)?})
+            // Günlük rapordan elle girilen verilen iş: verildiği gün ve "yapıldı" (15.12.2026). Gün iş açılmadan denetlenir.
+            let verilis = iv::verilis_gunu_coz(g, bugun)?;
+            let yapildi = g.get("yapildi").and_then(|v| v.as_bool()).unwrap_or(false);
+            let id = iv::gorev_ac(c, Some(&k), &y, bugun)?;
+            if verilis.is_some() || yapildi {
+                iv::verilis_gunu_uygula(c, &k, id, verilis.unwrap_or(bugun), yapildi, &metin(g, "not"), bugun)?;
+            }
+            json!({"id": id})
         }
         ("POST", "guncelle") => {
             iv::gorev_guncelle(c, &k, tam(g, "id")?, g)?;
@@ -526,6 +533,12 @@ pub async fn uyeleri_esitle() {
 }
 
 // ── Test (gömülü PostgreSQL uçtan uca: veritabani::tests::uctan_uca) ────────────────────────────
+
+/// Arayüz önizlemesi (`icra_api::onizleme::dava_penceresi`): İş Listesi ve dava uçları, verilen hesapla.
+#[cfg(test)]
+pub(crate) fn onizleme_dagit(c: &mut postgres::Client, hesap: &str, yontem: &str, uc: &str, q: &HashMap<String, String>, g: &Value) -> Result<Option<Value>, String> {
+    dagit(c, hesap, yontem, uc, q, g, chrono::Local::now().date_naive())
+}
 
 #[cfg(test)]
 pub(crate) fn veritabani_senaryosu(c: &mut postgres::Client) {

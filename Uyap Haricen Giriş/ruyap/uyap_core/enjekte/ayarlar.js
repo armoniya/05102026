@@ -165,6 +165,7 @@
         { kimlik: 'antet', ad: 'Antetlerim', ikon: '🖼️', ciz: antetCiz },
         { kimlik: 'haciz', ad: 'Haciz talepleri', ikon: '⚖️', ciz: hacizCiz },
         { kimlik: 'sorgu', ad: 'Sorgu', ikon: '🔎', ciz: sorguCiz },
+        { kimlik: 'avukat', ad: 'Avukatlar ve yetkiler', ikon: '👥', ciz: avukatCiz },
     ];
     let kok = null, navEl = null, anaEl = null, gorunum = 'kapali';
     let bolum = oku(BOLUM_ANAHTAR, 'iban');
@@ -410,6 +411,68 @@
     }
 
     // ── Bölüm: Sorgu (28.11.2026; src/icra_sorgu_liste.rs) ──
+    // ── Avukatlar ve yetkiler (çok avukatlı oturum, 14.12.2026; plan: coklu-avukat-oturumu.md) ──
+    // Yalnız yönetici değiştirir (sunucu da denetler). Avukat rengi listelerdeki çipte görünür. Yetki matrisi: hangi
+    // çalışan hangi avukatın dosyalarını görür ve UYAP ekranını hangi avukatla açabilir.
+    // Kural: yönetici her avukatı görür; hiç işaret yoksa herkes her avukatı görür; tek bir işaret konunca her çalışan
+    // yalnız kendisine işaretlenen avukatları görür (işareti olmayan çalışan hiçbirini görmez). Avukatın kartı / oturumu
+    // ofis bilgisayarındaki program penceresinden eklenir (Avukatlar listesi); PIN yalnız bellekte tutulur.
+    function avukatCiz(kap) {
+        kap.appendChild(e('h2', { metin: 'Avukatlar ve yetkiler' }));
+        kap.appendChild(e('p', { sinif: 'a-not', metin: 'Büroda birden çok avukatın e-imzasıyla çalışılıyorsa: her avukatın rengi ve hangi çalışanın hangi avukatın dosyalarını göreceği. Avukat eklemek ve PIN girmek ofis bilgisayarındaki program penceresinden yapılır.' }));
+        const yer = e('div', {}, [e('p', { sinif: 'a-not', metin: 'Yükleniyor…' })]);
+        kap.appendChild(yer);
+        function ciz_(m) {
+            bos(yer);
+            yer.appendChild(e('p', { sinif: 'a-not', metin: m.kural }));
+            if (!m.avukatlar.length) { yer.appendChild(e('p', { sinif: 'a-not', metin: 'Henüz kayıtlı avukat yok: avukat, e-imzasıyla UYAP\'a ilk girişte kaydedilir.' })); return; }
+            // Renkler
+            const renkKart = e('div', { sinif: 'a-kart' }, [e('h3', { metin: 'Avukat renkleri' })]);
+            m.avukatlar.forEach(function(a) {
+                const giris = e('input', { type: 'color', value: a.renk, 'aria-label': a.etiket + ' rengi' });
+                giris.addEventListener('change', async function() {
+                    try { ciz_(await istek('avukat_renk', { avukat: a.id, renk: giris.value })); bildir('Renk kaydedildi.', 'tamam'); }
+                    catch (x) { bildir(x.message, 'hata'); }
+                });
+                const rozet = e('span', { metin: a.kisa, stil: 'display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:20px;padding:0 5px;border-radius:10px;color:#fff;font-size:11px;font-weight:600;background:' + a.renk });
+                renkKart.appendChild(e('div', { stil: 'display:flex;align-items:center;gap:10px;margin:6px 0' }, [rozet, e('span', { metin: a.etiket, stil: 'min-width:200px' }), giris]));
+            });
+            yer.appendChild(renkKart);
+            // Yetki matrisi
+            const izin = {};
+            m.izinler.forEach(function(p) { izin[p[0] + ':' + p[1]] = true; });
+            const tanimli = m.izinler.length > 0;
+            const bas = e('tr', {}, [e('th', { metin: 'Çalışan' })].concat(m.avukatlar.map(function(a) { return e('th', { metin: a.etiket, title: a.ad }); })));
+            const satirlar = m.kullanicilar.map(function(k) {
+                const yon = k.rol === 'yonetici';
+                const kutular = m.avukatlar.map(function(a) {
+                    const kutu = e('input', { type: 'checkbox', 'aria-label': k.ad + ' — ' + a.etiket });
+                    kutu.checked = yon || !tanimli || !!izin[k.id + ':' + a.id];
+                    kutu.disabled = yon;
+                    kutu.addEventListener('change', async function() {
+                        // İlk işaret: hiç tanım yokken bir kutu değişirse, o çalışanın görünen (hepsi işaretli) durumu kaydedilir;
+                        // diğer çalışanlar o andan sonra hiçbirini görmez — önce sorulur.
+                        if (!tanimli && !confirm('İlk yetki tanımı: bundan sonra her çalışan yalnız kendisine işaretlenen avukatları görür; işareti olmayan çalışan hiçbir avukatın dosyasını görmez. Devam edilsin mi?')) {
+                            kutu.checked = !kutu.checked; return;
+                        }
+                        const secili = m.avukatlar.filter(function(b) {
+                            return b.id === a.id ? kutu.checked : (!tanimli || !!izin[k.id + ':' + b.id]);
+                        }).map(function(b) { return b.id; });
+                        try { ciz_(await istek('avukat_yetkileri', { kullanici: k.id, avukatlar: secili })); bildir('Yetki kaydedildi.', 'tamam'); }
+                        catch (x) { bildir(x.message, 'hata'); kutu.checked = !kutu.checked; }
+                    });
+                    return e('td', { stil: 'text-align:center' }, [kutu]);
+                });
+                return e('tr', {}, [e('td', { metin: k.ad + (yon ? ' (yönetici)' : ''), title: k.hesap })].concat(kutular));
+            });
+            const kart = e('div', { sinif: 'a-kart' }, [e('h3', { metin: 'Hangi çalışan hangi avukatın dosyalarını görür' }),
+                tanimli ? null : e('p', { sinif: 'a-not', metin: 'Şu an hiç yetki tanımlı değil: herkes bütün avukatları görüyor.' })]);
+            kart.appendChild(e('table', null, [e('thead', {}, [bas]), e('tbody', {}, satirlar)]));
+            yer.appendChild(kart);
+        }
+        istek('avukat_yetkileri').then(ciz_).catch(function(x) { bos(yer); yer.appendChild(e('p', { sinif: 'a-not', metin: x.message })); });
+    }
+
     // İcra Takip Süreçleri → Sorgu sekmesinin ayarları: tazelik süresi (bundan eski sonuç "sorgu eskidi" sayılır;
     // varsayılan 30 gün, kullanıcı kararı) ve standart sorgu kümesi ("eksik sorgu" buna göre hesaplanır).
     function sorguCiz(kap) {

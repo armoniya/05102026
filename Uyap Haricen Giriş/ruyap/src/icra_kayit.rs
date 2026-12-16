@@ -740,6 +740,34 @@ pub fn takip_listesi_kaydet<C: GenericClient>(c: &mut C, ogeler: &[TakipSecenegi
 /// `dosyaAyrintiBilgileri_brd` yanıtını dosyanın yargı türüne göre `icra_takip_detay` ya da
 /// `hukuk_dava_detay` tablosuna yazar. Döner: "icra" / "hukuk"; yazılmadıysa `None` (boş yanıt,
 /// hata zarfı ya da ayrıntı tablosu olmayan yargı türü).
+/// Ayrıntıdaki sıradaki duruşma Duruşmalar'da yoksa yazılır (kaynak uyap, UYAP duruşma kimliği yok): o gün kayıtlı
+/// duruşma varsa dokunulmaz. Günlük duruşma listesi aynı günün kaydını kendi kimliğiyle bağlar (`dava_durusma`); hazırlık
+/// / duruşma / sonuç önerileri `durusma_onerileri` ile.
+fn sonraki_durusma_yaz<C: GenericClient>(c: &mut C, dosya: i64, z: chrono::NaiveDateTime) -> Result<(), String> {
+    let var: bool = c
+        .query_one("SELECT EXISTS (SELECT 1 FROM durusma WHERE dosya_id = $1 AND tarih = $2)", &[&dosya, &z.date()])
+        .map_err(hata)?
+        .get(0);
+    if var {
+        return Ok(());
+    }
+    let saat = Some(z.time()).filter(|t| *t != chrono::NaiveTime::MIN);
+    let id: i64 = c
+        .query_one("INSERT INTO durusma (dosya_id, tarih, saat, kaynak) VALUES ($1, $2, $3, 'uyap') RETURNING id", &[&dosya, &z.date(), &saat])
+        .map_err(hata)?
+        .get(0);
+    crate::dava_veri::durusma_onerileri(c, id)?;
+    Ok(())
+}
+
+/// UYAP'ın "gg/aa/yyyy ss:dd" (ya da yalnız "gg/aa/yyyy", nokta ayraçlı da) metni.
+fn gun_saat_str(s: &str) -> Option<chrono::NaiveDateTime> {
+    let s = s.trim().replace('.', "/");
+    chrono::NaiveDateTime::parse_from_str(&s, "%d/%m/%Y %H:%M")
+        .ok()
+        .or_else(|| chrono::NaiveDate::parse_from_str(&s, "%d/%m/%Y").ok().and_then(|g| g.and_hms_opt(0, 0, 0)))
+}
+
 pub fn dosya_ayrinti_kaydet<C: GenericClient>(c: &mut C, dosya: i64, ham: &Value) -> Result<Option<&'static str>, String> {
     if !ham.as_object().is_some_and(|o| !o.is_empty()) || hata_zarfi_mi(ham) {
         return Ok(None);
@@ -780,23 +808,48 @@ pub fn dosya_ayrinti_kaydet<C: GenericClient>(c: &mut C, dosya: i64, ham: &Value
         return Ok(Some("icra"));
     }
     if yargi_turu == veri::YargiTuru::Hukuk.kod() {
-        let durusma = ham.get("durusmaTarihi").and_then(veri::tarih::coz);
+        // Sıradaki duruşma: "Feb 5, 2027 11:15:00 AM" (yoksa "05/02/2027 11:15"). Açılış türü adı ("Normal Dava"), yoksa
+        // kodu. İlgili / birleşen dosyalar UYAP'ın hazır metinleri (15.12.2026 keşfi; dava dosya penceresi "Nedir").
+        let durusma = ham.get("durusmaTarihi").and_then(veri::tarih::coz).or_else(|| gun_saat_str(&teb::metin(ham, "durusmaTarihiStr")));
+        let basvuru = gun_saat_str(&teb::metin(ham, "basvuruyaBirakilmaTarihiStr"));
+        let acilis = Some(teb::metin(ham, "davaAcilisTuruStr")).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| teb::metin(ham, "davaAcilisTuru"));
+        let m = |a: &str| kirp(teb::metin(ham, a).trim(), 500);
         c.execute(
-            "INSERT INTO hukuk_dava_detay (dosya_id, dava_acilis_turu, dava_turleri, ilgili_dava_listesi, durusma_tarihi)
-             VALUES ($1, $2, $3, $4, $5::timestamp)
+            "INSERT INTO hukuk_dava_detay (dosya_id, dava_acilis_turu, dava_turleri, ilgili_dosya_listesi, ilgili_dava_listesi,
+                                           ilgili_seri_dava_listesi, birlesen_dosya_listesi, durusma_tarihi, basvuruya_birakilma_tarihi)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::timestamp AT TIME ZONE 'Europe/Istanbul'), ($9::timestamp AT TIME ZONE 'Europe/Istanbul'))
              ON CONFLICT (dosya_id) DO UPDATE SET dava_acilis_turu = EXCLUDED.dava_acilis_turu,
-                 dava_turleri = EXCLUDED.dava_turleri, ilgili_dava_listesi = EXCLUDED.ilgili_dava_listesi,
-                 durusma_tarihi = EXCLUDED.durusma_tarihi, guncelleme = now()",
+                 dava_turleri = EXCLUDED.dava_turleri, ilgili_dosya_listesi = EXCLUDED.ilgili_dosya_listesi,
+                 ilgili_dava_listesi = EXCLUDED.ilgili_dava_listesi, ilgili_seri_dava_listesi = EXCLUDED.ilgili_seri_dava_listesi,
+                 birlesen_dosya_listesi = EXCLUDED.birlesen_dosya_listesi, durusma_tarihi = EXCLUDED.durusma_tarihi,
+                 basvuruya_birakilma_tarihi = EXCLUDED.basvuruya_birakilma_tarihi, guncelleme = now()",
             &[
                 &dosya,
-                &kirp(&teb::metin(ham, "davaAcilisTuru"), 120),
-                &kirp(&teb::metin(ham, "davaTurleriStr"), 500),
-                &kirp(&teb::metin(ham, "ilgiliDavaListesiStr"), 500),
+                &kirp(acilis.trim(), 120),
+                &m("davaTurleriStr"),
+                &m("ilgiliDosyaListesiStr"),
+                &m("ilgiliDavaListesiStr"),
+                &m("ilgiliSeriDavaListesiStr"),
+                &m("birlesenDosyaListStr"),
                 &durusma,
+                &basvuru,
             ],
         )
         .map_err(hata)?;
+        if let Some(z) = durusma.filter(|z| z.date() >= chrono::Local::now().date_naive()) {
+            sonraki_durusma_yaz(c, dosya, z)?;
+        }
         return Ok(Some("hukuk"));
+    }
+    if yargi_turu == veri::YargiTuru::Ceza.kod() {
+        // Ceza ayrıntısının alanları canlıda görülmedi: yanıt olduğu gibi saklanır, pencere bilinen adları gösterir.
+        c.execute(
+            "INSERT INTO ceza_dava_detay (dosya_id, ayrinti) VALUES ($1, $2)
+             ON CONFLICT (dosya_id) DO UPDATE SET ayrinti = EXCLUDED.ayrinti, guncelleme = now()",
+            &[&dosya, ham],
+        )
+        .map_err(hata)?;
+        return Ok(Some("ceza"));
     }
     Ok(None)
 }
@@ -837,8 +890,8 @@ pub fn evrak_listesi_kaydet<C: GenericClient>(c: &mut C, dosya: i64, evraklar: &
         let alanli = ["tip", "gonderenYerKisi", "ekEvrakListesi"].iter().any(|a| e.get(*a).is_some());
         tx.execute(
             "INSERT INTO evrak (dosya_id, birim_evrak_no, evrak_turu, aciklama, evrak_tarihi, evrak_tip, gonderen, gonderen_dosya_no,
-                                sisteme_tarihi, ekler, alanlar_zamani)
-             VALUES ($1, $2, $3, $4, $5::timestamp, $6, $7, $8, $9::timestamp, $10, CASE WHEN $11 THEN now() END)
+                                sisteme_tarihi, ekler, alanlar_zamani, dosya_grubu)
+             VALUES ($1, $2, $3, $4, $5::timestamp, $6, $7, $8, $9::timestamp, $10, CASE WHEN $11 THEN now() END, $12)
              ON CONFLICT ON CONSTRAINT uq_dosya_evrak DO UPDATE SET evrak_turu = EXCLUDED.evrak_turu,
                  aciklama = EXCLUDED.aciklama, evrak_tarihi = COALESCE(EXCLUDED.evrak_tarihi, evrak.evrak_tarihi),
                  evrak_tip = CASE WHEN $11 THEN EXCLUDED.evrak_tip ELSE evrak.evrak_tip END,
@@ -847,6 +900,7 @@ pub fn evrak_listesi_kaydet<C: GenericClient>(c: &mut C, dosya: i64, evraklar: &
                  sisteme_tarihi = COALESCE(EXCLUDED.sisteme_tarihi, evrak.sisteme_tarihi),
                  ekler = COALESCE(EXCLUDED.ekler, evrak.ekler),
                  alanlar_zamani = COALESCE(EXCLUDED.alanlar_zamani, evrak.alanlar_zamani),
+                 dosya_grubu = CASE WHEN EXCLUDED.dosya_grubu <> '' THEN EXCLUDED.dosya_grubu ELSE evrak.dosya_grubu END,
                  son_erisim_zamani = now()",
             &[
                 &dosya,
@@ -860,6 +914,8 @@ pub fn evrak_listesi_kaydet<C: GenericClient>(c: &mut C, dosya: i64, evraklar: &
                 &sisteme,
                 &evrak_ekleri(e),
                 &alanli,
+                // UYAP listesindeki dosya grubu (`icra_tebligat::evraklari_duzle`; şema 0058). Yoksa kayıtlı korunur.
+                &kirp(teb::metin(e, "_grup").trim(), 120),
             ],
         )
         .map_err(hata)?;

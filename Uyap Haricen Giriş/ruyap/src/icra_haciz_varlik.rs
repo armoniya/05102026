@@ -136,7 +136,30 @@ pub fn isveren_anahtari(ad: &str) -> String {
     ad_anahtari(ad).split(' ').filter(|s| !s.is_empty() && !AT.contains(s)).collect::<Vec<_>>().join(" ")
 }
 
+/// Unvanlarda yaygın kısaltmalar (SGK kaydı kısaltır, tebligat / talep metni açık yazar; kullanıcı 14.12.2026).
+const ISVEREN_KISALTMA: [(&str, &str); 44] = [
+    ("tas", "tasimacilik"), ("ins", "insaat"), ("koop", "kooperatifi"), ("kooperatif", "kooperatifi"), ("paz", "pazarlama"), ("nak", "nakliyat"),
+    ("ith", "ithalat"), ("ihr", "ihracat"), ("end", "endustri"), ("endus", "endustri"), ("mak", "makina"), ("muh", "muhendislik"),
+    ("muhen", "muhendislik"), ("elek", "elektrik"), ("elk", "elektrik"), ("tur", "turizm"), ("teks", "tekstil"), ("tekst", "tekstil"),
+    ("oto", "otomotiv"), ("hiz", "hizmetleri"), ("hizm", "hizmetleri"), ("yap", "yapi"), ("mad", "madencilik"), ("mob", "mobilya"),
+    ("org", "organizasyon"), ("dag", "dagitim"), ("pet", "petrol"), ("akar", "akaryakit"), ("tar", "tarim"), ("hay", "hayvancilik"),
+    ("urn", "urunleri"), ("uru", "urunleri"), ("mum", "mumessillik"), ("plas", "plastik"), ("kim", "kimya"), ("gay", "gayrimenkul"),
+    ("bil", "bilgisayar"), ("yaz", "yazilim"), ("dan", "danismanlik"), ("guv", "guvenlik"), ("sag", "saglik"), ("egt", "egitim"),
+    ("taah", "taahhut"), ("ort", "ortakligi"),
+];
+
+/// Karşılaştırma için sözcükler: kısaltmalar açılır; "sınırlı sorumlu" (S.S.) atılır.
+fn isveren_sozcukleri(a: &str) -> Vec<&str> {
+    a.split(' ')
+        .filter(|s| !s.is_empty() && !["sinirli", "sorumlu", "ss"].contains(s))
+        .map(|s| ISVEREN_KISALTMA.iter().find(|(k, _)| *k == s).map(|(_, u)| *u).unwrap_or(s))
+        .collect()
+}
+
 /// İki işveren anahtarı aynı işvereni mi gösteriyor: eşit ya da biri ötekinin başı (en az iki sözcük ve 8 harf).
+/// Kısaltmalar açılır ve sözcük arası boşluklar yok sayılır: SGK "ASRINAY TU RİZM TAŞ.İNŞ." ile tebligattaki "ASRINAY
+/// TURİZM TAŞIMACILIK İNŞAAT …", "S.S.KALABA K … KOOP." ile "SINIRLI SORUMLU KALABAK … KOOPERATİFİ" aynı işverendir
+/// (kullanıcı 14.12.2026: "bu genel bir sorun"). Baş eşleşmesi yine uzun adın bir sözcük sınırında bitmelidir.
 pub fn isveren_es(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
@@ -144,8 +167,30 @@ pub fn isveren_es(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let (kisa, uzun) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    kisa.len() >= 8 && kisa.contains(' ') && uzun.starts_with(kisa) && uzun.as_bytes().get(kisa.len()) == Some(&b' ')
+    let (sa, sb) = (isveren_sozcukleri(a), isveren_sozcukleri(b));
+    let (ka, kb) = (sa.concat(), sb.concat());
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    if ka == kb {
+        return true;
+    }
+    let ((kisa, kisa_s), uzun_s) = if ka.len() <= kb.len() { ((ka, sa.len()), &sb) } else { ((kb, sb.len()), &sa) };
+    if kisa.len() < 8 || kisa_s < 2 {
+        return false;
+    }
+    // Uzun adın sözcük sınırlarında biriken baş: kısa ada eşit olan var mı (son sözcük hariç; eşitlik yukarıda).
+    let mut bas = String::new();
+    for s in uzun_s.iter().take(uzun_s.len().saturating_sub(1)) {
+        bas.push_str(s);
+        if bas == kisa {
+            return true;
+        }
+        if bas.len() >= kisa.len() {
+            break;
+        }
+    }
+    false
 }
 
 // ── Varlık, karşılaştırma ───────────────────────────────────────────────────────────────────────
@@ -611,6 +656,8 @@ pub fn satir_kur(dosya: i64, d: &DosyaBilgi, borclu: &str, v: &Varlik, k: &Karar
         ilk_gun: Some(v.sorgu_gunu),
         anahtar: String::new(),
         bag: None,
+        avukatlar: Vec::new(),
+        avukat_ad: String::new(),
     }
 }
 
@@ -1077,6 +1124,14 @@ mod tests {
         assert!(isveren_es(&isveren_anahtari("ÖRNEK GIDA"), &isveren_anahtari("ÖRNEK GIDA PAZARLAMA LTD. ŞTİ.")));
         assert!(!isveren_es(&isveren_anahtari("ÖRNEK"), &isveren_anahtari("ÖRNEK GIDA LTD")), "tek sözcük baş eşleşmesi sayılmaz");
         assert!(!isveren_es(&isveren_anahtari("ÖRNEK GIDA"), &isveren_anahtari("ÖRNEK GIDALAR LTD")));
+        // SGK'nın bozuk boşluklu ve kısaltılmış unvanı ile tebligat / talep metnindeki açık unvan (14.12.2026).
+        assert!(isveren_es(&isveren_anahtari("ASRINAY TU RİZM TAŞ.İNŞ.SAN.TİC.LTD.ŞTİ."),
+                           &isveren_anahtari("ASRINAY TURİZM TAŞIMACILIK İNŞAAT SANAYİ VE TİCARET LİMİTED ŞİRKETİ")));
+        assert!(isveren_es(&isveren_anahtari("S.S.KALABA K KÖYÜ TARIMSAL KALKINMA KOOP."),
+                           &isveren_anahtari("SINIRLI SORUMLU KALABAK KÖYÜ TARIMSAL KALKINMA KOOPERATİFİ")));
+        assert!(isveren_es(&isveren_anahtari("ASRINAY TU RİZM"), &isveren_anahtari("ASRINAY TURİZM TAŞIMACILIK LTD. ŞTİ.")), "baş, boşluk yok sayılarak");
+        assert!(!isveren_es(&isveren_anahtari("ASRINAY TURİZM"), &isveren_anahtari("ASRINAY TURİZMCİLİK LTD")));
+        assert!(!isveren_es(&isveren_anahtari("ASRINAY TU RİZM TAŞ."), &isveren_anahtari("ASRINAY TURİZM GIDA LTD.")));
         // Sütun anahtarları sorgu parametreleriyle çakışmaz; düzen bütün sütunları içerir.
         for s in SUTUNLAR.iter() {
             assert!(!["gorunum", "sira", "sirala", "yon", "sayfa", "boyut", "liste", "birim", "dosya_no", "alacakli", "borclu", "kume", "grup", "tg", "yil"].contains(&s.k), "{}", s.k);

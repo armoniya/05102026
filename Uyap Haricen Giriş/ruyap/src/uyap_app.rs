@@ -416,6 +416,9 @@ pub struct AppConfig {
     /// "Yerel ağdan doğrudan erişim" varsayılan açık (26.11.2026, "Var olan oturumu al" için): eski ayar dosyasında
     /// bu alan yoksa lan_share bir kez açılır, sonra kullanıcının seçimi korunur.
     pub lan_share_varsayilan: bool,
+    /// Çevrimdışı giriş (14.12.2026): son başarılı bulut girişinin kimliği ve şifre özeti (PBKDF2), DPAPI ile
+    /// şifreli. İnternet yokken aynı kullanıcı adı ve şifreyle çevrimdışı açılır. Şifrenin kendisi burada yok.
+    pub cevrimdisi_kimlik: String,
 }
 
 impl Default for AppConfig {
@@ -433,8 +436,84 @@ impl Default for AppConfig {
             auto_share: false,
             lan_share: true,
             lan_share_varsayilan: true,
+            cevrimdisi_kimlik: String::new(),
         }
     }
+}
+
+/// Büro veritabanı (gömülü PostgreSQL), arkada: paylaşımda ve çevrimdışı modda. İkinci çağrı zararsız (`baslat`
+/// açıksa hemen döner).
+fn veritabani_arkada_baslat(log_tx: Sender<String>) {
+    let log_tx_db = std::sync::Mutex::new(log_tx);
+    std::thread::spawn(move || {
+        let gunluk: crate::veritabani::Gunluk = std::sync::Arc::new(move |s: &str| {
+            if let Ok(tx) = log_tx_db.lock() {
+                let _ = tx.send(format!("{s}
+"));
+            }
+        });
+        if let Err(e) = crate::veritabani::baslat(gunluk.clone()) {
+            gunluk(&format!("[VERİTABANI] Başlatılamadı: {e}"));
+        } else {
+            // Yeni kurulum: hazır şablon / süreç / etiket yoksa yüklenir (L7 olay bağları dahil).
+            // Kullanıcının sildiği hazır şablon geri gelmesin diye yalnız hiç hazır şablon yokken.
+            match crate::veritabani::baglanti().and_then(|mut c| crate::is_veri::hazir_verileri_ilk_kez(&mut *c)) {
+                Ok(n) if n > 0 => gunluk(&format!("[VERİTABANI] Hazır İş Listesi verileri yüklendi ({n} kayıt).")),
+                Ok(_) => {}
+                Err(e) => gunluk(&format!("[VERİTABANI] Hazır İş Listesi verileri yüklenemedi: {e}")),
+            }
+            // Hazır kesinleşme kuralları (takip türüne göre süreler); kullanıcının değiştirdiği kurala dokunulmaz.
+            let bugun = chrono::Local::now().date_naive();
+            let g2 = gunluk.clone();
+            if let Err(e) = crate::veritabani::baglanti()
+                .and_then(|mut c| crate::icra_api::varsayilan_kurallari_uygula(&mut *c, bugun, &move |m: &str| g2(m)))
+            {
+                gunluk(&format!("[VERİTABANI] Hazır kesinleşme kuralları yazılamadı: {e}"));
+            }
+            // Tebligat grupları: eski ham türler (memurun yazdığı zarf içeriği) sabit gruplara, muhatap alanlara.
+            let g3 = gunluk.clone();
+            if let Err(e) = crate::veritabani::baglanti()
+                .and_then(|mut c| crate::icra_api::tebligat_gruplarini_uygula(&mut *c, bugun, &move |m: &str| g3(m)))
+            {
+                gunluk(&format!("[VERİTABANI] Tebligat grupları uygulanamadı: {e}"));
+            }
+        }
+    });
+}
+
+// ── Çevrimdışı giriş (14.12.2026) ──────────────────────────────────────────────────────────────
+
+const CEVRIMDISI_TUR: u32 = 120_000;
+
+fn cevrimdisi_ozet(sifre: &str, tuz: &[u8]) -> String {
+    let mut dk = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(sifre.as_bytes(), tuz, CEVRIMDISI_TUR, &mut dk);
+    hex::encode(dk)
+}
+
+/// Başarılı bulut girişinden sonra saklanacak çevrimdışı kimlik (DPAPI ile şifreli JSON). Şifrelenemezse boş.
+fn cevrimdisi_kimlik_uret(kimlik: &str, sifre: &str, rol: &str, etiket: &str) -> String {
+    use rand::RngCore;
+    let mut tuz = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut tuz);
+    let v = json!({"kimlik": kimlik.to_lowercase(), "tuz": hex::encode(tuz), "ozet": cevrimdisi_ozet(sifre, &tuz), "rol": rol, "etiket": etiket});
+    encrypt_secret(&v.to_string())
+}
+
+/// Saklı kimlikle çevrimdışı giriş denetimi. Döner: Ok((rol, ofis etiketi)) ya da kullanıcıya gösterilecek hata.
+fn cevrimdisi_dogrula(sakli: &str, kimlik: &str, sifre: &str) -> Result<(String, String), String> {
+    let acik = decrypt_secret(sakli);
+    let v: Value = serde_json::from_str(&acik)
+        .map_err(|_| "Bu bilgisayarda daha önce internetle giriş yapılmamış; çevrimdışı açılamaz.".to_string())?;
+    let s = |a: &str| v.get(a).and_then(Value::as_str).unwrap_or("").to_string();
+    let tuz = hex::decode(s("tuz")).unwrap_or_default();
+    if s("kimlik") != kimlik.trim().to_lowercase() {
+        return Err("Çevrimdışı giriş yalnız bu bilgisayarda en son internetle giriş yapan hesapla yapılabilir.".into());
+    }
+    if tuz.is_empty() || cevrimdisi_ozet(sifre, &tuz) != s("ozet") {
+        return Err("Şifre yanlış.".into());
+    }
+    Ok((s("rol"), s("etiket")))
 }
 
 pub fn load_config() -> AppConfig {
@@ -845,6 +924,8 @@ pub struct UyapApp {
     /// false: girişten sonra sade panel (durum + Bağlantıyı paylaş / UYAP'ı aç). true: eski ayrıntılı Kontrol Ekranı.
     ayrintili: bool,
     kompakt_yukseklik: f32,
+    /// Sade panelde "Avukatlar" bölümü açık mı (15.12.2026: avukat ekleme yalnız ayrıntılı görünümdeydi)
+    kompakt_avukat_acik: bool,
     /// Tepsi menüsünde "Tema" alt listesi açık mı
     tepsi_tema_acik: bool,
 
@@ -873,6 +954,19 @@ pub struct UyapApp {
     oturum_ip: String,
     /// Son sonuç: (hata mı, metin)
     oturum_mesaj: Option<(bool, String)>,
+
+    // Avukatlar (çok avukatlı oturum, aşama 7): paylaşım sürerken ek avukat oturumu. Sertifikalar yalnız "Avukat ekle"
+    // basılınca okunur; PIN yalnız bellekte (diske yazılmaz, eklenince alan temizlenir).
+    avukat_sertifika_rx: Option<Receiver<Result<Vec<SertifikaAdayi>, String>>>,
+    avukat_adaylari: Vec<SertifikaAdayi>,
+    avukat_secim: usize,
+    avukat_pin: String,
+    avukat_mesaj: Option<(bool, String)>,
+
+    // Çevrimdışı mod (14.12.2026): UYAP'sız yalnız veritabanı + 127.0.0.1:8800 kabuk sayfası.
+    cevrimdisi: bool,
+    cevrimdisi_dur: Option<tokio::sync::oneshot::Sender<()>>,
+    cevrimdisi_bitti: Option<Receiver<()>>,
 
     // Alt pencereler
     sira_sekmesi: SiraKapisiSekmesi,
@@ -919,6 +1013,7 @@ impl UyapApp {
             dash_onceki: None,
             ayrintili: false,
             kompakt_yukseklik: 0.0,
+            kompakt_avukat_acik: false,
             tepsi_tema_acik: false,
 
             username: String::new(),
@@ -942,6 +1037,16 @@ impl UyapApp {
             oturum_dur: None,
             oturum_ip: String::new(),
             oturum_mesaj: None,
+
+            avukat_sertifika_rx: None,
+            avukat_adaylari: Vec::new(),
+            avukat_secim: 0,
+            avukat_pin: String::new(),
+            avukat_mesaj: None,
+
+            cevrimdisi: false,
+            cevrimdisi_dur: None,
+            cevrimdisi_bitti: None,
 
             sira_sekmesi: SiraKapisiSekmesi::default(),
             bot_kurulum: None,
@@ -1151,6 +1256,11 @@ impl UyapApp {
     }
 
     fn save_login_config(&mut self) {
+        let kimlik = format!("{}@{}", self.username, self.office_code);
+        let yeni = cevrimdisi_kimlik_uret(&kimlik, &self.password, &self.role, &self.office_label);
+        if !yeni.is_empty() {
+            self.cfg.cevrimdisi_kimlik = yeni;
+        }
         self.cfg.server_url = self.server_url.clone();
         self.cfg.office_code = self.office_code.clone();
         self.cfg.username = self.username.clone();
@@ -1200,6 +1310,8 @@ impl UyapApp {
             return;
         }
 
+        // Çevrimdışı moddan normal moda geçiş: kabuk sunucusu 8800'ü bırakır (veritabanı açık kalır).
+        self.cevrimdisi_durdur();
         // Bu bilgisayar başka bir ofisin oturumunu almışsa (istemci vekili 8800'de) önce bırakılır.
         self.oturum_birak();
         self.is_sharing = true;
@@ -1291,47 +1403,16 @@ impl UyapApp {
             let _ = log_tx2.send(s.to_string());
         });
 
-        // Büro veritabanı (gömülü PostgreSQL) — yalnız bu ofis bilgisayarında, arkada başlar.
-        let log_tx_db = std::sync::Mutex::new(self.log_tx.clone());
-        std::thread::spawn(move || {
-            let gunluk: crate::veritabani::Gunluk = std::sync::Arc::new(move |s: &str| {
-                if let Ok(tx) = log_tx_db.lock() {
-                    let _ = tx.send(format!("{s}
-"));
-                }
-            });
-            if let Err(e) = crate::veritabani::baslat(gunluk.clone()) {
-                gunluk(&format!("[VERİTABANI] Başlatılamadı: {e}"));
-            } else {
-                // Yeni kurulum: hazır şablon / süreç / etiket yoksa yüklenir (L7 olay bağları dahil).
-                // Kullanıcının sildiği hazır şablon geri gelmesin diye yalnız hiç hazır şablon yokken.
-                match crate::veritabani::baglanti().and_then(|mut c| crate::is_veri::hazir_verileri_ilk_kez(&mut *c)) {
-                    Ok(n) if n > 0 => gunluk(&format!("[VERİTABANI] Hazır İş Listesi verileri yüklendi ({n} kayıt).")),
-                    Ok(_) => {}
-                    Err(e) => gunluk(&format!("[VERİTABANI] Hazır İş Listesi verileri yüklenemedi: {e}")),
-                }
-                // Hazır kesinleşme kuralları (takip türüne göre süreler); kullanıcının değiştirdiği kurala dokunulmaz.
-                let bugun = chrono::Local::now().date_naive();
-                let g2 = gunluk.clone();
-                if let Err(e) = crate::veritabani::baglanti()
-                    .and_then(|mut c| crate::icra_api::varsayilan_kurallari_uygula(&mut *c, bugun, &move |m: &str| g2(m)))
-                {
-                    gunluk(&format!("[VERİTABANI] Hazır kesinleşme kuralları yazılamadı: {e}"));
-                }
-                // Tebligat grupları: eski ham türler (memurun yazdığı zarf içeriği) sabit gruplara, muhatap alanlara.
-                let g3 = gunluk.clone();
-                if let Err(e) = crate::veritabani::baglanti()
-                    .and_then(|mut c| crate::icra_api::tebligat_gruplarini_uygula(&mut *c, bugun, &move |m: &str| g3(m)))
-                {
-                    gunluk(&format!("[VERİTABANI] Tebligat grupları uygulanamadı: {e}"));
-                }
-            }
-        });
+        veritabani_arkada_baslat(self.log_tx.clone());
 
         self.share_status_text = "● Paylaşım Aktif".to_string();
         self.durum = BaglantiDurumu::Baglaniyor;
         self.share_status_color = C::OK();
+        self.paylasim_bilgisi(lan_share);
+    }
 
+    /// Paylaşım açılınca günlüğe yazılan adres bilgisi.
+    fn paylasim_bilgisi(&mut self, lan_share: bool) {
         let mut body = if lan_share {
             let port = *crate::lan_tls::LAN_TLS_PORT;
             let addr_lines: Vec<String> = detect_ips()
@@ -1353,6 +1434,99 @@ impl UyapApp {
             self.username, self.server_url
         ));
         self.log(&format!("[SİSTEM] {body}\n"));
+    }
+
+    /// Çevrimdışı mod (14.12.2026; docs/claude-notlar/planlar/cevrimdisi-mod.md): PIN ve UYAP girişi olmadan yalnız
+    /// büro veritabanı ve 127.0.0.1:8800'de kabuk sayfası (`/__cu__/cevrimdisi`). UYAP'a hiçbir istek gitmez
+    /// (`uyap_proxy::CEVRIMDISI`); yalnız bu bilgisayardan açılır.
+    fn cevrimdisi_baslat(&mut self) {
+        if self.cevrimdisi || self.is_sharing {
+            return;
+        }
+        self.oturum_birak();
+        let log_tx = self.log_tx.clone();
+        free_port_if_busy(LOCAL_PORT, |s| {
+            let _ = log_tx.send(s.to_string());
+        });
+        veritabani_arkada_baslat(self.log_tx.clone());
+        crate::uyap_proxy::configure("127.0.0.1", LOCAL_PORT, None, None, 5, false, &self.username, Some(&self.password));
+        crate::kimlik::ofis_hesabi_ayarla(&crate::kimlik::hesap_adi(&self.username, &self.office_code));
+        crate::uyap_proxy::cevrimdisi_ayarla(true);
+        let (dur_tx, dur_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bitti_tx, bitti_rx) = mpsc::channel();
+        self.cevrimdisi_dur = Some(dur_tx);
+        self.cevrimdisi_bitti = Some(bitti_rx);
+        let log_bg = self.log_tx.clone();
+        std::thread::spawn(move || {
+            match crate::build_tokio_runtime() {
+                Ok(rt) => rt.block_on(async move {
+                    let srv = crate::uyap_proxy::build_server("127.0.0.1", LOCAL_PORT, true, None, None, "off");
+                    tokio::select! {
+                        r = srv.run() => {
+                            if let Err(e) = r {
+                                let _ = log_bg.send(format!("[HATA] Çevrimdışı sunucu durdu: {e}\n"));
+                            }
+                        }
+                        _ = dur_rx => { srv.set_should_exit(); }
+                    }
+                }),
+                Err(e) => {
+                    let _ = log_bg.send(format!("[HATA] Çevrimdışı sunucu başlatılamadı: {e}\n"));
+                }
+            }
+            let _ = bitti_tx.send(());
+        });
+        self.cevrimdisi = true;
+        self.log("[SİSTEM] Çevrimdışı mod: UYAP bağlantısı yok; büro veritabanı bu bilgisayarda tarayıcıda açılır.\n");
+    }
+
+    /// Çevrimdışı kabuk sunucusunu kapatır (8800 boşalana kadar en çok 3 sn bekler). Veritabanına dokunmaz.
+    fn cevrimdisi_durdur(&mut self) {
+        if !self.cevrimdisi {
+            return;
+        }
+        self.cevrimdisi = false;
+        crate::uyap_proxy::cevrimdisi_ayarla(false);
+        if let Some(tx) = self.cevrimdisi_dur.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.cevrimdisi_bitti.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    /// Giriş ekranındaki "Çevrimdışı aç": bulut sunucusuna gitmeden saklı kimlikle doğrular.
+    fn on_cevrimdisi_click(&mut self, ctx: &egui::Context) {
+        self.auto_login_deadline = None;
+        let Some((user, office)) = self.parse_login_id() else {
+            self.login_status_text = "Kullanıcı adını kullanıcıadı@ofisadı biçiminde girin (ör. ahmet@kemalburo).".to_string();
+            self.login_status_color = C::CLAY();
+            return;
+        };
+        let pw = self.pass_var.trim().to_string();
+        if pw.is_empty() {
+            self.login_status_text = "Çevrimdışı açmak için şifrenizi girin.".to_string();
+            self.login_status_color = C::CLAY();
+            return;
+        }
+        match cevrimdisi_dogrula(&self.cfg.cevrimdisi_kimlik, &format!("{user}@{office}"), &pw) {
+            Ok((rol, etiket)) => {
+                self.username = user;
+                self.office_code = office;
+                self.password = pw;
+                if !rol.is_empty() {
+                    self.role = rol;
+                }
+                self.office_label = etiket;
+                self.show_dashboard(ctx);
+                self.cevrimdisi_baslat();
+                tarayicida_ac_gecikmeli(self.log_tx.clone());
+            }
+            Err(m) => {
+                self.login_status_text = m;
+                self.login_status_color = C::CLAY();
+            }
+        }
     }
 
     fn stop_sharing(&mut self, unexpected: bool) {
@@ -1432,6 +1606,7 @@ impl UyapApp {
             "Oturumu kapatmak ve çalışan tüm süreçleri durdurmak istediğinize emin misiniz?",
         ) {
             self.stop_sharing(false);
+            self.cevrimdisi_durdur();
             self.oturum_birak();
             self.oturum_mesaj = None;
             std::thread::spawn(|| crate::veritabani::durdur(&|_| {}));
@@ -1447,6 +1622,7 @@ impl UyapApp {
     fn on_close(&mut self) {
         self.is_sharing = false;
         self.stop_sharing(false);
+        self.cevrimdisi_durdur();
         self.oturum_birak();
         crate::veritabani::durdur(&|_| {});
         std::process::exit(0);
@@ -1494,7 +1670,13 @@ impl UyapApp {
                     }
                     self.maybe_auto_share();
                 } else {
-                    self.login_status_text = format!("Giriş Başarısız: {message}");
+                    let ag = !message.contains("Şifre") && !message.contains("şifre") && !message.contains("parola")
+                        && !message.contains("Parola") && !message.contains("kullanıcı");
+                    self.login_status_text = if ag && !self.cfg.cevrimdisi_kimlik.is_empty() {
+                        format!("Giriş Başarısız: {message}\nİnternet ya da sunucu yoksa \"Çevrimdışı aç\" ile büro verilerini açabilirsiniz.")
+                    } else {
+                        format!("Giriş Başarısız: {message}")
+                    };
                     self.login_status_color = C::CLAY();
                     // Tepside açılışta giriş düşerse kullanıcı görsün.
                     #[cfg(windows)]
@@ -1757,6 +1939,24 @@ impl UyapApp {
                     .clicked()
                 {
                     trigger_login = true;
+                }
+
+                child_ui.add_space(8.0);
+                let mut cevrimdisi_tik = false;
+                if RoundButton::new("Çevrimdışı aç (UYAP / internet yok)")
+                    .kind(ButtonKind::Ghost)
+                    .font(Fonts::small())
+                    .height(34.0)
+                    .fill_width(true)
+                    .enabled(enabled)
+                    .show(&mut child_ui)
+                    .on_hover_text("Büro veritabanındaki dosyalar, belgeler, İş Listesi ve rapor UYAP olmadan açılır. Bu bilgisayarda en son internetle giriş yapan hesabın şifresi istenir.")
+                    .clicked()
+                {
+                    cevrimdisi_tik = true;
+                }
+                if cevrimdisi_tik {
+                    self.on_cevrimdisi_click(ctx);
                 }
 
                 child_ui.add_space(14.0);
@@ -2402,6 +2602,18 @@ impl UyapApp {
                                 self.durum_satiri(ui);
                             });
                         ui.add_space(12.0);
+                        if self.is_sharing {
+                            egui::Frame::none()
+                                .fill(C::CARD())
+                                .stroke(egui::Stroke::new(1.0, C::CARD_EDGE()))
+                                .rounding(egui::Rounding::same(14.0))
+                                .inner_margin(egui::Margin::symmetric(22.0, 20.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(kart_w - 44.0);
+                                    self.avukatlar_karti(ui);
+                                });
+                            ui.add_space(12.0);
+                        }
                         // Kullanıcı ekleme/çıkarma web panelinde (kullanıcı isteği 2026-11-14).
                         let baglanti = ui.add(
                             egui::Label::new(
@@ -2423,6 +2635,134 @@ impl UyapApp {
                     });
                 });
             });
+    }
+
+    /// "Avukatlar" kartı (çok avukatlı oturum, aşama 7; plan: docs/claude-notlar/planlar/coklu-avukat-oturumu.md).
+    /// Oturumdaki avukatlar ve durumları (açık / kapalı / kart yok / kilitli); "Avukat ekle…" takılı kartların
+    /// sertifikalarını e-imza istemcisinden (5975) yalnız düğmeye basılınca okur, seçilen sertifika + PIN ile yeni oturum
+    /// açılır (PIN yalnız bellekte). Yalnız paylaşım sürerken: varsayılan avukat yukarıdaki PIN ile, paylaşım başlarken
+    /// açılır; burada eklenenler paylaşım durunca da bellekte kalır, yeniden başlayınca hepsi sırayla açılır.
+    /// Kilitli oturum (yanlış PIN) kaldırılıp doğru PIN ile yeniden eklenir.
+    fn avukatlar_karti(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.avukat_sertifika_rx {
+            if let Ok(sonuc) = rx.try_recv() {
+                self.avukat_sertifika_rx = None;
+                match sonuc {
+                    Ok(l) if l.is_empty() => self.avukat_mesaj = Some((true, "E-imza istemcisinde sertifika yok: kart takılı mı?".into())),
+                    Ok(l) => {
+                        self.avukat_adaylari = l;
+                        self.avukat_secim = 0;
+                        self.avukat_mesaj = None;
+                    }
+                    Err(e) => self.avukat_mesaj = Some((true, format!("Sertifikalar okunamadı: {e}"))),
+                }
+            }
+        }
+        ui.label(egui::RichText::new("Avukatlar").font(Fonts::card_t()).color(C::INK()));
+        ui.add_space(8.0);
+        let varsayilan = crate::uyap_proxy::varsayilan_avukat_anahtari();
+        let mut kaldir: Option<String> = None;
+        for (anahtar, s) in crate::uyap_proxy::avukat_oturumlari() {
+            let ad = s
+                .avukat_adi
+                .lock()
+                .clone()
+                .filter(|a| !a.trim().is_empty())
+                .map(|a| crate::avukat_veri::avukat_etiketi(&a))
+                .unwrap_or_else(|| "Avukat (adı girişte belli olur)".into());
+            let durum = crate::avukat_veri::oturum_durumu(&anahtar);
+            let renk = match durum {
+                crate::avukat_veri::OturumDurumu::Acik => C::SAGE_DK(),
+                crate::avukat_veri::OturumDurumu::Kilitli => egui::Color32::from_rgb(0xb8, 0x44, 0x44),
+                _ => C::INK_SOFT(),
+            };
+            let vars = varsayilan.as_deref() == Some(anahtar.as_str());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("{ad}{}", if vars { " (varsayılan)" } else { "" })).font(Fonts::small()).color(C::INK()));
+                ui.label(egui::RichText::new(durum.etiket()).font(Fonts::small()).color(renk));
+                if !vars && ui.small_button("Kaldır").on_hover_text("Oturumu kapatır, PIN bellekten silinir").clicked() {
+                    kaldir = Some(anahtar.clone());
+                }
+            });
+            if durum == crate::avukat_veri::OturumDurumu::Kilitli {
+                if let Some(h) = s.giris_hatasi.lock().clone() {
+                    ui.label(egui::RichText::new(h).font(Fonts::small()).color(C::INK_SOFT()));
+                }
+            }
+        }
+        if let Some(k) = kaldir {
+            if crate::uyap_proxy::avukat_oturumu_kaldir(&k) {
+                self.log(&format!("[i] Avukat oturumu kaldırıldı ({k})."));
+            }
+        }
+        ui.add_space(8.0);
+        if self.avukat_adaylari.is_empty() {
+            let okunuyor = self.avukat_sertifika_rx.is_some();
+            if RoundButton::new(if okunuyor { "Kartlar okunuyor…" } else { "Avukat ekle…" })
+                .kind(ButtonKind::Ghost)
+                .font(Fonts::nav_b())
+                .height(34.0)
+                .fill_width(true)
+                .enabled(!okunuyor)
+                .show(ui)
+                .clicked()
+            {
+                let (tx, rx) = mpsc::channel();
+                self.avukat_sertifika_rx = Some(rx);
+                self.avukat_mesaj = None;
+                std::thread::spawn(move || {
+                    let sonuc = crate::uyap_giris_disaridan::get_certificates().map(|l| l.iter().filter_map(SertifikaAdayi::kayittan).collect());
+                    let _ = tx.send(sonuc);
+                });
+            }
+        } else {
+            ui.label(egui::RichText::new("Sertifika (takılı kartlar)").font(Fonts::small()).color(C::INK_SOFT()));
+            for (i, a) in self.avukat_adaylari.iter().enumerate() {
+                ui.selectable_value(&mut self.avukat_secim, i, a.etiket.as_str());
+            }
+            ui.add_space(6.0);
+            Self::labeled_entry(ui, "Bu avukatın e-imza PIN kodu", &mut self.avukat_pin, true, true);
+            let mut vazgec = false;
+            ui.horizontal(|ui| {
+                if ui.button("Ekle ve oturum aç").clicked() {
+                    let pin = self.avukat_pin.trim().to_string();
+                    let aday = self.avukat_adaylari.get(self.avukat_secim).cloned();
+                    match (aday, pin.is_empty()) {
+                        (_, true) => self.avukat_mesaj = Some((true, "PIN kodunu girin.".into())),
+                        (None, _) => self.avukat_mesaj = Some((true, "Sertifika seçin.".into())),
+                        (Some(a), false) => match crate::uyap_proxy::avukat_oturumu_ekle(None, &pin, Some(&a.cert_id), a.seri.as_deref()) {
+                            Ok(s) => {
+                                let acildi = crate::uyap_proxy::avukat_oturumunu_baslat(s);
+                                self.avukat_mesaj = Some((false, if acildi {
+                                    format!("{} eklendi; UYAP oturumu açılıyor.", a.etiket)
+                                } else {
+                                    format!("{} eklendi; oturum paylaşım başlayınca açılır.", a.etiket)
+                                }));
+                                vazgec = true;
+                            }
+                            Err(e) => self.avukat_mesaj = Some((true, e)),
+                        },
+                    }
+                }
+                if ui.button("Vazgeç").clicked() {
+                    vazgec = true;
+                }
+            });
+            if vazgec {
+                self.avukat_adaylari.clear();
+                self.avukat_pin.clear();
+            }
+        }
+        if let Some((hata, m)) = &self.avukat_mesaj {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(m).font(Fonts::small()).color(if *hata { egui::Color32::from_rgb(0xb8, 0x44, 0x44) } else { C::SAGE_DK() }));
+        }
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Hangi çalışanın hangi avukatı göreceği ve avukat renkleri: web → Ayarlar → Avukatlar ve yetkiler.")
+                .font(Fonts::small())
+                .color(C::INK_SOFT()),
+        );
     }
 
     /// Tek satırlık bağlantı durumu: bağlanıyor (dönen yay) / kuruldu / hata kodu.
@@ -2454,7 +2794,7 @@ impl UyapApp {
             crate::tepsi::goster();
             return;
         }
-        if self.is_sharing {
+        if self.is_sharing || self.cevrimdisi {
             uyap_tarayicida_ac(Some(self.log_tx.clone()));
         } else {
             self.oturum_al();
@@ -2583,7 +2923,7 @@ impl UyapApp {
         }
         let Some(gw) = crate::uyap_proxy::get_gw() else { return };
         let kilit = gw.giris_hatasi.lock().clone();
-        let gecici = crate::uyap_proxy::SON_GECICI_HATA.lock().clone();
+        let gecici = crate::uyap_proxy::son_gecici_hata();
         let yeni = if let Some(h) = kilit {
             let (kod, _) = crate::hata_kodlari::cozumle(&h);
             BaglantiDurumu::Hata { kod, aciklama: h }
@@ -2668,7 +3008,7 @@ impl UyapApp {
                 self.buyuk_durum(&mut c);
                 c.add_space(14.0);
 
-                if self.sunucu_mu() && self.oturum_dur.is_none() {
+                if (self.sunucu_mu() || self.cevrimdisi) && self.oturum_dur.is_none() {
                     if self.is_sharing {
                         if RoundButton::new("UYAP'ı aç")
                             .kind(ButtonKind::Primary)
@@ -2691,7 +3031,45 @@ impl UyapApp {
                         {
                             self.stop_sharing(false);
                         }
+                        // Avukatlar (çok avukatlı oturum): sade panelde de; tıklayınca ayrıntılı görünümdeki kartın aynısı açılır.
+                        c.add_space(12.0);
+                        let n = crate::uyap_proxy::avukat_oturumlari().len();
+                        let acik = self.kompakt_avukat_acik || !self.avukat_adaylari.is_empty() || self.avukat_sertifika_rx.is_some();
+                        if RoundButton::new(&format!("{} Avukatlar ({n})", if acik { "▾" } else { "▸" }))
+                            .kind(ButtonKind::Ghost)
+                            .font(Fonts::small())
+                            .height(32.0)
+                            .fill_width(true)
+                            .show(&mut c)
+                            .on_hover_text("Oturumdaki avukatlar; başka bir avukatın e-imzasıyla ek oturum açmak için \"Avukat ekle…\"")
+                            .clicked()
+                        {
+                            self.kompakt_avukat_acik = !acik;
+                            if acik {
+                                self.avukat_adaylari.clear();
+                                self.avukat_pin.clear();
+                            }
+                        }
+                        if self.kompakt_avukat_acik || !self.avukat_adaylari.is_empty() || self.avukat_sertifika_rx.is_some() {
+                            c.add_space(8.0);
+                            self.avukatlar_karti(&mut c);
+                        }
                     } else {
+                        if self.cevrimdisi {
+                            if RoundButton::new("Tarayıcıda aç (çevrimdışı)")
+                                .kind(ButtonKind::Primary)
+                                .font(Fonts::nav_b())
+                                .height(42.0)
+                                .fill_width(true)
+                                .show(&mut c)
+                                .clicked()
+                            {
+                                uyap_tarayicida_ac(Some(self.log_tx.clone()));
+                            }
+                            c.add_space(10.0);
+                            c.label(egui::RichText::new("UYAP'a bağlanmak için:").font(Fonts::small()).color(C::INK_SOFT()));
+                            c.add_space(4.0);
+                        }
                         Self::labeled_entry(&mut c, "E-imza PIN kodu", &mut self.pin_var, true, true);
                         if RoundButton::new("Bağlantıyı paylaş")
                             .kind(ButtonKind::Primary)
@@ -2710,6 +3088,30 @@ impl UyapApp {
                         });
                         c.add_space(6.0);
                         self.oturum_dugmeleri(&mut c);
+                        c.add_space(8.0);
+                        if self.cevrimdisi {
+                            if RoundButton::new("Çevrimdışı modu kapat")
+                                .kind(ButtonKind::Ghost)
+                                .font(Fonts::small())
+                                .height(32.0)
+                                .fill_width(true)
+                                .show(&mut c)
+                                .clicked()
+                            {
+                                self.cevrimdisi_durdur();
+                            }
+                        } else if RoundButton::new("Çevrimdışı aç (UYAP yok)")
+                            .kind(ButtonKind::Ghost)
+                            .font(Fonts::small())
+                            .height(32.0)
+                            .fill_width(true)
+                            .show(&mut c)
+                            .on_hover_text("UYAP'a bağlanmadan büro veritabanını tarayıcıda açar: dosyalar, belgeler, İş Listesi, rapor.")
+                            .clicked()
+                        {
+                            self.cevrimdisi_baslat();
+                            tarayicida_ac_gecikmeli(self.log_tx.clone());
+                        }
                     }
                 } else {
                     self.oturum_dugmeleri(&mut c);
@@ -2760,7 +3162,14 @@ impl UyapApp {
         const YESIL: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x8B, 0x57);
         const SARI: egui::Color32 = egui::Color32::from_rgb(0xD4, 0xA0, 0x17);
         const KIRMIZI: egui::Color32 = egui::Color32::from_rgb(0xC6, 0x3B, 0x2F);
-        let (renk, baslik, ayrinti, doner): (egui::Color32, String, String, bool) = if self.istemci_gorunumu() {
+        let (renk, baslik, ayrinti, doner): (egui::Color32, String, String, bool) = if self.cevrimdisi {
+            (
+                SARI,
+                "Çevrimdışı mod".into(),
+                "UYAP bağlantısı yok. Büro veritabanındaki dosyalar, belgeler, İş Listesi ve rapor bu bilgisayarda tarayıcıda açılır; UYAP'a giden işlemler kapalı.".into(),
+                false,
+            )
+        } else if self.istemci_gorunumu() {
             if self.oturum_dur.is_some() {
                 let mut a = format!("Yerel ağdan bağlı ({}). UYAP bu bilgisayarda 127.0.0.1:8800 üzerinden açılır.", self.oturum_ip);
                 if let Some((_, m)) = &self.oturum_mesaj {
@@ -3093,6 +3502,35 @@ impl eframe::App for UyapApp {
     }
 }
 
+/// "Avukat ekle" listesindeki sertifika (5975 getCertificates kaydı): certificateId, görünen ad, seri (biliniyorsa).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SertifikaAdayi {
+    pub cert_id: String,
+    pub etiket: String,
+    pub seri: Option<String>,
+}
+
+impl SertifikaAdayi {
+    /// Kayıttan aday; certificateId yoksa None. Ad: konudaki CN (yoksa konunun tamamı), sonuna seri.
+    pub(crate) fn kayittan(k: &Value) -> Option<Self> {
+        let cert_id = k.get("certificateId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        let konu = k.get("subject").and_then(Value::as_str).unwrap_or("").trim();
+        let cn = konu
+            .split(',')
+            .map(str::trim)
+            .find_map(|p| p.strip_prefix("CN=").or_else(|| p.strip_prefix("cn=")))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if konu.is_empty() { "Adı okunamayan sertifika" } else { konu });
+        let seri = crate::uyap_giris_disaridan::tray_sertifika_seri(k);
+        let etiket = match &seri {
+            Some(s) => format!("{cn} (seri …{})", &s[s.len().saturating_sub(6)..]),
+            None => cn.to_string(),
+        };
+        Some(SertifikaAdayi { cert_id, etiket, seri })
+    }
+}
+
 const TEPSI_PANEL_W: f32 = 250.0;
 
 fn tepsi_panel_yuksekligi(tema_acik: bool) -> f32 {
@@ -3146,6 +3584,20 @@ fn tema_listesi(ui: &mut egui::Ui) -> Option<&'static str> {
 
 /// UYAP'ı tarayıcıda açar (yerel vekil 127.0.0.1:8800, tek kullanımlık giriş bağlantısıyla). Vekil çalışmıyorsa
 /// (paylaşım ya da bağlantı kapalı) kullanıcıya söyler. Tepsi menüsü ve Kontrol Ekranı ortak kullanır.
+/// Çevrimdışı sunucu yeni başlatıldı: 8800 dinlemeye geçince (en çok ~6 sn) tarayıcıda açılır.
+fn tarayicida_ac_gecikmeli(log_tx: Sender<String>) {
+    std::thread::spawn(move || {
+        let adres: SocketAddr = ([127, 0, 0, 1], LOCAL_PORT).into();
+        for _ in 0..30 {
+            if std::net::TcpStream::connect_timeout(&adres, Duration::from_millis(200)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        uyap_tarayicida_ac(Some(log_tx));
+    });
+}
+
 pub(crate) fn uyap_tarayicida_ac(log_tx: Option<Sender<String>>) {
     std::thread::spawn(move || {
         let adres: SocketAddr = ([127, 0, 0, 1], LOCAL_PORT).into();
@@ -3441,4 +3893,36 @@ pub fn main() {
             Ok(Box::new(app))
         }),
     );
+}
+
+#[cfg(test)]
+mod avukat_ekle_testleri {
+    use super::SertifikaAdayi;
+    use serde_json::json;
+
+    #[test]
+    fn sertifika_adayi_kayittan() {
+        let a = SertifikaAdayi::kayittan(&json!({"certificateId": " 12 ", "subject": "SERIALNUMBER=1234, CN=AYŞE YILMAZ, C=TR", "serialNumber": "123456789"})).unwrap();
+        assert_eq!(a.cert_id, "12");
+        assert!(a.etiket.starts_with("AYŞE YILMAZ"), "{}", a.etiket);
+        // certificateId yoksa aday değil (PIN yanlış karta gitmesin).
+        assert!(SertifikaAdayi::kayittan(&json!({"subject": "CN=X"})).is_none());
+        assert_eq!(SertifikaAdayi::kayittan(&json!({"certificateId": "3"})).unwrap().etiket, "Adı okunamayan sertifika");
+    }
+}
+
+#[cfg(test)]
+mod cevrimdisi_testleri {
+    use super::{cevrimdisi_dogrula, cevrimdisi_kimlik_uret};
+
+    #[test]
+    #[cfg(windows)]
+    fn cevrimdisi_giris() {
+        let k = cevrimdisi_kimlik_uret("Ahmet@KemalBuro", "gizli şifre", "admin", "Kemal Hukuk");
+        assert!(!k.is_empty() && !k.contains("gizli"), "DPAPI ile şifreli saklanır");
+        assert_eq!(cevrimdisi_dogrula(&k, "ahmet@kemalburo", "gizli şifre"), Ok(("admin".to_string(), "Kemal Hukuk".to_string())));
+        assert_eq!(cevrimdisi_dogrula(&k, "ahmet@kemalburo", "yanlış"), Err("Şifre yanlış.".to_string()));
+        assert!(cevrimdisi_dogrula(&k, "baska@kemalburo", "gizli şifre").is_err());
+        assert!(cevrimdisi_dogrula("", "ahmet@kemalburo", "gizli şifre").is_err());
+    }
 }

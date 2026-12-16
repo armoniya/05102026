@@ -36,6 +36,21 @@ pub const CKK_ECDSA: CK_ULONG = 0x00000003;
 pub const CKM_RSA_PKCS: CK_ULONG = 0x00000001;
 pub const CKM_ECDSA: CK_ULONG = 0x00001041;
 
+// ---- Kart (token) bayrakları ve PIN dönüş kodları (çok avukat / kart güvenliği, 13.12.2026) ----
+pub const CKF_TOKEN_INITIALIZED: CK_ULONG = 0x00000400;
+/// Son yanlış PIN'den beri kalan deneme hakkı azaldı.
+pub const CKF_USER_PIN_COUNT_LOW: CK_ULONG = 0x00010000;
+/// Bir yanlış PIN daha kartı kilitler.
+pub const CKF_USER_PIN_FINAL_TRY: CK_ULONG = 0x00020000;
+/// Kullanıcı PIN'i kilitli (PUK gerekir).
+pub const CKF_USER_PIN_LOCKED: CK_ULONG = 0x00040000;
+pub const CKR_PIN_INCORRECT: CK_ULONG = 0x000000A0;
+pub const CKR_PIN_INVALID: CK_ULONG = 0x000000A1;
+pub const CKR_PIN_LEN_RANGE: CK_ULONG = 0x000000A2;
+pub const CKR_PIN_EXPIRED: CK_ULONG = 0x000000A3;
+pub const CKR_PIN_LOCKED: CK_ULONG = 0x000000A4;
+pub const CKR_USER_ALREADY_LOGGED_IN: CK_ULONG = 0x00000100;
+
 fn is_ulong_attr(t: CK_ULONG) -> bool {
     matches!(t, CKA_CLASS | CKA_KEY_TYPE | CKA_CERTIFICATE_TYPE)
 }
@@ -147,6 +162,8 @@ type FnCFindObjects =
 type FnCFindObjectsFinal = unsafe extern "C" fn(CK_ULONG) -> CK_RV;
 type FnCGetAttributeValue =
     unsafe extern "C" fn(CK_ULONG, CK_ULONG, *mut CK_ATTRIBUTE, CK_ULONG) -> CK_RV;
+/// `C_GetTokenInfo(slotID, pInfo)`; `CK_TOKEN_INFO` ham bayt tamponuna yazılır ([`token_bilgisi_coz`]).
+type FnCGetTokenInfo = unsafe extern "C" fn(CK_ULONG, *mut c_uchar) -> CK_RV;
 type FnCSignInit = unsafe extern "C" fn(CK_ULONG, *mut CK_MECHANISM, CK_ULONG) -> CK_RV;
 type FnCSign =
     unsafe extern "C" fn(CK_ULONG, *const c_uchar, CK_ULONG, *mut c_uchar, *mut CK_ULONG) -> CK_RV;
@@ -156,6 +173,8 @@ struct Pkcs11Fns {
     c_initialize: FnCInitialize,
     _c_finalize: FnCFinalize,
     c_get_slot_list: FnCGetSlotList,
+    /// Eski/eksik sürücüde bulunmayabilir; yoksa kalan PIN hakkı bilinmez.
+    c_get_token_info: Option<FnCGetTokenInfo>,
     c_open_session: FnCOpenSession,
     c_close_session: FnCCloseSession,
     c_login: FnCLogin,
@@ -409,6 +428,7 @@ impl PyKCS11Lib {
         let c_initialize = load_sym!("C_Initialize", FnCInitialize);
         let c_finalize = load_sym!("C_Finalize", FnCFinalize);
         let c_get_slot_list = load_sym!("C_GetSlotList", FnCGetSlotList);
+        let c_get_token_info = unsafe { lib.get::<FnCGetTokenInfo>(b"C_GetTokenInfo").ok().map(|f| *f) };
         let c_open_session = load_sym!("C_OpenSession", FnCOpenSession);
         let c_close_session = load_sym!("C_CloseSession", FnCCloseSession);
         let c_login = load_sym!("C_Login", FnCLogin);
@@ -431,6 +451,7 @@ impl PyKCS11Lib {
             c_initialize,
             _c_finalize: c_finalize,
             c_get_slot_list,
+            c_get_token_info,
             c_open_session,
             c_close_session,
             c_login,
@@ -461,6 +482,22 @@ impl PyKCS11Lib {
         Ok(arr)
     }
 
+    /// Yuvadaki kartın bilgisi (PIN'siz): etiket, seri, kalan PIN hakkı bayrakları. Sürücüde `C_GetTokenInfo`
+    /// yoksa hata döner (çağıran ne yapacağına kendisi karar verir).
+    pub fn getTokenInfo(&self, slot: CK_ULONG) -> Result<TokenInfo, PyKCS11Error> {
+        let fns = self.fns.as_ref().ok_or_else(|| PyKCS11Error::new(-1, "DLL yuklenmedi"))?;
+        let f = fns
+            .c_get_token_info
+            .ok_or_else(|| PyKCS11Error::new(-1, "C_GetTokenInfo yok"))?;
+        // CK_TOKEN_INFO: 96 bayt karakter alanı + 11 CK_ULONG + 4 bayt sürüm + 16 bayt saat. 64 bit CK_ULONG ve
+        // hizalama payıyla bile 512 bayt bol bol yeter.
+        let mut buf = vec![0u8; 512];
+        let rv = unsafe { f(slot, buf.as_mut_ptr()) };
+        ck("C_GetTokenInfo", rv)?;
+        token_bilgisi_coz(&buf, std::mem::size_of::<CK_ULONG>())
+            .ok_or_else(|| PyKCS11Error::new(-1, "CK_TOKEN_INFO okunamadı"))
+    }
+
     pub fn openSession(&self, slot: CK_ULONG, flags: CK_ULONG) -> Result<Session, PyKCS11Error> {
         let fns = self.fns.as_ref().ok_or_else(|| PyKCS11Error::new(-1, "DLL yuklenmedi"))?;
         let flags = flags | CKF_SERIAL_SESSION;
@@ -473,5 +510,76 @@ impl PyKCS11Lib {
             fns: Arc::clone(fns),
             h,
         })
+    }
+}
+
+/// Karttan (PIN'siz) okunan `CK_TOKEN_INFO` özeti.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenInfo {
+    pub label: String,
+    pub manufacturer: String,
+    pub model: String,
+    pub serial: String,
+    pub flags: CK_ULONG,
+}
+
+impl TokenInfo {
+    pub fn pin_count_low(&self) -> bool {
+        self.flags & CKF_USER_PIN_COUNT_LOW != 0
+    }
+    pub fn pin_final_try(&self) -> bool {
+        self.flags & CKF_USER_PIN_FINAL_TRY != 0
+    }
+    pub fn pin_locked(&self) -> bool {
+        self.flags & CKF_USER_PIN_LOCKED != 0
+    }
+}
+
+/// `CK_TOKEN_INFO` ham baytlarını çözer. Düzen: label[32], manufacturerID[32], model[16], serialNumber[16]
+/// (boşlukla doldurulmuş, NUL'suz), ardından `flags` (CK_ULONG). 96. bayt hem paketli (Windows, 1 bayt) hem doğal
+/// hizalı (Linux, 8 bayt) düzende aynı yerde olduğundan `flags` her iki durumda 96'dan okunur.
+pub fn token_bilgisi_coz(buf: &[u8], ulong_boyu: usize) -> Option<TokenInfo> {
+    if !(ulong_boyu == 4 || ulong_boyu == 8) || buf.len() < 96 + ulong_boyu {
+        return None;
+    }
+    let metin = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches(['\0', ' ']).trim().to_string();
+    let mut f = [0u8; 8];
+    f[..ulong_boyu].copy_from_slice(&buf[96..96 + ulong_boyu]);
+    Some(TokenInfo {
+        label: metin(&buf[0..32]),
+        manufacturer: metin(&buf[32..64]),
+        model: metin(&buf[64..80]),
+        serial: metin(&buf[80..96]),
+        flags: u64::from_le_bytes(f) as CK_ULONG,
+    })
+}
+
+#[cfg(test)]
+mod token_testleri {
+    use super::*;
+
+    fn tampon(etiket: &str, seri: &str, bayrak: u64, ulong: usize) -> Vec<u8> {
+        let mut b = vec![b' '; 96];
+        b[..etiket.len()].copy_from_slice(etiket.as_bytes());
+        b[80..80 + seri.len()].copy_from_slice(seri.as_bytes());
+        b.extend_from_slice(&bayrak.to_le_bytes()[..ulong]);
+        b.resize(512, 0);
+        b
+    }
+
+    #[test]
+    fn token_bilgisi_bayraklar_ve_alanlar() {
+        for ulong in [4usize, 8] {
+            let bayrak = (CKF_USER_PIN_FINAL_TRY | CKF_USER_PIN_LOCKED | CKF_TOKEN_INITIALIZED) as u64;
+            let t = token_bilgisi_coz(&tampon("AKIS", "1234ABCD", bayrak, ulong), ulong).unwrap();
+            assert_eq!(t.label, "AKIS");
+            assert_eq!(t.serial, "1234ABCD");
+            assert!(t.pin_final_try());
+            assert!(!t.pin_count_low());
+            assert!(t.pin_locked());
+        }
+        let t = token_bilgisi_coz(&tampon("X", "", CKF_TOKEN_INITIALIZED as u64, 4), 4).unwrap();
+        assert!(!t.pin_count_low() && !t.pin_final_try() && !t.pin_locked());
+        assert!(token_bilgisi_coz(&[0u8; 50], 4).is_none());
     }
 }

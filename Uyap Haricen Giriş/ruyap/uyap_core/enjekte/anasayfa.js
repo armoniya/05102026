@@ -592,11 +592,12 @@
         sonucPenceresi(no, { sonuclar: sonuclar, fazla: false, uyap: { birim: birim, kapali: d.kapali } });
     }
 
-    // İcra dosyası bizim dosya penceremizde (veritabanından; UYAP kapalıyken de); öteki türler UYAP'ın kartında
+    // Büroda kayıtlı dosya (icra da dava da; 15.12.2026'dan beri dava kipi) bizim dosya penceremizde (veritabanından; UYAP
+    // kapalıyken de; pencerede "UYAP'ta aç" var); büroda olmayan dosya UYAP'ın kartında
     // (kayıtlı dosya kimliği oturumluk olduğu için dosya UYAP'ta yeniden bulunur: 1 istek). UYAP'ın az önce
     // döndürdüğü kayıtta (s.kart) kimlik tazedir: kart ek istek atmadan açılır.
     async function dosyaGoruntule(s) {
-        if (s.icra && s.id && window.__cuDosyaPenceresi) { pencereKapat(); window.__cuDosyaPenceresi(s.id); return; }
+        if (s.id && window.__cuDosyaPenceresi) { pencereKapat(); window.__cuDosyaPenceresi(s.id); return; }
         if (s.kart && window.__uyapKartiAcDogrudan) {
             pencereKapat();
             if (window.__uyapKartiAcDogrudan(s.kart)) mesaj(''); else mesaj('Dosya kartı açılamadı (UYAP sayfası değişmiş olabilir).', 'hata');

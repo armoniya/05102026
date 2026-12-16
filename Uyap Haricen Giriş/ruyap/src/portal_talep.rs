@@ -156,24 +156,31 @@ pub fn gonderim_coz(path: &str, method: &str, status: u16, istek_turu: &str, ist
 }
 
 /// Vekil sunucudan geçen isteği inceler; portal talep gönderimiyse arka planda veritabanına yazar. Yanıtı geciktirmez.
-pub fn yakala(path: &str, method: &str, status: u16, istek_turu: &str, istek: &[u8], yanit: &[u8], hesap: Option<String>) {
+/// `avukat`: isteğin gittiği avukat oturumunun anahtarı (UYAP avukat kimliği; çok avukatlı oturum, 14.12.2026). None:
+/// tek avukatlı büro — kayıttaki avukatı veritabanı kuralı doldurur (şema 0055).
+pub fn yakala(path: &str, method: &str, status: u16, istek_turu: &str, istek: &[u8], yanit: &[u8], hesap: Option<String>, avukat: Option<String>) {
     kunye_ogren(path, status, yanit);
     let Some(g) = gonderim_coz(path, method, status, istek_turu, istek, yanit) else { return };
     let kunye = KUNYELER.lock().get(&g.uyap_dosya_id).cloned();
     tokio::spawn(async move {
-        if let Err(e) = yaz(g, kunye, hesap.unwrap_or_default()).await {
+        if let Err(e) = yaz(g, kunye, hesap.unwrap_or_default(), avukat).await {
             eprintln!("[portal_talep] gönderim yazılamadı: {e}");
         }
     });
 }
 
-async fn yaz(g: Gonderim, kunye: Option<(String, String, i32)>, yazan: String) -> Result<(), String> {
+async fn yaz(g: Gonderim, kunye: Option<(String, String, i32)>, yazan: String, avukat: Option<String>) -> Result<(), String> {
     let dosya = crate::icra_guncelle::uyap_kimliginden_dosya(g.uyap_dosya_id.clone(), kunye).await?;
-    crate::icra_guncelle::vt(move |c| kaydet(c, dosya, &g, &yazan)).await
+    crate::icra_guncelle::vt(move |c| kaydet_avukatli(c, dosya, &g, &yazan, avukat.as_deref())).await
 }
 
 /// Gönderimi yazar (dosyanın borçlusu UYAP kimliğiyle bulunursa ona bağlanır).
 pub fn kaydet<C: postgres::GenericClient>(c: &mut C, dosya: i64, g: &Gonderim, yazan: &str) -> Result<(), String> {
+    kaydet_avukatli(c, dosya, g, yazan, None)
+}
+
+/// [`kaydet`], gönderen avukatın oturum anahtarıyla (verilmezse / kaydı yoksa veritabanı kuralı doldurur).
+pub fn kaydet_avukatli<C: postgres::GenericClient>(c: &mut C, dosya: i64, g: &Gonderim, yazan: &str, avukat: Option<&str>) -> Result<(), String> {
     let hata = |e: postgres::Error| e.to_string();
     let bag: Option<i64> = match g.kisi_kurum_id {
         Some(k) => c
@@ -187,9 +194,9 @@ pub fn kaydet<C: postgres::GenericClient>(c: &mut C, dosya: i64, g: &Gonderim, y
     };
     let yazan: String = yazan.chars().take(200).collect();
     c.execute(
-        "INSERT INTO haciz_talebi_gonderim (dosya_id, dosyataraf_id, kalem, konu, konu_anahtari, sonuc, mesaj, yazan)
-         VALUES ($1, $2, 'portal', $3, $4, 'gonderildi', $5, $6)",
-        &[&dosya, &bag, &g.konu, &g.grup, &g.mesaj, &yazan],
+        "INSERT INTO haciz_talebi_gonderim (dosya_id, dosyataraf_id, kalem, konu, konu_anahtari, sonuc, mesaj, yazan, avukat_id)
+         VALUES ($1, $2, 'portal', $3, $4, 'gonderildi', $5, $6, (SELECT id FROM avukat WHERE uyap_avukat_id = $7))",
+        &[&dosya, &bag, &g.konu, &g.grup, &g.mesaj, &yazan, &avukat],
     )
     .map_err(hata)?;
     Ok(())

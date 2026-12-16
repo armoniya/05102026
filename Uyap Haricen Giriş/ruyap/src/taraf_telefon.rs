@@ -5,7 +5,8 @@
 //! silinmez, "ulaşılamıyor" diye işaretlenir; işaret geri alınabilir. Görüşme notuna yazılan numara görüşülen tarafa
 //! kendiliğinden eklenir (`icra_iletisim::ekle`).
 //!
-//! Uçlar (`icra_api`): `POST taraf_telefon {bag, numara, aciklama}`, `POST taraf_telefon_durum {id, ulasilamiyor}`.
+//! Uçlar (`icra_api`): `POST taraf_telefon {bag, numara, aciklama}`, `POST taraf_telefon_durum {id, ulasilamiyor}`,
+//! `POST taraf_telefon_duzenle {id, numara, aciklama}` (numara ve açıklama düzeltilir; kullanıcı 14.12.2026).
 //! Okuma dosya ayrıntısıyla gelir (`taraflar[].telefonlar`). UYAP'a istek gitmez.
 
 use std::collections::HashMap;
@@ -76,6 +77,27 @@ pub fn ekle<C: GenericClient>(c: &mut C, bag: i64, numara: &str, aciklama: &str,
         )
         .map_err(hata)?;
     Ok(json!({"id": s.get::<_, i64>(0), "yeni": s.get::<_, bool>(1), "numara": numara}))
+}
+
+/// Numarayı ve açıklamasını düzeltir (yanlış yazılan numara, eksik açıklama). Aynı kişide aynı numara başka kayıtta varsa
+/// hata döner.
+pub fn duzenle<C: GenericClient>(c: &mut C, id: i64, numara: &str, aciklama: &str) -> Result<Value, String> {
+    let numara = numara_coz(numara)?;
+    let aciklama: String = aciklama.trim().chars().take(100).collect();
+    let cakisan = c
+        .query_opt(
+            "SELECT 1 FROM taraf_telefon p JOIN taraf_telefon q ON q.taraf_id = p.taraf_id AND q.id <> p.id WHERE p.id = $1 AND q.numara = $2",
+            &[&id, &numara],
+        )
+        .map_err(hata)?;
+    if cakisan.is_some() {
+        return Err("Bu numara bu kişide zaten kayıtlı.".into());
+    }
+    let n = c.execute("UPDATE taraf_telefon SET numara = $2, aciklama = $3 WHERE id = $1", &[&id, &numara, &aciklama]).map_err(hata)?;
+    if n == 0 {
+        return Err("Numara bulunamadı.".into());
+    }
+    Ok(json!({"numara": numara}))
 }
 
 /// "Ulaşılamıyor" işareti koyar ya da kaldırır.

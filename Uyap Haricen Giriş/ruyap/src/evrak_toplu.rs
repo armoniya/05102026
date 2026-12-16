@@ -114,6 +114,9 @@ pub struct IndirmeInner {
     /// UYAP kartının {birimId, dosyaNo} bilgisi (05.12.2026). Varsa dosya büro veritabanında aranır: kayıtlı belgeler
     /// UYAP'a gitmeden alınır, UYAP'tan inenlerin aslı `evrak_belge`ye yazılır (bir daha istek yok).
     pub kart: Option<Value>,
+    /// İsteklerin gideceği avukat oturumunun anahtarı (UYAP avukat kimliği; `uyap_proxy::gw_sec`). None: varsayılan
+    /// avukat (tek avukatlı büroda hep None). Çok avukatlı toplu işte her avukat grubundan önce değişir (aşama 4, 14.12.2026).
+    pub avukat: Option<String>,
 }
 
 pub struct Indirme {
@@ -156,6 +159,7 @@ impl Indirme {
                 yavas_en_cok_sn: YAVAS_EN_COK_SN,
                 oynama_sn: 0.0,
                 kart: None,
+                avukat: None,
             }),
             captcha_notify: Notify::new(),
         })
@@ -208,6 +212,15 @@ impl Indirme {
             g.mesaj = "Doğrulama gönderildi, devam ediliyor…".to_string();
         }
         self.captcha_notify.notify_waiters();
+    }
+
+    /// İsteklerin gideceği avukat oturumu (None: varsayılan).
+    pub fn avukat(&self) -> Option<String> {
+        self.inner.lock().unwrap().avukat.clone()
+    }
+
+    pub fn avukat_ayarla(&self, avukat: Option<String>) {
+        self.inner.lock().unwrap().avukat = avukat.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
     }
 
     pub fn aralik(&self) -> f64 {
@@ -295,7 +308,26 @@ impl Indirme {
 
 static KAYITLAR: Lazy<StdMutex<HashMap<String, Arc<Indirme>>>> =
     Lazy::new(|| StdMutex::new(HashMap::new()));
-static SON_ISTEK: Lazy<StdMutex<Option<Instant>>> = Lazy::new(|| StdMutex::new(None));
+/// Son UYAP isteğinin zamanı, avukat oturumu başına (oturumun adresi). Avukatlar arası ortak sınır yok (kullanıcı kararı
+/// 13.12.2026): her avukatın işleri kendi aralarında 3–4 sn arayla gider. Tek avukatlı büroda tek kayıt (eskisi gibi).
+static SON_ISTEK: Lazy<StdMutex<HashMap<usize, Instant>>> = Lazy::new(|| StdMutex::new(HashMap::new()));
+
+fn oturum_no(gw: &Arc<uyap_proxy::GatewaySession>) -> usize {
+    Arc::as_ptr(gw) as usize
+}
+
+fn son_istek_yaz(gw: &Arc<uyap_proxy::GatewaySession>) {
+    SON_ISTEK.lock().unwrap().insert(oturum_no(gw), Instant::now());
+}
+
+/// İşin oturumu: avukat verilmişse yalnız o avukatın oturumu (başka avukata düşülmez), değilse varsayılan.
+fn is_oturumu(ind: &Indirme) -> Result<Arc<uyap_proxy::GatewaySession>, String> {
+    let avukat = ind.avukat();
+    uyap_proxy::gw_sec(avukat.as_deref()).ok_or_else(|| match avukat {
+        Some(a) => format!("Avukat oturumu hazır değil ({a})."),
+        None => "UYAP oturumu hazır değil.".to_string(),
+    })
+}
 static SIRA_KILIDI: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
 
 /// Toplu işlerin ortak sıra kilidi: Tüm Evrakı İndir ile Gerekçeli Kararlar UYAP'a aynı anda gitmez.
@@ -336,10 +368,10 @@ fn captcha_kodu(veri: &Value) -> Option<String> {
     }
 }
 
-async fn hiz_siniri(ind: &Indirme) {
+async fn hiz_siniri(ind: &Indirme, gw: &Arc<uyap_proxy::GatewaySession>) {
     let bekle = {
         let son = SON_ISTEK.lock().unwrap();
-        if let Some(t) = *son {
+        if let Some(t) = son.get(&oturum_no(gw)).copied() {
             let elapsed = t.elapsed().as_secs_f64();
             let aralik = ind.bekleme();
             if aralik > elapsed {
@@ -363,7 +395,7 @@ pub async fn _uyap(
     govde: Option<&Value>,
     params: Option<&HashMap<String, String>>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>, Option<Value>), String> {
-    let gw = uyap_proxy::get_gw().ok_or_else(|| "UYAP oturumu hazır değil.".to_string())?;
+    let gw = is_oturumu(ind)?;
     let base_url = format!("{}/{}", UYAP_BASE, path.trim_start_matches('/'));
     let mut jeton: Option<String> = None;
 
@@ -392,7 +424,7 @@ pub async fn _uyap(
 
             for ag_deneme in 0..=AG_BEKLEMELERI_SN.len() {
                 ind.iptal_kontrol()?;
-                hiz_siniri(ind).await;
+                hiz_siniri(ind, &gw).await;
 
                 let _izi = runtime::uyap_istek_izi().await;
                 let _batch = runtime::batch_write().await;
@@ -418,7 +450,7 @@ pub async fn _uyap(
                     }
 
                     let send_res = rb.send().await;
-                    *SON_ISTEK.lock().unwrap() = Some(Instant::now());
+                    son_istek_yaz(&gw);
                     gw.touch();
 
                     match send_res {
@@ -497,7 +529,7 @@ pub async fn _uyap(
 /// YENİDEN DENENMEZ — bir yazma işlemidir (talep gönderimi), ağ hatasında ikinci kez gönderilmesi talebi çoğaltabilir.
 /// Alanlar: (ad, dosya adı — yoksa düz metin alanı, içerik). Döner: (HTTP durumu, JSON yanıt).
 pub async fn _uyap_multipart(ind: &Indirme, path: &str, alanlar: Vec<(String, Option<String>, Vec<u8>)>) -> Result<(u16, Option<Value>), String> {
-    let gw = uyap_proxy::get_gw().ok_or_else(|| "UYAP oturumu hazır değil.".to_string())?;
+    let gw = is_oturumu(ind)?;
     let url = format!("{}/{}", UYAP_BASE, path.trim_start_matches('/'));
     let form = || {
         let mut f = reqwest::multipart::Form::new();
@@ -510,7 +542,7 @@ pub async fn _uyap_multipart(ind: &Indirme, path: &str, alanlar: Vec<(String, Op
         f
     };
     ind.iptal_kontrol()?;
-    hiz_siniri(ind).await;
+    hiz_siniri(ind, &gw).await;
     let _izi = runtime::uyap_istek_izi().await;
     let _batch = runtime::batch_write().await;
     gw.ensure_alive().await?;
@@ -523,14 +555,14 @@ pub async fn _uyap_multipart(ind: &Indirme, path: &str, alanlar: Vec<(String, Op
             .send()
     };
     let mut r = gonder().await.map_err(|e| format!("{AG_ONEKI_}{e}"))?;
-    *SON_ISTEK.lock().unwrap() = Some(Instant::now());
+    son_istek_yaz(&gw);
     gw.touch();
     if _looks_like_login_wall(r.status().as_u16(), r.headers()) {
         // Giriş sayfası döndü: istek UYAP'a ulaşmadı, yeniden giriş sonrası bir kez gönderilir.
         gw.logged_in.store(false, std::sync::atomic::Ordering::SeqCst);
         gw.relogin().await?;
         r = gonder().await.map_err(|e| format!("{AG_ONEKI_}{e}"))?;
-        *SON_ISTEK.lock().unwrap() = Some(Instant::now());
+        son_istek_yaz(&gw);
     }
     let st = r.status().as_u16();
     let mut hdrs = HashMap::new();
@@ -547,10 +579,10 @@ pub async fn _uyap_multipart(ind: &Indirme, path: &str, alanlar: Vec<(String, Op
 /// hatasında ikinci kez gönderilmesi çift ödeme yapabilir. `_uyap_multipart` ile aynı kapı; giriş sayfası dönerse istek
 /// UYAP'a ulaşmamıştır, yeniden giriş sonrası bir kez gönderilir. Döner: (HTTP durumu, JSON yanıt).
 pub async fn _uyap_json_tek(ind: &Indirme, path: &str, govde: &Value) -> Result<(u16, Option<Value>), String> {
-    let gw = uyap_proxy::get_gw().ok_or_else(|| "UYAP oturumu hazır değil.".to_string())?;
+    let gw = is_oturumu(ind)?;
     let url = format!("{}/{}", UYAP_BASE, path.trim_start_matches('/'));
     ind.iptal_kontrol()?;
-    hiz_siniri(ind).await;
+    hiz_siniri(ind, &gw).await;
     let _izi = runtime::uyap_istek_izi().await;
     let _batch = runtime::batch_write().await;
     gw.ensure_alive().await?;
@@ -563,13 +595,13 @@ pub async fn _uyap_json_tek(ind: &Indirme, path: &str, govde: &Value) -> Result<
             .send()
     };
     let mut r = gonder().await.map_err(|e| format!("{AG_ONEKI_}{e}"))?;
-    *SON_ISTEK.lock().unwrap() = Some(Instant::now());
+    son_istek_yaz(&gw);
     gw.touch();
     if _looks_like_login_wall(r.status().as_u16(), r.headers()) {
         gw.logged_in.store(false, std::sync::atomic::Ordering::SeqCst);
         gw.relogin().await?;
         r = gonder().await.map_err(|e| format!("{AG_ONEKI_}{e}"))?;
-        *SON_ISTEK.lock().unwrap() = Some(Instant::now());
+        son_istek_yaz(&gw);
     }
     let st = r.status().as_u16();
     let mut hdrs = HashMap::new();
@@ -1373,6 +1405,7 @@ pub fn baslat(
     cikti: &str,
     kapsam: &str,
     evraklar: Option<&Value>,
+    avukat: Option<&str>,
 ) -> Result<Arc<Indirme>, String> {
     _temizle();
     let did = dosya_id.trim();
@@ -1417,6 +1450,8 @@ pub fn baslat(
         kapsam.to_string(),
         secili,
     );
+    // Dosya kimliği tarayıcının avukat oturumundan geldi: indirme de o avukatın oturumuyla (çalışmaya başlamadan önce).
+    ind.avukat_ayarla(avukat.map(str::to_string));
     let id = ind.inner.lock().unwrap().id.clone();
     KAYITLAR.lock().unwrap().insert(id, ind.clone());
     let ind_c = ind.clone();
@@ -1469,6 +1504,7 @@ pub async fn handle_http(
     path: &str,
     _qp: &HashMap<String, String>,
     body: &[u8],
+    avukat: Option<&str>,
 ) -> (u16, HashMap<String, String>, Vec<u8>) {
     let rest = path
         .trim_start_matches('/')
@@ -1491,7 +1527,7 @@ pub async fn handle_http(
             .and_then(|x| x.as_str())
             .unwrap_or(KAPSAM_TUM);
         let evraklar = v.get("evraklar");
-        return match baslat(did, ad, cikti, kapsam, evraklar) {
+        return match baslat(did, ad, cikti, kapsam, evraklar, avukat) {
             Ok(ind) => {
                 // Yalnız iki alan alınır (kart verisinin kalanı gerekmez). İş zaten çalışmaya başlamış olabilir:
                 // döngü kartı ilk evrakta okur, o zamana kadar yazılmış olur (ağ isteği önce gelir).

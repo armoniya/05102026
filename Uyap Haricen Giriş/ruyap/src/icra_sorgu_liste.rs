@@ -437,6 +437,9 @@ pub struct Satir {
     /// Dosyanın bugün kalan ücretsiz sorgu hakkı (bugün sorgu yapılmadıysa bilinmez: tam hak varsayılır).
     pub hak: Option<i32>,
     pub grup: &'static str,
+    /// Dosyada vekil olan avukatlarımız (`avukat.id`; çok avukatlı oturum) ve görünen adları (sıralama).
+    pub avukatlar: Vec<i64>,
+    pub avukat_ad: String,
 }
 
 /// Sorgu hücresinin kodu: var | yok | engel | sorgulanmadi | yapilmaz (kurum borçluda Firma).
@@ -532,6 +535,7 @@ impl Satir {
             "borclu" => bir(&self.borclu),
             "kume" => bir(self.kume),
             "grup" => bir(self.grup),
+            "avukat" => crate::avukat_veri::avukat_degerleri(&self.avukatlar),
             "yil" => vec![if self.yil > 0 { self.yil.to_string() } else { String::new() }],
             "acilis_yil" => yil(self.acilis),
             "acilis_ay" => ay(self.acilis),
@@ -567,6 +571,7 @@ impl Satir {
                 _ => "kesinlesmemis",
             }),
             "kesinlesme_metni": self.kesinlesme_metni(), "denetlenecek": self.denetlenecek,
+            "avukatlar": self.avukatlar,
         })
     }
 }
@@ -790,7 +795,14 @@ pub fn satirlari_oku<C: GenericClient>(c: &mut C, bugun: NaiveDate) -> Result<Ka
             sirada: HashMap::new(),
             hak: None,
             grup: "",
+            avukatlar: Vec::new(),
+            avukat_ad: String::new(),
         });
+    }
+    let la = crate::avukat_veri::ListeAvukatlari::oku(c)?;
+    for s in &mut out.satirlar {
+        s.avukatlar = la.dosyanin(s.dosya);
+        s.avukat_ad = la.adlar(&s.avukatlar);
     }
 
     // Her borçlunun her türdeki SON sorgusu.
@@ -969,13 +981,16 @@ pub(crate) fn bos_satir(bag: i64, dosya: i64) -> Satir {
         sirada: HashMap::new(),
         hak: None,
         grup: "",
+        avukatlar: Vec::new(),
+        avukat_ad: String::new(),
     }
 }
 
 // ── Süzgeç ──────────────────────────────────────────────────────────────────────────────────────
 
 /// Süzgeç sütunları: (anahtar, kodlu = yalnız listeden seçilir, sınırlı seçenek).
-const SUTUNLAR: [(&str, bool, bool); 17] = [
+const SUTUNLAR: [(&str, bool, bool); 18] = [
+    ("avukat", true, false),
     ("birim", false, false),
     ("dosya_no", false, true),
     ("alacakli", false, true),
@@ -1123,12 +1138,13 @@ fn sirala_anahtari(s: &Satir, alan: &str) -> Option<Anahtar> {
         "hak" => s.hak.map(|h| Anahtar::Sayi(i64::from(h), 0)),
         "grup" => GRUPLAR.iter().position(|g| g.0 == s.grup).map(|i| Anahtar::Sayi(i as i64, 0)),
         "acilis" => s.acilis.map(Anahtar::Tarih),
+        "avukat" => metin(&s.avukat_ad),
         _ => None,
     }
 }
 
 fn siralanir(alan: &str) -> bool {
-    tur_mu(alan) || ["birim", "dosya_no", "alacakli", "borclu", "kume", "son", "hak", "grup", "acilis"].contains(&alan)
+    tur_mu(alan) || ["birim", "dosya_no", "alacakli", "borclu", "kume", "son", "hak", "grup", "acilis", "avukat"].contains(&alan)
 }
 
 /// Seçilen sütuna göre (boşlar sonda); eşitlikte daire, dosya no, borçlu. Varsayılan: daire ve dosya numarası.
@@ -1201,7 +1217,7 @@ pub fn sorgu_listesi<C: GenericClient>(c: &mut C, f: &Filtre, bugun: NaiveDate) 
         let liste = secenek_sinirli(say, &|d| etiket(a, d), if sinirli { SECENEK_SINIRI } else { usize::MAX });
         secenekler.insert(a.to_string(), Value::Array(liste));
     }
-    Ok(json!({
+    let mut yanit = json!({
         "toplam": toplam, "dosya_sayisi": dosya_sayisi, "sayfa": sayfa, "boyut": boyut, "satirlar": dilim, "secenekler": secenekler,
         "secenek_siniri": SECENEK_SINIRI, "genel_toplam": genel_toplam,
         "gruplar": GRUPLAR.iter().map(|(kod, ad)| json!({"kod": kod, "etiket": ad})).collect::<Vec<_>>(),
@@ -1210,7 +1226,9 @@ pub fn sorgu_listesi<C: GenericClient>(c: &mut C, f: &Filtre, bugun: NaiveDate) 
         "tazelik_gun": k.ayar.tazelik_gun, "rol_bilinmiyor": k.rol_bilinmiyor,
         "disi": {"kesinlesmemis": k.kesinlesmemis, "belirsiz": k.belirsiz, "durmus": k.durmus, "pasif": k.pasif, "ipotek_rehin": k.ipotek_rehin},
         "bugun": bugun.to_string(), "sira_bekleyen": sira_bekleyen, "oncelik": ONCELIK, "sekmeler": sekmeler,
-    }))
+    });
+    crate::avukat_veri::ListeAvukatlari::oku(c)?.yanit_ekle(&mut yanit);
+    Ok(yanit)
 }
 
 // ── Testler ─────────────────────────────────────────────────────────────────────────────────────

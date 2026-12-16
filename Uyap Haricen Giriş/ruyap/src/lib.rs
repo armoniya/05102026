@@ -136,6 +136,7 @@ pub mod icra_mernis;
 pub mod uyap_proxy;
 // Büro veritabanı (ofis bilgisayarında gömülü PostgreSQL) — 2026-11-15
 pub mod veritabani;
+pub mod avukat_veri;
 pub mod icra_veri;
 pub mod icra_tebligat;
 pub mod icra_kayit;
@@ -165,6 +166,7 @@ pub mod dava_veri;
 /// Dava Takip Süreçleri uçları (`/__cu__/veri/is/dava_…`).
 pub mod dava_api;
 pub mod dava_liste;
+pub mod dava_durusma;
 pub mod kimlik;
 
 // @p2p-net modülleri
