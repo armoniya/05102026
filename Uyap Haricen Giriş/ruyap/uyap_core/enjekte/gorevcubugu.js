@@ -421,10 +421,23 @@
             if (ilk) ilk.focus();
         });
     }
+    // UYAP ekranının sekme belleği (sessionStorage) önceki avukatın bilgisini taşır (ör. yaklaşan duruşmalar,
+    // avukat bilgisi): avukat değişince yeni sekme gibi boşaltılır. Bizim iki anahtar kalır: "UYAP'ta aç" geçişten
+    // sonra açılacak dosyayı `cokluuyapDosyaAc` ile taşır. Önbellek mührü (vekil betiği) çerezle ayrıca değişir.
+    function avUyapSekmeBelleginiSil() {
+        try {
+            const kalan = ['cokluuyapDosyaAc'];
+            for (let i = sessionStorage.length - 1; i >= 0; i--) {
+                const a = sessionStorage.key(i);
+                if (a && kalan.indexOf(a) < 0) sessionStorage.removeItem(a);
+            }
+        } catch (e) { /* sekme belleği yoksa geç */ }
+    }
     // Avukata geç: çerez yazılır; `yenile` ise sayfa yenilenir (UYAP ekranı yeni oturumla baştan açılsın).
     function avGec(k, yenile) {
         if (!k || k === avCerez()) { avCipCiz(); return false; }
         avCerezYaz(k);
+        avUyapSekmeBelleginiSil();
         avCipCiz();
         if (yenile) location.reload();
         return true;

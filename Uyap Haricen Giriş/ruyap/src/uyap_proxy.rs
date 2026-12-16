@@ -951,16 +951,22 @@ const INLINE_INJECT_SCRIPT: &str = r#####"<script>
     // Oturum mührünü doğrula: depodaki SID mührü mevcut oturumunkiyle uyuşmuyorsa cache
     // ÖNCEKİ bir oturuma aittir → tümünü sil, taze aç, yeni mührü bas. Tüm dbGet/dbSet bunu
     // bekler; böylece sızdıran eski veri hiçbir okumada görünmez.
+    // Çok avukatlı oturum (16.12.2026): mühür avukatı da içerir (`cu_avukat` çerezi; görev çubuğundaki avukat çipi
+    // yazar). Avukat değişince eski avukatın yanıtları silinir; yoksa B'ye geçip sayfa yenilenince açılışta A'nın
+    // dosya listesi / mahkemeleri önbellekten gösteriliyordu (anahtar yalnız adres + gövde).
+    let AV = '';
+    try { const m = document.cookie.match(/(?:^|;\s*)cu_avukat=([^;]*)/); AV = m ? decodeURIComponent(m[1]) : ''; } catch (e) {}
+    const MUHUR = SID + '|av:' + AV;
     const cacheReady = (async () => {
         let db = await getDB();
         if (!db) return;
         let storedSid = null;
         try { storedSid = await rawGet(db, '__sid__'); } catch (e) {}
-        if (storedSid !== SID) {
+        if (storedSid !== MUHUR) {
             try { db.close(); } catch (e) {}
             await purgeCache();
             db = await getDB();
-            if (db) { try { await rawSet(db, '__sid__', SID); } catch (e) {} }
+            if (db) { try { await rawSet(db, '__sid__', MUHUR); } catch (e) {} }
         }
     })();
 
